@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from language_target_fixtures import EXTENSIONS
+
 
 TARGETS = ("python", "typescript", "php", "ruby", "rust", "go", "javascript")
 TASK = "Implement twice(n), returning the input integer multiplied by two."
@@ -29,6 +31,10 @@ def pact(tmp_path):
         "PATH": os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]]),
         "PYTHONPATH": str(package_root),
         "PYTHONNOUSERSITE": "1",
+        "npm_config_offline": "true",
+        "GOPROXY": "off",
+        "GOTOOLCHAIN": "local",
+        "CARGO_NET_OFFLINE": "true",
     }
 
     def run(*args, model_project=None, env_overrides=None):
@@ -144,15 +150,12 @@ def require_success(result):
     assert result.returncode == 0, result.stdout
 
 
-def test_ruby_plan_implementation_and_handoff(pact, tmp_path):
-    """A Ruby handoff must accept twice(n) = 2*n and reject the same suite against 2*n+1."""
-    if not shutil.which("ruby"):
-        pytest.skip("Ruby CLI unavailable for native Minitest execution")
+def plan_calculation(pact, tmp_path, target):
     project = tmp_path / "calculation"
     spec = tmp_path / "build.yaml"
-    write_spec(spec, "ruby")
+    write_spec(spec, target)
     require_success(pact("init", project, "--spec", spec))
-    assert effective_language(project) == "ruby"
+    assert effective_language(project) == target
     plan = pact("run", project, "--once", "--plan-only", model_project=project)
     require_success(plan)
     contracts = project / "contracts"
@@ -165,26 +168,61 @@ def test_ruby_plan_implementation_and_handoff(pact, tmp_path):
     assert len(interfaces) == 1, f"Expected a contract for the single calculation. {plan.stdout}"
     [interface] = interfaces
     component = interface.parent.name
-    assert interface.with_suffix(".rb").is_file()
+    extension = EXTENSIONS[target]
+    suffixes = {f".{extension}"}
+    if target == "python":
+        suffixes.add(".pyi")
+    assert any(path.suffix in suffixes and path.stat().st_size
+               for path in interface.parent.glob("interface.*")), f"No native interface for {component}"
     tests = project / "tests" / component
     suite = json.loads((tests / "contract_test_suite.json").read_text(encoding="utf-8"))
-    assert suite["test_language"] == "ruby"
-    visible = {path.name: path.read_bytes() for path in tests.glob("*.rb")}
-    assert visible, f"No visible Ruby tests for {component}"
+    assert suite["test_language"] == target
+    assert visible_tests(tests, extension), f"No visible {target} tests for {component}"
+    require_success(pact("handoff", project, component))
+    return project, component
 
-    require_success(pact("run", project, "--once", "--implement", model_project=project))
-    implementation = project / "src" / component / "twice.rb"
+
+def visible_tests(directory, extension):
+    return {path.relative_to(directory): path.read_bytes() for path in directory.rglob(f"*.{extension}")}
+
+
+def implement_calculation(pact, tmp_path, target):
+    project, component = plan_calculation(pact, tmp_path, target)
+    executable = {"php": "php", "ruby": "ruby", "rust": "rustc", "go": "go",
+                  "typescript": "node", "javascript": "node"}.get(target)
+    if executable and not shutil.which(executable):
+        pytest.skip(f"{executable} unavailable for {target} execution; planning completed")
+    result = pact("run", project, "--once", "--implement", model_project=project)
+    require_success(result)
+    module = component.replace("-", "_")
+    implementation = project / "src" / component / f"{module}.{EXTENSIONS[target]}"
+    assert implementation.is_file(), result.stdout
+    return project, component, implementation
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_calculation_plan_implementation_and_handoff(pact, tmp_path, target):
+    """The same native tests must accept twice(n) = 2*n and reject 2*n+1."""
+    project, component, implementation = implement_calculation(pact, tmp_path, target)
+    directory = project / "tests" / component
+    before = visible_tests(directory, EXTENSIONS[target])
     correct = implementation.read_bytes()
-    require_success(pact("handoff", project, component, "--validate"))
+    assert correct.count(b"* 2") == 1, "Cannot apply the declared arithmetic mutation to the fixture"
+    validate = ("handoff", project, component, "--validate")
+    require_success(pact(*validate))
     require_success(pact("certify", project))
 
-    implementation.write_text("def twice(n)\n  n * 2 + 1\nend\n", encoding="utf-8")
-    rejected = pact("handoff", project, component, "--validate")
+    implementation.write_bytes(correct.replace(b"* 2", b"* 2 + 1"))
+    rejected = pact(*validate)
     assert rejected.returncode != 0, rejected.stdout
-    assert visible == {path.name: path.read_bytes() for path in tests.glob("*.rb")}
+    assert before == visible_tests(directory, EXTENSIONS[target])
     implementation.write_bytes(correct)
-    require_success(pact("handoff", project, component, "--validate"))
+    require_success(pact(*validate))
 
+
+def test_missing_ruby_runtime_fails_validation(pact, tmp_path):
+    """Removing only the working runtime must prevent a successful handoff."""
+    project, component, _ = implement_calculation(pact, tmp_path, "ruby")
     # Remove just the selected interpreter from a known-working PATH.
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -199,7 +237,24 @@ def test_ruby_plan_implementation_and_handoff(pact, tmp_path):
     missing_tool = pact(*validate, env_overrides=restricted)
     assert missing_tool.returncode != 0, missing_tool.stdout
     assert "ruby" in missing_tool.stdout.casefold(), missing_tool.stdout
+
+
+def test_successful_ruby_process_without_executed_tests_fails_validation(pact, tmp_path):
+    """A successful interpreter exit while loading the module cannot certify any check."""
+    project, component, implementation = implement_calculation(pact, tmp_path, "ruby")
+    validate = ("handoff", project, component, "--validate")
     require_success(pact(*validate))
+    # Every suite requires this module before running its checks. The real process
+    # exits successfully, leaving the same nonempty planned test-case inventory.
+    implementation.write_bytes(b"exit(0)\n" + implementation.read_bytes())
+    no_checks = pact(*validate)
+    assert no_checks.returncode != 0, no_checks.stdout
+
+
+def test_certification_rejects_replacement_in_another_language(pact, tmp_path):
+    """A previously certified project cannot certify changed, wrong-language source."""
+    project, component, implementation = implement_calculation(pact, tmp_path, "ruby")
+    require_success(pact("handoff", project, component, "--validate"))
     require_success(pact("certify", project))
 
     # Certification previously succeeded. Replace the only implementation file

@@ -1,0 +1,6 @@
+import { expect, test } from "vitest";
+import { twice } from "./MODULE_NAME";
+
+test("negative", () => expect(twice(-3)).toBe(-6));
+test("zero", () => expect(twice(0)).toBe(0));
+test("positive", () => expect(twice(7)).toBe(14));

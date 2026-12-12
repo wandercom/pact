@@ -1,0 +1,15 @@
+<?php
+function record_twice_event(string $event): void {
+    $path = getenv('PACT_EVENT_LOG');
+    if ($path !== false) {
+        $record = ['event' => $event, 'pact_key' => 'PACT:COMPONENT_ID:twice'];
+        file_put_contents($path, json_encode($record) . PHP_EOL, FILE_APPEND);
+    }
+}
+
+function twice(int $n): int {
+    record_twice_event('invoked');
+    $result = $n * 2;
+    record_twice_event('completed');
+    return $result;
+}

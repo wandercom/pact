@@ -1,9 +1,10 @@
 """Run Pact's public CLI with only the external model provider substituted."""
 
 import json
-import re
 import sys
 from pathlib import Path
+
+from language_target_fixtures import EXTENSIONS, render, requested_target
 
 
 CASES = [
@@ -14,29 +15,6 @@ CASES = [
     {"id": "positive", "description": "twice(7) equals 14", "function": "twice",
      "category": "happy_path"},
 ]
-
-RUBY_SOURCE = "def twice(n)\n  n * 2\nend\n"
-
-
-def ruby_tests(component):
-    return f'''require "minitest/autorun"
-require_relative "../../src/{component}/twice"
-
-class TwiceTest < Minitest::Test
-  def test_negative
-    assert_equal(-6, twice(-3))
-  end
-
-  def test_zero
-    assert_equal(0, twice(0))
-  end
-
-  def test_positive
-    assert_equal(14, twice(7))
-  end
-end
-'''
-
 
 class CalculationModel:
     def __init__(self, project, events):
@@ -76,15 +54,18 @@ class CalculationModel:
             [artifact] = (self.project / "contracts").glob("*/interface.json")
             component = artifact.parent.name
             contract = json.loads(artifact.read_text(encoding="utf-8"))
-            self.require_ruby_request(request)
+            target = requested_target(request)
             payload = {
                 "component_id": component, "contract_version": contract.get("version", 1),
-                "test_language": "ruby", "generated_code": ruby_tests(component),
+                "test_language": target, "generated_code": render("suite", target, component),
                 "test_cases": CASES,
             }
         elif "files" in fields:
-            self.require_ruby_request(request)
-            payload = {"files": {"twice.rb": RUBY_SOURCE}}
+            [artifact] = (self.project / "contracts").glob("*/interface.json")
+            component = artifact.parent.name
+            target = requested_target(request)
+            filename = f"{component.replace('-', '_')}.{EXTENSIONS[target]}"
+            payload = {"files": {filename: render("source", target, component)}}
         else:
             payload = {}
 
@@ -101,12 +82,6 @@ class CalculationModel:
             else:
                 raise AssertionError(f"Unspecified provider response field {name!r}: {description}")
         return schema.model_validate(payload), 1, 1
-
-    @staticmethod
-    def require_ruby_request(request):
-        # The synthetic task and component name contain no target-language hint.
-        if not re.search(r"\bruby\b|\bminitest\b|\.rb\b", request, flags=re.I):
-            raise AssertionError("Native content requested without a Ruby language or runtime cue")
 
 
 def run_cli():

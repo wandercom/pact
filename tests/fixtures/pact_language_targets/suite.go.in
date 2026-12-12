@@ -1,0 +1,21 @@
+package pactcomponent
+
+import "testing"
+
+func TestNegative(t *testing.T) {
+	if got := twice(-3); got != -6 {
+		t.Fatalf("twice(-3) = %d; want -6", got)
+	}
+}
+
+func TestZero(t *testing.T) {
+	if got := twice(0); got != 0 {
+		t.Fatalf("twice(0) = %d; want 0", got)
+	}
+}
+
+func TestPositive(t *testing.T) {
+	if got := twice(7); got != 14 {
+		t.Fatalf("twice(7) = %d; want 14", got)
+	}
+}
