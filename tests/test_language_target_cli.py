@@ -13,8 +13,10 @@ import pytest
 import yaml
 
 if __package__:
+    from . import language_target_composition as composition
     from .language_target_fixtures import EXTENSIONS, render
 else:
+    import language_target_composition as composition
     from language_target_fixtures import EXTENSIONS, render
 
 
@@ -41,13 +43,14 @@ def pact(tmp_path):
         "CARGO_NET_OFFLINE": "true",
     }
 
-    def run(*args, model_project=None, implementation_response="correct", env_overrides=None):
+    def run(*args, model_project=None, implementation_response="correct", env_overrides=None,
+            scenario="single"):
         backend = Path(__file__).with_name("language_target_backend.py")
         events = tmp_path / "provider-events.jsonl"
         previous_size = events.stat().st_size if events.exists() else 0
         result = subprocess.run(
             [sys.executable, str(backend), str(model_project or ""), str(events),
-             implementation_response, *map(str, args)],
+             implementation_response, scenario, *map(str, args)],
             cwd=tmp_path,
             env=env | (env_overrides or {}),
             text=True,
@@ -93,11 +96,11 @@ def test_init_rejects_an_unknown_target(pact, tmp_path):
     assert_unknown_target(invalid)
 
 
-def write_spec(path, target):
+def write_spec(path, target, task=TASK):
     # JSON is a YAML input syntax. Keep both controls identical except for the target.
     spec = {
         "version": "1",
-        "task": TASK,
+        "task": task,
         "config": {
             "shaping": False,
             "processing_register": "pragmatic-implementation",
@@ -206,13 +209,13 @@ def certified_calculation(pact, project, component):
         assert counts["passed"] == counts["total"] > 0, report
 
 
-def run_bursts(pact, project, mode, *, implementation_response="correct"):
+def run_bursts(pact, project, mode, *, implementation_response="correct", scenario="single"):
     """Follow actual scheduler transitions, including active bursts with no artifacts yet."""
     history = []
     state_file = project / ".pact" / "state.json"
     for _ in range(32):
         result = pact("run", project, "--once", mode, model_project=project,
-                      implementation_response=implementation_response)
+                      implementation_response=implementation_response, scenario=scenario)
         assert state_file.is_file(), result.stdout
         state = json.loads(state_file.read_text(encoding="utf-8"))
         phase, status = state["phase"], state["status"]
@@ -281,6 +284,48 @@ def test_ruby_plan_only_handoff(pact, tmp_path):
     source.parent.mkdir(parents=True, exist_ok=True)
     source.write_text(render("source", "ruby", component), encoding="utf-8")
     run_visible_control(pact, project, component)
+
+
+def test_ruby_parent_uses_its_declared_child(pact, tmp_path):
+    """Changing only the child must change the parent's observed 2*n+1 result."""
+    parent, child = composition.PARENT, composition.CHILD
+    project = tmp_path / "composed"
+    spec = tmp_path / "build.yaml"
+    write_spec(spec, "ruby", composition.TASK)
+    require_success(pact("init", project, "--spec", spec))
+    run_bursts(pact, project, "--plan-only", scenario="composition")
+    if not shutil.which("ruby"):
+        pytest.skip("Ruby unavailable for the composed calculation")
+
+    sources = {}
+    for part in (parent, child):
+        require_success(pact("handoff", project, part.id, "--validate"))
+        source = project / "src" / part.id / f"{part.module}.rb"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(composition.ruby_source(part), encoding="utf-8")
+        sources[part.id] = source
+
+    run_visible_control(pact, project, parent.id)
+    parent_code = sources[parent.id].read_bytes()
+    tests = project / "tests" / parent.id
+    parent_suite = visible_tests(tests, "rb")
+    correct_child = sources[child.id].read_bytes()
+    assert correct_child.count(b"n * 2") == 1
+    try:
+        sources[child.id].write_bytes(correct_child.replace(b"n * 2", b"n * 2 + 1"))
+        wrong = pact("test", project, parent.id)
+        assert wrong.returncode != 0, wrong.stdout
+        assert visible_counts(wrong) == (0, 3), wrong.stdout
+    finally:
+        sources[child.id].write_bytes(correct_child)
+
+    assert sources[parent.id].read_bytes() == parent_code
+    assert visible_tests(tests, "rb") == parent_suite
+    run_visible_control(pact, project, parent.id)
+    report = certificate(pact, project, expect_success=True)
+    for part in (parent, child):
+        counts = report["visible_results"][part.id]
+        assert (counts["passed"], counts["total"]) == (3, 3), report
 
 
 def visible_tests(directory, extension):

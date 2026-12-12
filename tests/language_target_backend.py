@@ -4,6 +4,7 @@ import json
 import sys
 from pathlib import Path
 
+import language_target_composition as composition
 from language_target_fixtures import EXTENSIONS, render, requested_target
 
 
@@ -20,11 +21,45 @@ CALCULATION_SUMMARY = "Compute twice(n) for an integer n by multiplying it by tw
 CALCULATION_PLAN = "Implement the integer calculation and check negative, zero, and positive inputs."
 
 
+def composition_payload(description, request, project):
+    fields = description["properties"]
+    if "components" in fields and "is_trivial" in fields:
+        return composition.decomposition(description)
+    if "questions" in fields and "acceptance_criteria" in fields:
+        return {"questions": [], "acceptance_criteria": [
+            case["description"] for part in (composition.PARENT, composition.CHILD)
+            for case in composition.cases(part)
+        ]}
+    if description.get("title") == "ResearchReport":
+        payload = {"task_summary": composition.TASK}
+        if "recommended_approach" in fields:
+            payload["recommended_approach"] = composition.PARENT.description
+        return payload
+    if "functions" in fields and "component_id" in fields:
+        part = composition.requested_component(request)
+        return {
+            "component_id": part.id, "name": part.name, "description": part.description,
+            "functions": [{"name": part.function, "description": part.description,
+                           "inputs": [{"name": "n", "type_ref": "int"}], "output_type": "int"}],
+        }
+    if "generated_code" in fields and "test_cases" in fields:
+        part = composition.requested_component(request)
+        interface = project / "contracts" / part.id / "interface.json"
+        contract = json.loads(interface.read_text(encoding="utf-8"))
+        target = requested_target(request)
+        assert target == "ruby", f"Composed Ruby suite requested as {target}"
+        return {"component_id": part.id, "contract_version": contract.get("version", 1),
+                "test_language": target, "generated_code": composition.ruby_suite(part),
+                "test_cases": composition.cases(part)}
+    return None
+
+
 class CalculationModel:
-    def __init__(self, project, events, implementation_response):
+    def __init__(self, project, events, implementation_response, scenario="single"):
         self.project = project
         self.events = events
         self.implementation_response = implementation_response
+        self.scenario = scenario
 
     def set_model(self, model):
         pass
@@ -41,7 +76,12 @@ class CalculationModel:
                                      "request": request}) + "\n")
         if self.project is None:
             raise AssertionError("A configuration-only command requested model work")
-        if "components" in fields and "is_trivial" in fields:
+        composed = None
+        if self.scenario == "composition":
+            composed = composition_payload(description, request, self.project)
+        if composed is not None:
+            payload = composed
+        elif "components" in fields and "is_trivial" in fields:
             payload = {
                 "components": [{"id": "arithmetic", "name": "Arithmetic",
                                 "description": "Compute twice", "children": [], "dependencies": []}],
@@ -113,11 +153,11 @@ class CalculationModel:
 def run_cli():
     from pact import backends
 
-    project_arg, events, implementation_response, *args = sys.argv[1:]
+    project_arg, events, implementation_response, scenario, *args = sys.argv[1:]
     project = Path(project_arg) if project_arg else None
 
     def offline_provider(name, budget, model, repo_path=None):
-        return CalculationModel(project, Path(events), implementation_response)
+        return CalculationModel(project, Path(events), implementation_response, scenario)
 
     # Install at the documented provider factory before loading the CLI.
     backends.create_backend = offline_provider
