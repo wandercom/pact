@@ -47,7 +47,8 @@ import sys
 from pathlib import Path
 
 from pact.config import load_global_config, load_project_config
-from pact.lifecycle import format_run_summary
+from pact.languages import TARGETS
+from pact.lifecycle import format_run_summary, resume_completed_plan
 from pact.project import ProjectManager
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,7 @@ def main() -> None:
     p_init = subparsers.add_parser("init", help="Initialize a new project")
     p_init.add_argument("project_dir", help="Project directory path")
     p_init.add_argument("--budget", type=float, default=10.00, help="Budget cap in dollars")
+    p_init.add_argument("--language", choices=list(TARGETS), help="Project implementation and test language")
     p_init.add_argument("--spec", default=None, metavar="FILE", help="AI-authored .json/.yaml/.yml build spec")
 
     # status
@@ -230,6 +232,10 @@ def main() -> None:
     p_build.add_argument("--competitive", action="store_true", help="Use competitive mode")
     p_build.add_argument("--agents", type=int, default=2, help="Number of competing agents (default: 2)")
     p_build.add_argument("--plan-only", action="store_true", help="Show what would be built without building")
+
+    p_test = subparsers.add_parser("test", help="Execute one component's visible contract tests")
+    p_test.add_argument("project_dir")
+    p_test.add_argument("component_id")
 
     # tree
     p_tree = subparsers.add_parser("tree", help="ASCII tree visualization of decomposition")
@@ -544,6 +550,8 @@ def main() -> None:
         cmd_answer(args)
     elif args.command == "approve":
         cmd_approve(args)
+    elif args.command == "test":
+        asyncio.run(cmd_test(args))
     elif args.command == "validate":
         cmd_validate(args)
     elif args.command == "design":
@@ -551,7 +559,9 @@ def main() -> None:
     elif args.command == "components":
         cmd_components(args)
     elif args.command == "build":
-        asyncio.run(cmd_build(args))
+        status = asyncio.run(cmd_build(args))
+        if status:
+            raise SystemExit(status)
     elif args.command == "tree":
         cmd_tree(args)
     elif args.command == "cost":
@@ -653,7 +663,10 @@ def cmd_wizard(args: argparse.Namespace) -> None:
     project_dir = args.project_dir
 
     if args.config:
-        config = load_wizard_config_from_file(Path(args.config))
+        try:
+            config = load_wizard_config_from_file(Path(args.config))
+        except ValueError as exc:
+            raise SystemExit(f"Invalid wizard config {args.config}: {exc}") from exc
     else:
         questions = build_wizard_questions()
         print("Pact Project Wizard")
@@ -666,7 +679,7 @@ def cmd_wizard(args: argparse.Namespace) -> None:
         config.budget = args.budget
 
     project = ProjectManager(project_dir)
-    project.init(budget=config.budget)
+    project.init(budget=config.budget, language=config.language)
 
     project.task_path.write_text(generate_task_md(config))
     project.sops_path.write_text(generate_sops_md(config))
@@ -817,7 +830,11 @@ def cmd_init(args: argparse.Namespace) -> None:
             raise SystemExit(str(exc)) from exc
 
     project = ProjectManager(args.project_dir)
-    project.init(budget=args.budget)
+    language = getattr(args, "language", None)
+    spec_language = spec.config.get("language") if spec else None
+    if language and spec_language and language != spec_language:
+        raise SystemExit(f"--language {language} conflicts with config.language {spec_language}")
+    project.init(budget=args.budget, language=language or spec_language or "python")
     if spec is not None:
         apply_build_spec(project.project_dir, spec, source_path=args.spec)
 
@@ -1153,12 +1170,20 @@ async def cmd_run(args: argparse.Namespace) -> None:
         print(f"Error: {exc}", file=__import__("sys").stderr)
         __import__("sys").exit(2)
 
+    if getattr(args, "implement", False):
+        project.update_state(resume_completed_plan)
+
     if args.once:
         state = await scheduler.run_once()
     else:
         state = await scheduler.run_forever()
 
     print(format_run_summary(state))
+    paused_on_failure = state.status == "paused" and (
+        state.phase == "diagnose" or any(task.status == "failed" for task in state.component_tasks)
+    )
+    if state.status in ("failed", "budget_exceeded") or paused_on_failure:
+        raise SystemExit(1)
     _kindex_publish_project(args.project_dir)
 
 
@@ -1193,6 +1218,9 @@ async def cmd_daemon(args: argparse.Namespace) -> None:
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(2)
+
+    if getattr(args, "implement", False):
+        project.update_state(resume_completed_plan)
 
     # Resolve polling config: project > global
     poll_integrations = (
@@ -1613,6 +1641,25 @@ def cmd_approve(args: argparse.Namespace) -> None:
         print("No daemon running. Start with: pact daemon <project-dir>")
 
 
+async def cmd_test(args: argparse.Namespace) -> None:
+    from pact.test_harness import run_contract_tests
+
+    project = ProjectManager(args.project_dir)
+    cid = args.component_id
+    if not cid or Path(cid).name != cid or cid in {".", ".."}:
+        raise SystemExit(f"Invalid component ID: {cid!r}")
+    result = await run_contract_tests(
+        project.dev_test_code_path(cid), project.project_dir / "src" / cid,
+        language=project.language, project_dir=project.project_dir,
+        extra_paths=project.child_source_dirs(cid), environment=project.test_environment(),
+    )
+    print(f"{result.passed}/{result.total} passed ({project.language})")
+    for failure in result.failure_details:
+        print(f"{failure.test_id}: {failure.error_message}")
+    if not result.all_passed:
+        raise SystemExit(1)
+
+
 def cmd_validate(args: argparse.Namespace) -> None:
     """Re-run contract validation gate."""
     from pact.contracts import validate_all_contracts
@@ -1730,7 +1777,7 @@ def cmd_components(args: argparse.Namespace) -> None:
                 print(f"  {c['id']}: {c['attempts']} attempt(s) on record")
 
 
-async def cmd_build(args: argparse.Namespace) -> None:
+async def cmd_build(args: argparse.Namespace) -> int:
     """Rebuild a specific component."""
     from pact.budget import BudgetTracker
     from pact.scheduler import Scheduler
@@ -1741,12 +1788,12 @@ async def cmd_build(args: argparse.Namespace) -> None:
 
     if not project.has_state():
         print("No active run. Use 'pact run' or 'pact daemon' first.")
-        return
+        return 1
 
     tree = project.load_tree()
     if not tree:
         print("No decomposition tree found.")
-        return
+        return 1
 
     node = tree.nodes.get(args.component_id)
     if not node:
@@ -1754,7 +1801,7 @@ async def cmd_build(args: argparse.Namespace) -> None:
         print("Available components:")
         for n in tree.nodes.values():
             print(f"  {n.component_id}: {n.name}")
-        return
+        return 1
 
     if getattr(args, "plan_only", False):
         contracts = project.load_all_contracts()
@@ -1773,7 +1820,7 @@ async def cmd_build(args: argparse.Namespace) -> None:
         else:
             print("  Mode: sequential")
         print("\nRun without --plan-only to build.")
-        return
+        return 0
 
     budget = BudgetTracker(
         per_project_cap=project_config.budget or global_config.default_budget,
@@ -1787,25 +1834,25 @@ async def cmd_build(args: argparse.Namespace) -> None:
     else:
         print("  Mode: sequential")
 
-    await scheduler.build_component(
+    state = await scheduler.build_component(
         args.component_id,
         competitive=args.competitive,
         num_agents=args.agents,
     )
 
-    # Show result
-    updated_tree = project.load_tree()
-    if updated_tree:
-        updated_node = updated_tree.nodes.get(args.component_id)
-        if updated_node and updated_node.test_results:
-            tr = updated_node.test_results
-            if tr.all_passed:
-                print(f"\nSUCCESS: {tr.passed}/{tr.total} tests passed")
-            else:
-                print(f"\nFAILED: {tr.passed}/{tr.total} tests passed, "
-                      f"{tr.failed} failed, {tr.errors} errors")
-
     print(f"\nSpend: ${budget.project_spend:.4f}")
+    updated_tree = project.load_tree()
+    updated_node = updated_tree.nodes.get(args.component_id) if updated_tree else None
+    result = updated_node.test_results if updated_node else None
+    if result is None:
+        print(f"Build failed: {state.pause_reason or 'no component test results'}", file=sys.stderr)
+        return 1
+    if not result.all_passed:
+        print(f"FAILED: {result.passed}/{result.total} tests passed, "
+              f"{result.failed} failed, {result.errors} errors")
+        return 1
+    print(f"SUCCESS: {result.passed}/{result.total} tests passed")
+    return 0
 
 
 def cmd_tree(args: argparse.Namespace) -> None:
@@ -2762,6 +2809,7 @@ def cmd_handoff(args: argparse.Namespace) -> None:
         sops=sops,
         learnings=learnings,
         standards_brief=standards_brief,
+        language=project.language,
         max_context_tokens=args.max_tokens,
         boundary_entries=load_register_entries(project.project_dir),
     )
@@ -3082,22 +3130,33 @@ async def cmd_certify(args: argparse.Namespace) -> None:
         cert = project.load_certification()
         if cert is None:
             print("No certification found")
-            return
+            raise SystemExit(1)
+
+        historical = cert.version == "1.0"
+        if historical:
+            print("Historical v1.0 certificate. Its hashes cover the recorded audit artifacts.")
+            print("Run 'pact certify <project>' for fresh certification of the current source and target language.")
 
         valid, issues = verify_certification(cert)
         if not valid:
             print("Certification INVALID:")
             for issue in issues:
                 print(f"  - {issue}")
-            return
+            raise SystemExit(1)
 
         mismatches = verify_artifact_hashes(cert, project)
         if mismatches:
             print("Artifact hash mismatches:")
             for m in mismatches:
                 print(f"  - {m}")
-            return
+            raise SystemExit(1)
 
+        if historical:
+            print(f"Historical self-hash and recorded artifact hashes match (recorded verdict: {cert.verdict}).")
+            raise SystemExit(1)
+
+        if cert.verdict != "pass":
+            raise SystemExit(f"Certification {cert.verdict.upper()}: {cert.summary}")
         print(f"Certification VALID (verdict: {cert.verdict})")
         print(f"  Timestamp: {cert.timestamp}")
         print(f"  Components: {len(cert.components)}")
@@ -3107,7 +3166,8 @@ async def cmd_certify(args: argparse.Namespace) -> None:
     # Full certification run
     from pact.certification import certify
 
-    print("Running certification...")
+    if not getattr(args, "json_output", False):
+        print("Running certification...")
     cert = await certify(project)
 
     # Save
@@ -3138,6 +3198,8 @@ async def cmd_certify(args: argparse.Namespace) -> None:
             print(f"  Emission tests: {total_e}/{total_et} passed")
 
         print(f"  Saved to: {path}")
+    if cert.verdict != "pass":
+        raise SystemExit(1)
 
 
 def cmd_sentinel(args: argparse.Namespace) -> None:

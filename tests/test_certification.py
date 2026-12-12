@@ -52,7 +52,9 @@ def _project_with_contract(tmp_path, *, create_impl: bool = True) -> ProjectMana
         )
     )
     if create_impl:
-        project.impl_src_dir(cid).mkdir(parents=True, exist_ok=True)
+        src = project.impl_src_dir(cid)
+        src.mkdir(parents=True, exist_ok=True)
+        (src / "arithmetic.py").write_text("def twice(n):\n    return n * 2\n")
     return project
 
 
@@ -160,3 +162,34 @@ def test_certify_runs_tests_under_configured_interpreter(tmp_path):
     assert runner.await_count == 3
     for call in runner.await_args_list:
         assert call.kwargs["environment"].python_path == "/opt/venv/bin/python"
+
+
+def test_certificate_detects_changed_source_even_if_results_would_agree(tmp_path):
+    project = _project_with_contract(tmp_path)
+    project.save_emission_test(
+        "comp_a",
+        "from arithmetic import twice\n\ndef test_twice():\n    assert twice(7) == 14\n",
+    )
+    cert = asyncio.run(certify(project))
+    assert cert.verdict == "pass", cert.summary
+    assert cert.emission_results["comp_a"]["passed"] > 0
+    assert verify_artifact_hashes(cert, project) == []
+
+    src = project.impl_src_dir("comp_a") / "arithmetic.py"
+    original = src.read_bytes()
+    src.write_text("def twice(n):\n    return n + n\n")
+    assert verify_artifact_hashes(cert, project)
+    src.write_bytes(original)
+    assert verify_artifact_hashes(cert, project) == []
+
+
+def test_foreign_source_cannot_certify_a_python_component(tmp_path):
+    project = _project_with_contract(tmp_path)
+    # These checks deliberately pass without importing the component. Only the
+    # source requirement can distinguish the two otherwise identical projects.
+    project.save_emission_test("comp_a", "def test_emission():\n    assert 6 * 7 == 42\n")
+    assert asyncio.run(certify(project)).verdict == "pass"
+    src = project.impl_src_dir("comp_a")
+    (src / "arithmetic.py").unlink()
+    (src / "arithmetic.js").write_text("export function twice(n) { return n * 2; }\n")
+    assert asyncio.run(certify(project)).verdict == "fail"

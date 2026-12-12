@@ -10,7 +10,11 @@ Covers:
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -368,6 +372,25 @@ class TestRustTestHelpers:
 # ── File Discovery for Rust ───────────────────────────────────────────
 
 
+def test_rust_inputs_distinguishes_cargo_cache_marker_from_plain_text(tmp_path):
+    from pact.cargo import rust_inputs
+
+    source = tmp_path / "src" / "first" / "target"
+    cache = tmp_path / "src" / "second" / "target"
+    for directory in (source, cache):
+        directory.mkdir(parents=True)
+        (directory / "value.rs").write_text("pub const VALUE: u8 = 7;\n")
+    (source / "CACHEDIR.TAG").write_text("Notes about this source directory.\n")
+    (cache / "CACHEDIR.TAG").write_bytes(
+        b"Signature: 8a477f597d28d172789f06886806bc55\n"
+        b"# This file is a cache directory tag created by cargo.\n"
+        b"# For information about cache directory tags see https://bford.info/cachedir/\n"
+    )
+
+    names = [(tmp_path / entry).relative_to(tmp_path) for entry in rust_inputs(tmp_path)]
+    assert {name for name in names if name.suffix == ".rs"} == {Path("src/first/target/value.rs")}
+
+
 class TestRustFileDiscovery:
     """Tests for discover_source_files and discover_tests with language='rust'."""
 
@@ -451,11 +474,24 @@ class TestRenderStubRust:
         assert "Pricing Engine" in result
         assert "pricing" in result
 
-    def test_includes_serde_import(self):
-        contract = self._make_contract()
-        result = render_stub_rust(contract)
-        assert "use serde::{Deserialize, Serialize};" in result
-        assert "use thiserror::Error;" in result
+    def test_empty_contract_compiles_without_external_crates(self, tmp_path):
+        compiler = shutil.which("rustc")
+        if compiler is None:
+            pytest.skip("Rust compiler (rustc) is unavailable")
+        (tmp_path / "lib.rs").write_text(render_stub_rust(self._make_contract()))
+        # With no Cargo manifest or --extern flags, an unconditional crate
+        # import prevents a dependency-free consumer from building this library.
+        env = {
+            "HOME": str(tmp_path),
+            "PATH": os.environ["PATH"],
+            "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
+            "RUSTUP_AUTO_INSTALL": "0",
+        }
+        compiled = subprocess.run(
+            [compiler, "--edition=2021", "--crate-type=lib", "--emit=metadata", "lib.rs"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert compiled.returncode == 0, compiled.stderr
 
     def test_renders_struct_type(self):
         contract = self._make_contract(

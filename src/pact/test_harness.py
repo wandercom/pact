@@ -12,16 +12,22 @@ Supports tiered evaluation:
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+import json
 import logging
 import os
 import re
+import shutil
 import sys
+import tempfile
+from pact.languages import component_source_files, target_for
+
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from pact.schemas import EnvironmentSpec
+    from pact.config import EnvironmentSpec
 
 from pact.schemas import TestFailure, TestResults
 
@@ -57,8 +63,7 @@ def select_test_files(
         standard: Contract test suite only
         exhaustive: Contract + Goodhart + emission compliance
     """
-    ext_map = {"typescript": ".test.ts", "rust": ".rs", "python": ".py"}
-    ext = ext_map.get(language, ".py")
+    ext = target_for(language).test_extension
     tests_dir = project_dir / "tests" / component_id
     files: list[Path] = []
 
@@ -112,10 +117,10 @@ async def _run_test_subprocess(
     env: dict[str, str],
     cwd: str,
     timeout: int,
-) -> tuple[str, str]:
+) -> tuple[int, str, str]:
     """Run a test subprocess with timeout and error handling.
 
-    Returns (stdout, stderr) as decoded strings.
+    Returns the exit status and decoded stdout and stderr.
     Raises TestSubprocessError on timeout or execution failure.
     """
     try:
@@ -130,11 +135,13 @@ async def _run_test_subprocess(
             proc.communicate(), timeout=timeout,
         )
     except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
         raise TestSubprocessError("timeout", f"Tests timed out after {timeout}s")
     except Exception as e:
         raise TestSubprocessError("execution", str(e))
 
-    return stdout.decode(errors="replace"), stderr.decode(errors="replace")
+    return proc.returncode, stdout.decode(errors="replace"), stderr.decode(errors="replace")
 
 
 def _error_results(test_id: str, message: str) -> TestResults:
@@ -145,6 +152,12 @@ def _error_results(test_id: str, message: str) -> TestResults:
     )
 
 
+def _checked_results(results: TestResults, status: int, stdout: str, stderr: str) -> TestResults:
+    if (status or not results.passed) and not (results.failed or results.errors):
+        return _error_results("execution", f"Test runner exited {status}; {results.passed} passed.\n{(stdout + stderr)[-4000:]}")
+    return results
+
+
 async def run_contract_tests(
     test_file: Path,
     impl_dir: Path,
@@ -153,16 +166,17 @@ async def run_contract_tests(
     extra_paths: list[Path] | None = None,
     language: str = "python",
     project_dir: Path | None = None,
+    evidence_root: Path | None = None,
 ) -> TestResults:
     """Run tests on a contract test file against an implementation.
 
     Args:
-        test_file: Path to the contract test file (.py or .ts).
+        test_file: The selected visible, hidden, or emission suite.
         impl_dir: Path to the implementation source directory.
         timeout: Max seconds to wait for tests.
         extra_paths: Additional directories to add to the module path
             (PYTHONPATH for Python, NODE_PATH for TypeScript).
-        language: Test language — "python" (default) or "typescript".
+        language: Configured project target.
         project_dir: Project root directory (where package.json / vitest.config.ts
             live). Used as cwd for TypeScript tests. If None, discovered by
             walking up from impl_dir looking for pact.yaml.
@@ -170,18 +184,34 @@ async def run_contract_tests(
     Returns:
         TestResults with pass/fail counts and failure details.
     """
-    if language == "typescript":
-        return await run_typescript_tests(
-            test_file, impl_dir, extra_paths=extra_paths, timeout=timeout,
-            project_dir=project_dir,
-        )
-
-    if language == "rust":
-        return await run_rust_tests(
-            impl_dir, timeout=timeout, project_dir=project_dir,
-        )
-
-    if not test_file.exists():
+    target = target_for(language)
+    if project_dir:
+        root = Path(project_dir).resolve()
+        for path in [impl_dir, *(extra_paths or [])]:
+            if ".." in path.parts or not path.resolve().is_relative_to(root):
+                return _error_results("setup", f"Source path outside project: {path}")
+        if ".." in test_file.parts or not test_file.resolve().is_relative_to((evidence_root or root).resolve()):
+            return _error_results("setup", f"Test file outside evidence root: {test_file}")
+    test_file = test_file.resolve()
+    impl_dir = impl_dir.resolve()
+    extra_paths = [path.resolve() for path in (extra_paths or [])]
+    if project_dir is not None:
+        project_dir = project_dir.resolve()
+    elif language in ("rust", "typescript", "javascript"):
+        roots = [impl_dir, *impl_dir.parents]
+        package = "Cargo.toml" if language == "rust" else "package.json"
+        project_dir = next((root for marker in ("pact.yaml", package)
+                            for root in roots if (root / marker).is_file()), None)
+    if test_file.suffix != target.extension:
+        return _error_results("setup", f"Expected {target.extension} test for {language}: {test_file}")
+    source_dirs = [impl_dir, *(extra_paths or [])]
+    if project_dir is not None or language != "python":
+        try:
+            for directory in source_dirs:
+                component_source_files(directory, language)
+        except (ValueError, OSError) as exc:
+            return _error_results("setup", str(exc))
+    if not test_file.is_file():
         return TestResults(
             total=0, passed=0, failed=0, errors=1,
             failure_details=[TestFailure(
@@ -190,13 +220,41 @@ async def run_contract_tests(
             )],
         )
 
-    parts = [str(impl_dir), str(impl_dir.parent)]
-    if extra_paths:
-        parts.extend(str(p) for p in extra_paths)
-    env_path = ":".join(parts)
+    if language != "python":
+        if language in ("typescript", "javascript"):
+            framework = _js_suite_framework(test_file, project_dir)
+            if framework != "node:test":
+                try:
+                    return await run_typescript_tests(
+                        test_file, impl_dir, extra_paths, timeout, project_dir,
+                        framework=framework, environment=environment,
+                    )
+                except (OSError, ValueError) as exc:
+                    return _error_results("setup", str(exc))
+        from pact.native_runner import run_native_suite
+        return await run_native_suite(
+            test_file, impl_dir, language, extra_paths, environment, timeout, project_dir, evidence_root,
+        )
+
+    # Older compositions placed their importable modules one level below the
+    # component. Keep the selected parent and children ahead of sibling packages.
+    if project_dir is None:
+        # Standalone callers own module resolution and may provide the entire implementation
+        # through EnvironmentSpec or extra_paths.
+        roots = [impl_dir, impl_dir.parent, *extra_paths]
+    else:
+        roots = []
+        for directory in source_dirs:
+            roots.append(directory)
+            if (directory / "src").is_dir():
+                roots.append(directory / "src")
+        roots.append(impl_dir.parent)
+    env_path = os.pathsep.join(map(str, roots))
 
     if environment:
         env = environment.build_env(env_path)
+        if project_dir is not None and env.get("PYTHONPATH") != env_path:
+            env["PYTHONPATH"] = os.pathsep.join(filter(None, [env_path, env.get("PYTHONPATH")]))
     else:
         # Default: inherit parent PATH (fixes the 0/0 test failure root cause)
         env = {
@@ -206,14 +264,14 @@ async def run_contract_tests(
 
     python = environment.python_path if environment else sys.executable
     cmd = [
-        python, "-m", "pytest",
+        python, *(["-P"] if project_dir is not None else []), "-m", "pytest",
         str(test_file),
         "-v", "--tb=short", "--no-header",
         f"--rootdir={impl_dir.parent}",
     ]
 
     try:
-        stdout_text, stderr_text = await _run_test_subprocess(
+        rc, stdout_text, stderr_text = await _run_test_subprocess(
             cmd, env, str(impl_dir.parent), timeout,
         )
     except TestSubprocessError as e:
@@ -227,7 +285,15 @@ async def run_contract_tests(
             "environment.python_path to an interpreter that has it",
         )
 
-    return parse_pytest_output(stdout_text, stderr_text)
+    results = parse_pytest_output(stdout_text, stderr_text)
+    if results.errors and not results.failure_details:
+        # A collection error can have a summary count without a pytest node ID.
+        output = stdout_text + stderr_text
+        cause = next((line[4:].strip() for line in output.splitlines() if line.startswith("E   ")), "")
+        results.failure_details.append(TestFailure(
+            test_id=test_file.name, error_message=(cause or output.strip()[-1000:])[:1000],
+        ))
+    return _checked_results(results, rc, stdout_text, stderr_text)
 
 
 def parse_pytest_output(stdout: str, stderr: str) -> TestResults:
@@ -238,43 +304,31 @@ def parse_pytest_output(stdout: str, stderr: str) -> TestResults:
     errors = 0
     failures: list[TestFailure] = []
 
-    # Parse individual test lines (pytest -v format)
-    for line in stdout.splitlines():
-        if " PASSED" in line:
-            total += 1
-            passed += 1
-        elif " FAILED" in line:
-            total += 1
-            failed += 1
-            test_name = line.split(" FAILED")[0].strip()
-            failures.append(TestFailure(
-                test_id=test_name,
-                error_message="FAILED",
-                stdout=stdout,
-                stderr=stderr,
-            ))
-        elif " ERROR" in line:
-            total += 1
-            errors += 1
-            test_name = line.split(" ERROR")[0].strip()
-            failures.append(TestFailure(
-                test_id=test_name,
-                error_message="ERROR",
-                stdout=stdout,
-                stderr=stderr,
-            ))
-
-    # Fallback: parse summary line "X passed, Y failed, Z errors"
-    if total == 0:
-        summary = re.search(
-            r"(\d+) passed(?:.*?(\d+) failed)?(?:.*?(\d+) error)?",
-            stdout,
+    # Count verbose outcomes only on pytest node IDs. Tracebacks and captured
+    # output can also contain the words PASSED, FAILED, or ERROR.
+    outcomes = re.findall(
+        r"^(\S.*?::.+?) (PASSED|FAILED|ERROR)(?:\s+\[.*?\])?\s*$", stdout, re.M
+    )
+    for node_id, status in outcomes:
+        passed += status == "PASSED"
+        failed += status == "FAILED"
+        errors += status == "ERROR"
+        if status != "PASSED":
+            failures.append(TestFailure(test_id=node_id, error_message=status,
+                                        stdout=stdout, stderr=stderr))
+    # The final summary is authoritative even when an error occurred during
+    # teardown after a test passed, or pytest was configured for quiet output.
+    for line in reversed(stdout.splitlines()):
+        summary = re.fullmatch(
+            r"[= ]*((?:\d+ [a-zA-Z]+(?:, )?)+)(?: in [\d.:]+s)?[= ]*", line.strip()
         )
         if summary:
-            passed = int(summary.group(1))
-            failed = int(summary.group(2) or 0)
-            errors = int(summary.group(3) or 0)
-            total = passed + failed + errors
+            counts = {kind: int(n) for n, kind in re.findall(r"(\d+) (\w+)", summary[1])}
+            passed = counts.get("passed", 0)
+            failed = counts.get("failed", 0)
+            errors = counts.get("error", counts.get("errors", 0))
+            break
+    total = passed + failed + errors
 
     # If still nothing parsed, check for collection errors.
     # Use specific pytest error patterns to avoid false positives from test
@@ -285,11 +339,11 @@ def parse_pytest_output(stdout: str, stderr: str) -> TestResults:
         "error during collection",
         "= ERRORS =",
         "INTERNALERROR",
-        "no tests ran",
     )
-    if total == 0 and any(m in combined for m in _COLLECTION_ERROR_MARKERS):
+    collection_error = any(m in combined for m in _COLLECTION_ERROR_MARKERS)
+    if total == 0 and (collection_error or "no tests ran" in combined):
         errors = 1
-        total = 1
+        total = int(collection_error)
         failures.append(TestFailure(
             test_id="collection",
             error_message="Failed to collect tests",
@@ -311,87 +365,180 @@ def parse_pytest_output(stdout: str, stderr: str) -> TestResults:
 # ── TypeScript / Vitest support ──────────────────────────────────────
 
 
+def _js_suite_framework(test_file: Path, project_dir: Path | None) -> str:
+    source = test_file.read_text()
+    packages = {"node:test": "node:test", "vitest": "vitest", "@jest/globals": "jest"}
+    imports = re.findall(
+        r"""(?:\bfrom\s*|\b(?:import|require)\s*\(?\s*)['"](node:test|vitest|@jest/globals)['"]""",
+        source,
+    )
+    if imports:
+        return packages[imports[0]]
+    # Older suites may use globals supplied by their installed project runner.
+    if project_dir:
+        from pact.config import load_project_config
+
+        configured = load_project_config(project_dir).test_framework
+        if configured in ("jest", "vitest"):
+            return configured
+    if re.search(r"\b(?:describe|it|test|expect)\s*[.(]", source):
+        return "jest" if test_file.suffix == ".js" else "vitest"
+    return "node:test"
+
+
+@contextmanager
+def _installed_js_suite(test_file: Path, source_dirs: list[Path], project: Path):
+    """Give legacy sibling imports the selected implementation in project runner scope."""
+    suite = test_file.resolve()
+    modules = {}
+    for directory in source_dirs:
+        for module in directory.rglob(f"*{suite.suffix}"):
+            if module.is_file() and not module.name.endswith((".test.js", ".test.ts")):
+                modules.setdefault(module.stem, []).append(module)
+    imports = re.findall(
+        r"""(?:\bfrom\s*|\b(?:import|require)\s*\(?\s*)['"]\./(?:src/)?([^/'"]+)['"]""",
+        suite.read_text(),
+    )
+    siblings = {Path(name).stem for name in imports} & modules.keys()
+    if not siblings and suite.is_relative_to(project.resolve()):
+        yield suite
+        return
+
+    # A sibling temporary suite retains ../../src and the project's package/config
+    # lookup, without writing source files into the canonical evidence directory.
+    parent = suite.parent.parent if suite.is_relative_to(project.resolve()) else project / "tests"
+    parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="pact-run-", dir=parent) as temporary:
+        cwd = Path(temporary)
+        source_names = {p.name for group in modules.values() for p in group}
+        for sibling in suite.parent.iterdir():
+            if sibling != suite and sibling.name != "src" and sibling.name not in source_names:
+                (cwd / sibling.name).symlink_to(sibling, target_is_directory=sibling.is_dir())
+        for name, paths in modules.items():
+            if len(paths) == 1:
+                (cwd / paths[0].name).symlink_to(paths[0].resolve())
+            elif name in siblings:
+                raise ValueError(f"Ambiguous component module {name} in {source_dirs}")
+        source_root = source_dirs[0].resolve()
+        if (source_root / "src").is_dir():
+            source_root = source_root / "src"
+        (cwd / "src").symlink_to(source_root, target_is_directory=True)
+        selected = cwd / suite.name
+        shutil.copyfile(suite, selected)
+        yield selected
+
+
 async def run_typescript_tests(
     test_file: Path,
     src_dir: Path,
     extra_paths: list[Path] | None = None,
     timeout: int = 120,
     project_dir: Path | None = None,
+    *,
+    framework: str = "auto",
+    environment: "EnvironmentSpec | None" = None,
 ) -> TestResults:
-    """Run vitest (or fall back to jest) on a TypeScript contract test file.
-
-    Args:
-        test_file: Path to the contract test .ts file.
-        src_dir: Path to the implementation source directory (added to NODE_PATH).
-        extra_paths: Additional directories to add to NODE_PATH.
-        timeout: Max seconds to wait for tests.
-        project_dir: Project root directory (where package.json / vitest.config.ts
-            live). Used as cwd for vitest. If None, discovered by walking up
-            from src_dir looking for pact.yaml.
-
-    Returns:
-        TestResults with pass/fail counts and failure details.
-    """
-    if not test_file.exists():
-        return TestResults(
-            total=0, passed=0, failed=0, errors=1,
-            failure_details=[TestFailure(
-                test_id="setup",
-                error_message=f"Test file not found: {test_file}",
-            )],
-        )
-
-    # Resolve project root: walk up from src_dir looking for pact.yaml
+    """Run the project's installed Vitest or Jest and count assertions from the selected file."""
+    if not test_file.is_file():
+        return _error_results("setup", f"Test file not found: {test_file}")
     if project_dir is None:
-        candidate = src_dir
-        while candidate != candidate.parent:
-            if (candidate / "pact.yaml").exists():
-                project_dir = candidate
-                break
-            candidate = candidate.parent
-        if project_dir is None:
-            # Fallback: use src_dir.parent (legacy behaviour)
-            project_dir = src_dir.parent
-
-    # Build NODE_PATH
-    node_parts = [str(src_dir), str(src_dir.parent)]
-    if extra_paths:
-        node_parts.extend(str(p) for p in extra_paths)
-    node_path = ":".join(node_parts)
-
-    env = {
-        "NODE_PATH": node_path,
-        "NODE_NO_WARNINGS": "1",
-        "PATH": os.environ.get("PATH", "/usr/bin:/usr/local/bin"),
-        # Inherit HOME so npx can locate global caches
-        "HOME": os.environ.get("HOME", ""),
-    }
-
-    # Prefer vitest; fall back to jest if vitest is unavailable
-    cmd = [
-        "npx", "vitest", "run", str(test_file),
-        "--reporter=verbose", "--no-color",
-    ]
-
-    try:
-        stdout_text, stderr_text = await _run_test_subprocess(
-            cmd, env, str(project_dir), timeout,
+        project_dir = next(
+            (p for p in [src_dir, *src_dir.parents] if (p / "pact.yaml").is_file()),
+            src_dir.parent,
         )
-    except TestSubprocessError as e:
-        return _error_results(e.test_id, e.message)
+    env = (
+        environment.build_env("")
+        if environment
+        else {"PATH": os.environ.get("PATH", os.defpath)}
+    )
+    env.update(
+        NODE_PATH=os.pathsep.join(
+            map(str, [src_dir, src_dir.parent, *(extra_paths or [])])
+        ),
+        NODE_NO_WARNINGS="1",
+        PACT_IMPL_DIR=str(src_dir.resolve()),
+    )
+    if "HOME" in os.environ:
+        env.setdefault("HOME", os.environ["HOME"])
+    candidates = ("vitest", "jest") if framework == "auto" else (framework,)
+    for runner in candidates:
+        if runner not in {"vitest", "jest"}:
+            raise ValueError(f"Unsupported JavaScript suite runner: {runner}")
+        installed = project_dir / "node_modules" / ".bin" / runner
+        executable = (
+            str(installed.resolve())
+            if installed.is_file()
+            else shutil.which(runner, path=env["PATH"])
+        )
+        if executable:
+            break
+    else:
+        return _error_results(
+            "environment",
+            f"Install {' or '.join(candidates)} for the suite {test_file}",
+        )
 
-    # If vitest was not found, retry with jest
-    if "vitest" in stderr_text.lower() and "not found" in stderr_text.lower():
-        logger.info("vitest not found, falling back to jest")
-        cmd = ["npx", "jest", str(test_file), "--verbose"]
+    with (
+        tempfile.TemporaryDirectory(prefix="pact-js-report-") as tmp,
+        _installed_js_suite(test_file, [src_dir, *(extra_paths or [])], project_dir) as selected,
+    ):
+        report = Path(tmp) / "results.json"
+        if runner == "vitest":
+            cmd = [
+                executable,
+                "run",
+                str(selected),
+                "--reporter=json",
+                f"--outputFile={report}",
+            ]
+        else:
+            package = project_dir / "package.json"
+            if package.is_file() and json.loads(package.read_text()).get("type") == "module":
+                options = env.get("NODE_OPTIONS", "")
+                if "--experimental-vm-modules" not in options.split():
+                    env["NODE_OPTIONS"] = (options + " --experimental-vm-modules").strip()
+            cmd = [
+                executable,
+                "--runInBand",
+                "--runTestsByPath",
+                str(selected),
+                "--json",
+                f"--outputFile={report}",
+            ]
         try:
-            stdout_text, stderr_text = await _run_test_subprocess(
-                cmd, env, str(project_dir), timeout,
+            status, stdout, stderr = await _run_test_subprocess(
+                cmd, env, str(project_dir), timeout
             )
-        except TestSubprocessError as e:
-            return _error_results(e.test_id, f"{e.message} (jest fallback)")
-
-    return parse_vitest_output(stdout_text, stderr_text)
+            if not report.is_file():
+                return _error_results(
+                    "execution",
+                    f"{runner} produced no run report.\n{(stdout + stderr)[-4000:]}",
+                )
+            files = json.loads(report.read_text())["testResults"]
+            assertions = [
+                assertion
+                for file in files
+                if (project_dir / file["name"]).resolve() == selected
+                for assertion in file["assertionResults"]
+            ]
+            passed = sum(a["status"] == "passed" for a in assertions)
+            failures = [
+                TestFailure(
+                    test_id=a.get("fullName", test_file.name),
+                    error_message="\n".join(a.get("failureMessages", [])) or "FAILED",
+                )
+                for a in assertions
+                if a["status"] == "failed"
+            ]
+            result = TestResults(
+                total=passed + len(failures),
+                passed=passed,
+                failed=len(failures),
+                failure_details=failures,
+            )
+            return _checked_results(result, status, stdout, stderr)
+        except (TestSubprocessError, OSError, ValueError, TypeError, KeyError) as exc:
+            return _error_results("execution", f"{runner}: {exc}")
 
 
 def parse_vitest_output(stdout: str, stderr: str) -> TestResults:
@@ -525,16 +672,16 @@ async def run_rust_tests(
         "CARGO_TERM_COLOR": "never",
     }
 
-    cmd = ["cargo", "test", "--", "--format=terse"]
+    cmd = ["cargo", "test", "--offline", "--", "--format=pretty"]
 
     try:
-        stdout_text, stderr_text = await _run_test_subprocess(
+        rc, stdout_text, stderr_text = await _run_test_subprocess(
             cmd, env, str(project_dir), timeout,
         )
     except TestSubprocessError as e:
         return _error_results(e.test_id, e.message)
 
-    return parse_cargo_test_output(stdout_text, stderr_text)
+    return _checked_results(parse_cargo_test_output(stdout_text, stderr_text), rc, stdout_text, stderr_text)
 
 
 def parse_cargo_test_output(stdout: str, stderr: str) -> TestResults:

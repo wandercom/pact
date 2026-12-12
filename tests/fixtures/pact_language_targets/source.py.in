@@ -1,0 +1,29 @@
+import json
+import os
+
+
+def record_twice_event(event):
+    path = os.environ.get("PACT_EVENT_LOG")
+    if path:
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.write(json.dumps(event) + "\n")
+
+
+def twice(n: int) -> int:
+    return n * 2
+
+
+class CLASS_NAME:
+    def __init__(self, event_handler=record_twice_event):
+        self.event_handler = event_handler
+
+    def twice(self, n: int) -> int:
+        key = "PACT:COMPONENT_ID:twice"
+        self.event_handler({"event": "invoked", "pact_key": key, "input_classification": []})
+        try:
+            result = twice(n)
+        except Exception:
+            self.event_handler({"event": "error", "pact_key": key})
+            raise
+        self.event_handler({"event": "completed", "pact_key": key, "output_classification": []})
+        return result

@@ -13,6 +13,8 @@ Two independent levers:
 
 from __future__ import annotations
 
+from pact.languages import module_filename, target_for
+
 import asyncio
 import logging
 import time
@@ -27,13 +29,14 @@ from pact.agents.code_author import author_code
 from pact.backends.agent_runtime import provider_for_backend, session_id_for_project
 from pact.boundary_register import load_register_entries
 from pact.interface_stub import get_required_exports
-from pact.project import ProjectManager
+from pact.project import ProjectManager, confined_path
 from pact.resolution import ScoredAttempt, format_resolution_summary, select_winner
 from pact.schemas import (
     ComponentContract,
     ContractTestSuite,
     DecompositionTree,
     TestResults,
+    TestFailure,
 )
 from pact.test_harness import run_contract_tests
 
@@ -191,9 +194,24 @@ def _sanitize_filename(filename: str) -> str:
     already written under impl_src_dir (which IS the src/ directory).
     Writing src/module.py under src/ creates src/src/module.py.
     """
-    if filename.startswith("src/"):
-        return filename[4:]
-    return filename
+    name = filename.removeprefix("src/")
+    path = Path(name)
+    if not path.name or path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"Invalid implementation filename: {filename!r}")
+    return name
+
+
+def _write_implementation(src_dir: Path, files: dict[str, str], language: str) -> None:
+    target = target_for(language)
+    paths = {
+        confined_path(src_dir, src_dir / _sanitize_filename(name)): content
+        for name, content in files.items()
+    }
+    if not any(path.suffix == target.extension and content.strip() for path, content in paths.items()):
+        raise ValueError(f"Author returned no {target.extension} implementation for {target.name}")
+    for path, content in paths.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
 
 
 def _find_defined_names(source: str) -> set[str]:
@@ -334,6 +352,9 @@ def validate_and_fix_exports(
         return []
 
     is_ts = language == "typescript"
+    if language not in ("python", "typescript"):
+        # The native compiler or runtime resolves these exports.
+        return []
     file_glob = "*.ts" if is_ts else "*.py"
 
     # Collect all defined names across ALL implementation files
@@ -638,13 +659,17 @@ async def implement_component(
         # Save implementation files
         src_dir = project.impl_src_dir(component_id)
         last_source = dict(result.files)  # Save for patch mode on next attempt
-        for filename, content in result.files.items():
-            filepath = src_dir / _sanitize_filename(filename)
-            filepath.parent.mkdir(parents=True, exist_ok=True)
-            filepath.write_text(content)
+        try:
+            _write_implementation(src_dir, result.files, language)
+        except ValueError as exc:
+            prior_failures.append(str(exc))
+            last_test_results = TestResults(errors=1, failure_details=[
+                TestFailure(test_id="implementation", error_message=str(exc)),
+            ])
+            continue
 
         # Pydantic v1→v2 mechanical fixes (Python only, before running tests)
-        if not is_ts:
+        if language == "python":
             for py_file in src_dir.rglob("*.py"):
                 original = py_file.read_text()
                 fixed, fixes = _fix_pydantic_v1_patterns(original)
@@ -734,7 +759,7 @@ async def implement_component(
     logger.error(
         "Component %s failed after %d attempts", component_id, max_attempts,
     )
-    return test_results
+    return last_test_results or TestResults(errors=1)
 
 
 async def implement_component_iterative(
@@ -780,7 +805,6 @@ async def implement_component_iterative(
     from pact.interface_stub import render_handoff_brief
 
     language = project.language
-    is_ts = language == "typescript"
 
     # Build the handoff brief
     all_contracts = dict(dependency_contracts or {})
@@ -800,6 +824,7 @@ async def implement_component_iterative(
         test_results=prior_test_results,
         strategic_context=strategic_ctx,
         processing_register=contract.processing_register,
+        language=language,
         include_test_code=False,  # Agent reads test file directly
         boundary_entries=load_register_entries(project.project_dir),
     )
@@ -827,29 +852,11 @@ The previous attempt scored {prior_test_results.passed}/{prior_test_results.tota
             for fd in prior_test_results.failure_details[:10]:
                 prior_context += f"  - {fd.test_id}: {fd.error_message}\n"
 
-    if is_ts:
-        prompt = f"""You are implementing a software component. Here is your complete handoff brief:
+    if language != "python":
+        prompt = f"""{handoff}
 
-{handoff}
-
-## Your Task
-
-Implement this component so ALL tests pass. You have full tool access.
-
-1. Read the test file: {test_file}
-2. Write your implementation in: {src_dir}/
-3. The main module should be: {src_dir}/{module_name}.ts
-4. Run tests: npx vitest run {test_file}
-5. If tests fail, read the errors, fix your code, and re-run
-6. Keep iterating until ALL tests pass
-
-Rules:
-- All type names and function signatures must match the contract EXACTLY
-- Use TypeScript strict mode
-- Use named exports only (no default exports)
-- Use `unknown` instead of `any`; narrow types with type guards
-- Handle all error cases from the contract using typed Error subclasses
-- The test file imports from './src/{module_name}' — your module must be importable from there
+Implement the contract in {src_dir / module_filename(component_id, language)}.
+Read {test_file}. Run pact test . {component_id} and fix failures until all contract tests pass.
 {prior_context}"""
     else:
         prompt = f"""You are implementing a software component. Here is your complete handoff brief:
@@ -916,7 +923,7 @@ Rules:
         logger.error("Iterative implementation failed for %s: %s", component_id, e)
 
     # Belt-and-suspenders: apply Pydantic v1→v2 post-processing (Python only)
-    if not is_ts:
+    if language == "python":
         for py_file in src_dir.rglob("*.py"):
             try:
                 original = py_file.read_text()
@@ -1003,8 +1010,6 @@ async def implement_component_interactive(
     from pact.backends.claude_code_team import AgentTask
 
     language = project.language
-    is_ts = language == "typescript"
-
     all_contracts = dict(dependency_contracts or {})
     all_contracts[contract.component_id] = contract
 
@@ -1020,6 +1025,7 @@ async def implement_component_interactive(
         learnings=learnings,
         strategic_context=strategic_ctx,
         processing_register=contract.processing_register,
+        language=language,
         include_test_code=False,  # Agent reads test file directly
         boundary_entries=load_register_entries(project.project_dir),
     )
@@ -1033,28 +1039,11 @@ async def implement_component_interactive(
     src_dir = project.impl_src_dir(component_id)
     src_dir.mkdir(parents=True, exist_ok=True)
 
-    if is_ts:
-        prompt = f"""You are implementing a software component. Here is your handoff brief:
+    if language != "python":
+        prompt = f"""{handoff}
 
-{handoff}
-
-## Instructions
-
-1. Read the test file at: {test_file}
-2. Implement the component in: {src_dir}/
-3. Create a TypeScript module that implements all types and functions from the contract
-4. Run the tests with: npx vitest run {test_file}
-5. If tests fail, read the errors, fix your implementation, and re-run
-6. Iterate until ALL tests pass
-7. When done, write a file at {src_dir}/DONE.txt containing "PASSED" if all tests passed
-
-Important:
-- All type names and function signatures must match the interface stub EXACTLY
-- Use named exports only (no default exports)
-- Use TypeScript strict mode; use `unknown` instead of `any`
-- Handle all error cases as specified using typed Error subclasses
-- Dependencies should be accepted as constructor/function parameters (dependency injection)
-"""
+Implement the contract in {src_dir / module_filename(component_id, language)}.
+Read {test_file}. Run pact test . {component_id} and fix failures until all contract tests pass."""
     else:
         prompt = f"""You are implementing a software component. Here is your handoff brief:
 
@@ -1163,10 +1152,14 @@ async def _run_one_competitor(
 
         # Save to attempt directory (not main src)
         src_dir = project.attempt_src_dir(component_id, attempt_id)
-        for filename, content in result.files.items():
-            filepath = src_dir / _sanitize_filename(filename)
-            filepath.parent.mkdir(parents=True, exist_ok=True)
-            filepath.write_text(content)
+        try:
+            _write_implementation(src_dir, result.files, language)
+        except ValueError as exc:
+            prior_failures.append(str(exc))
+            last_test_results = TestResults(errors=1, failure_details=[
+                TestFailure(test_id="implementation", error_message=str(exc)),
+            ])
+            continue
 
         project.save_attempt_metadata(component_id, attempt_id, {
             "attempt": attempt,

@@ -24,6 +24,8 @@ Six output formats:
 
 from __future__ import annotations
 
+from pact.languages import source_instructions, target_for
+
 import hashlib
 
 from pact.schemas import (
@@ -634,9 +636,13 @@ def _render_function_ts(func: FunctionContract) -> list[str]:
     return_ts = _map_type_ts(func.output_type)
 
     params: list[str] = []
-    for inp in func.inputs:
+    last_required = max((i for i, field in enumerate(func.inputs) if field.required), default=-1)
+    for i, inp in enumerate(func.inputs):
         ts_type = _map_type_ts(inp.type_ref)
-        optional_mark = "" if inp.required else "?"
+        # Only trailing parameters can use "?". Earlier slots accept explicit undefined.
+        optional_mark = "?" if i > last_required else ""
+        if not inp.required and i < last_required:
+            ts_type += " | undefined"
         p = f"  {inp.name}{optional_mark}: {ts_type}"
         # Add inline validator comment
         if inp.validators:
@@ -646,15 +652,14 @@ def _render_function_ts(func: FunctionContract) -> list[str]:
             p += ","
         params.append(p)
 
-    async_prefix = "async " if func.is_async else ""
     if params:
-        lines.append(f"export {async_prefix}function {func.name}(")
+        lines.append(f"export declare function {func.name}(")
         lines.extend(params)
         ret_type = f"Promise<{return_ts}>" if func.is_async else return_ts
         lines.append(f"): {ret_type};")
     else:
         ret_type = f"Promise<{return_ts}>" if func.is_async else return_ts
-        lines.append(f"export {async_prefix}function {func.name}(): {ret_type};")
+        lines.append(f"export declare function {func.name}(): {ret_type};")
 
     return lines
 
@@ -1004,10 +1009,9 @@ def render_stub_rust(contract: ComponentContract) -> str:
         lines.append(f"// {contract.description}")
     lines.append("")
 
-    # Common imports
-    lines.append("use serde::{Deserialize, Serialize};")
-    lines.append("use thiserror::Error;")
-    lines.append("")
+    if any(t.kind in ("enum", "struct") for t in contract.types):
+        lines.append("use serde::{Deserialize, Serialize};")
+        lines.append("")
 
     # Invariants (module-level)
     if contract.invariants:
@@ -1244,6 +1248,86 @@ def _render_function_rust(func: FunctionContract) -> list[str]:
     lines.append("}")
 
     return lines
+
+
+def _go_type(ref: str) -> str:
+    types = {"str": "string", "int": "int", "float": "float64", "bool": "bool",
+             "bytes": "[]byte", "list": "[]any", "dict": "map[string]any",
+             "any": "any", "Any": "any", "None": "any", "object": "any"}
+    if ref.startswith("list[") and ref.endswith("]"):
+        return "[]" + _go_type(ref[5:-1])
+    return types.get(ref, ref if ref.isidentifier() else "any")
+
+
+def _php_type(ref: str, structs: set[str]) -> str:
+    if ref in structs:
+        return ref
+    base = ref.split("[", 1)[0]
+    return {"str": "string", "bytes": "string", "int": "int", "float": "float",
+            "bool": "bool", "list": "array", "dict": "array"}.get(base, "mixed")
+
+
+def _render_native_stub(contract: ComponentContract, language: str) -> str:
+    prefix = "#" if language == "ruby" else "//"
+    lines = {"php": ["<?php"], "go": ["package pactcomponent"], "ruby": []}[language]
+    structs = {t.name for t in contract.types if t.kind == "struct"}
+    for t in contract.types:
+        if t.kind == "primitive":
+            continue
+        fields = ", ".join(f"{f.name}: {f.type_ref}" for f in t.fields)
+        detail = fields or ", ".join(t.variants or t.inner_types) or t.item_type
+        lines.append(f"{prefix} {t.name} ({t.kind}): {detail}")
+        if language == "go":
+            if t.kind == "struct":
+                lines.append(f"type {t.name} struct {{")
+                lines.extend(f"    {f.name} {_go_type(f.type_ref)}" for f in t.fields)
+                lines.append("}")
+            elif t.kind == "enum":
+                lines.append(f"type {t.name} string")
+            elif t.kind == "list":
+                lines.append(f"type {t.name} []{_go_type(t.item_type or 'any')}")
+            else:
+                lines.append(f"type {t.name} = any")
+        elif t.kind == "struct":
+            if language == "php":
+                lines.append(f"class {t.name} {{")
+                lines.extend(f"    public {_php_type(f.type_ref, structs)} ${f.name};" for f in t.fields)
+                lines.append("}")
+            else:
+                lines.append(f"class {t.name}")
+                if t.fields:
+                    lines.append("  attr_accessor " + ", ".join(f":{f.name}" for f in t.fields))
+                lines.append("end")
+    for func in contract.functions:
+        args = ", ".join(f"{f.name}: {f.type_ref}" for f in func.inputs)
+        lines.append(f"{prefix} {func.name}({args}) -> {func.output_type}")
+        if language == "go":
+            args = ", ".join(f"{f.name} {_go_type(f.type_ref)}" for f in func.inputs)
+            result = "" if func.output_type == "None" else " " + _go_type(func.output_type)
+            lines.append(f'func {func.name}({args}){result} {{ panic("interface stub") }}')
+        elif language == "php":
+            params = []
+            for field in func.inputs:
+                hint = _php_type(field.type_ref, structs)
+                if not field.required and hint != "mixed":
+                    hint = "?" + hint
+                default = "" if field.required else " = null"
+                params.append(f"{hint} ${field.name}{default}")
+            result = "void" if func.output_type == "None" else _php_type(func.output_type, structs)
+            lines.append(f"function {func.name}({', '.join(params)}): {result} {{ throw new LogicException('interface stub'); }}")
+        else:
+            args = ", ".join(f.name for f in func.inputs)
+            lines.extend([f"def {func.name}({args})", "  raise NotImplementedError", "end"])
+    return "\n".join(lines) + "\n"
+
+
+def render_target_stub(contract: ComponentContract, language: str) -> str:
+    target_for(language)
+    renderers = {"python": render_stub, "typescript": render_stub_ts,
+                 "javascript": render_stub_js, "rust": render_stub_rust}
+    if language in renderers:
+        return renderers[language](contract)
+    return _render_native_stub(contract, language)
 
 
 def render_log_key_preamble_rust(key: str) -> str:
@@ -1520,17 +1604,14 @@ def render_handoff_brief(
     # Interface stub — the domain primer. This is the most important content.
     # Paper XX: 15 tokens of domain-matched content capture 98.8% of benefit.
     # Dispatch to language-specific stub renderer
-    _stub_renderers = {
-        "typescript": (render_stub_ts, "typescript"),
-        "javascript": (render_stub_js, "javascript"),
-        "rust": (render_stub_rust, "rust"),
-    }
-    stub_renderer, code_fence_lang = _stub_renderers.get(language, (render_stub, "python"))
+    code_fence_lang = language
 
     tier1_lines.append("Here is the interface contract you need to implement:")
     tier1_lines.append(f"```{code_fence_lang}")
-    tier1_lines.append(stub_renderer(contract))
+    tier1_lines.append(render_target_stub(contract, language))
     tier1_lines.append("```")
+    tier1_lines.append(source_instructions(component_id, language))
+    tier1_lines.append(f"Verify the visible suite with pact test . {component_id}.")
     tier1_lines.append("")
 
     # Log key preamble (production traceability — part of the contract)
@@ -1595,7 +1676,7 @@ def render_handoff_brief(
 
             if test_suite.generated_code:
                 tier2_lines.append("Test code:")
-                tier2_lines.append("```python")
+                tier2_lines.append(f"```{language}")
                 tier2_lines.append(test_suite.generated_code)
                 tier2_lines.append("```")
                 tier2_lines.append("")
@@ -1778,13 +1859,8 @@ def build_code_agent_context(
     used_tokens = 0
 
     # Tier 1: Always include contract stub and test code
-    _stub_renderers = {
-        "typescript": (render_stub_ts, "typescript"),
-        "javascript": (render_stub_js, "javascript"),
-        "rust": (render_stub_rust, "rust"),
-    }
-    stub_renderer, code_fence_lang = _stub_renderers.get(language, (render_stub, "python"))
-    stub = stub_renderer(contract)
+    code_fence_lang = language
+    stub = render_target_stub(contract, language)
     tier1_parts = [
         "## CONTRACT",
         f"```{code_fence_lang}",
@@ -1795,7 +1871,7 @@ def build_code_agent_context(
         tier1_parts.extend([
             "",
             "## TESTS TO PASS",
-            "```python",
+            f"```{language}",
             test_suite.generated_code,
             "```",
         ])

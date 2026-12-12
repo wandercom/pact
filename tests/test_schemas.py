@@ -155,9 +155,8 @@ class TestTestModels:
         assert r.all_passed is False
 
     def test_test_results_empty(self):
-        # empty (all skipped) = no failures = passes vacuously
         r = TestResults()
-        assert r.all_passed is True
+        assert r.all_passed is False
 
 
 class TestInterviewResult:

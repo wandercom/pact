@@ -145,7 +145,7 @@ def generate_task_list(
                 phase=TaskPhase.component,
                 component_id=component_id,
                 description=f"Implement {node.name}",
-                file_path=f"implementations/{component_id}/src/",
+                file_path=f"src/{component_id}/",
                 category=TaskCategory.implement,
                 depends_on=[test_id],
             ))

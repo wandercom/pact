@@ -381,9 +381,7 @@ class TestResults(BaseModel):
 
     @property
     def all_passed(self) -> bool:
-        # total == 0 means all tests were skipped (no failures) — treat as passing.
-        # Test-file-not-found produces errors > 0, so it still fails correctly.
-        return self.failed == 0 and self.errors == 0
+        return 0 < self.passed <= self.total and not (self.failed or self.errors)
 
 
 # ── Interview Models ─────────────────────────────────────────────────
@@ -733,6 +731,7 @@ class RunState(BaseModel):
 
     def complete(self) -> None:
         self.status = "completed"
+        self.pause_reason = ""
         self.completed_at = datetime.now().isoformat()
 
 
@@ -818,6 +817,9 @@ class CertificationArtifact(BaseModel):
 
     # Artifact hashes (SHA-256 of file contents)
     tree_hash: str = ""
+    language: str = ""
+    source_hashes: dict[str, str] = {}
+    interface_hashes: dict[str, str] = {}
     contract_hashes: dict[str, str] = {}       # cid -> sha256
     test_hashes: dict[str, str] = {}           # cid -> sha256 of contract_test_suite.json
     goodhart_hashes: dict[str, str] = {}       # cid -> sha256 of goodhart_test_suite.json
