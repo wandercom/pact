@@ -16,6 +16,10 @@ CASES = [
      "category": "happy_path"},
 ]
 
+CALCULATION_SUMMARY = "Compute twice(n) for an integer n by multiplying it by two."
+CALCULATION_PLAN = "Implement the integer calculation and check negative, zero, and positive inputs."
+
+
 class CalculationModel:
     def __init__(self, project, events, implementation_response):
         self.project = project
@@ -45,6 +49,12 @@ class CalculationModel:
             }
         elif "questions" in fields and "acceptance_criteria" in fields:
             payload = {"questions": [], "acceptance_criteria": [case["description"] for case in CASES]}
+        elif description.get("title") == "ResearchReport":
+            payload = {"task_summary": CALCULATION_SUMMARY}
+            if "recommended_approach" in fields:
+                payload["recommended_approach"] = CALCULATION_PLAN
+        elif description.get("title") == "PlanEvaluation":
+            payload = {"plan_summary": CALCULATION_PLAN, "decision": "proceed"}
         elif "functions" in fields and "component_id" in fields:
             payload = {
                 "component_id": "arithmetic", "name": "Arithmetic", "description": "Compute twice",
@@ -83,6 +93,11 @@ class CalculationModel:
             field = fields[name]
             if "default" in field:
                 payload[name] = field["default"]
+            elif "const" in field:
+                payload[name] = field["const"]
+            elif name in {"register", "processing_register"}:
+                # This is the choice explicitly supplied by the synthetic build spec.
+                payload[name] = "pragmatic-implementation"
             elif field.get("type") == "array" and not field.get("minItems"):
                 payload[name] = []
             else:
