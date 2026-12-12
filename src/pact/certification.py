@@ -23,7 +23,7 @@ def _hash_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _source_hash(project: ProjectManager, cid: str) -> str:
+def _source_hash(project: ProjectManager, cid: str, *, version: str = "1.2") -> str:
     """Bind both native filenames and their bytes to the certificate."""
     directory = confined_path(project.project_dir, project.project_dir / "src" / cid)
     files = {
@@ -31,32 +31,17 @@ def _source_hash(project: ProjectManager, cid: str) -> str:
         for p in component_source_files(directory, project.language)
     }
     if project.language == "rust":
+        from pact.cargo import project_cargo_inputs
         from pact.native_runner import _cargo_manifest
 
-        manifest = _cargo_manifest(directory, project.project_dir)
-        if manifest:
-            # The selected Cargo suite also links the package library and resolves
-            # its dependencies through the manifest and workspace lockfile.
-            import tomllib
-
-            package = manifest.parent
-            spec = tomllib.loads(manifest.read_text())
-            library = package / spec.get("lib", {}).get("path", "src/lib.rs")
-            cargo_inputs = {
-                manifest,
-                package / "Cargo.lock",
-                library,
-                project.project_dir / "Cargo.toml",
-                project.project_dir / "Cargo.lock",
-            }
-            if package != directory:
-                cargo_inputs.update((package / "src").glob("*.rs"))
-            for path in cargo_inputs:
-                if path.is_file():
-                    path = confined_path(project.project_dir, path)
-                    files[
-                        "cargo/" + path.relative_to(project.project_dir).as_posix()
-                    ] = _hash_file(path)
+        if _cargo_manifest(directory, project.project_dir):
+            if version == "1.1":
+                raise ValueError(
+                    f"{cid}: v1.1 does not cover the complete Cargo source set. "
+                    "Run 'pact certify' for fresh certification."
+                )
+            for path in project_cargo_inputs(project.project_dir):
+                files["cargo/" + path.relative_to(project.project_dir).as_posix()] = _hash_file(path)
     return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
@@ -219,7 +204,7 @@ def verify_artifact_hashes(
                 try:
                     if not cert.source_hashes.get(cid):
                         mismatches.append(f"src/{cid}: missing at certification time")
-                    elif _source_hash(project, cid) != cert.source_hashes[cid]:
+                    elif _source_hash(project, cid, version=cert.version) != cert.source_hashes[cid]:
                         mismatches.append(f"src/{cid}: hash mismatch")
                     contract = ComponentContract.model_validate_json(
                         paths["contract"].read_text()
@@ -324,7 +309,7 @@ async def _certify_component(
 
 async def certify(project: ProjectManager) -> CertificationArtifact:
     cert = CertificationArtifact(
-        version="1.1",
+        version="1.2" if project.language == "rust" else "1.1",
         language=project.language,
         project_id=project.project_dir.name,
         timestamp=datetime.now().isoformat(),

@@ -41,7 +41,12 @@ def component_source_files(directory: Path, language: str) -> list[Path]:
     target = target_for(language)
     if not directory.is_dir():
         raise FileNotFoundError(f"Missing implementation directory: {directory}")
-    files = sorted(p for p in directory.rglob(f"*{target.extension}") if p.is_file())
+    if language == "rust":
+        from pact.cargo import rust_inputs
+
+        files = sorted(p for p in rust_inputs(directory) if p.suffix == ".rs" and p.is_file())
+    else:
+        files = sorted(p for p in directory.rglob(f"*{target.extension}") if p.is_file())
     if any(not p.resolve().is_relative_to(directory.resolve()) for p in files):
         raise ValueError(f"{target.name} source escapes component directory: {directory}")
     if not any(p.read_bytes().strip() for p in files):

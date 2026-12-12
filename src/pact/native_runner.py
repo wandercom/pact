@@ -7,10 +7,10 @@ import os
 import re
 import shutil
 import tempfile
-import tomllib
 from dataclasses import replace
 from pathlib import Path
 
+from pact.cargo import manifest_config
 from pact.config import EnvironmentSpec
 
 from pact.languages import target_for
@@ -89,7 +89,7 @@ def _cargo_suite_command(
     config = {}
     if manifest:
         manifest_text = manifest.read_text()
-        config = tomllib.loads(manifest_text)
+        config = manifest_config(manifest_text, manifest)
         if "package" not in config:
             raise ValueError(
                 f"Select a Cargo package under the project workspace: {manifest}"
