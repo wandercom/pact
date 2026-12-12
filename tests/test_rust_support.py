@@ -11,6 +11,7 @@ Covers:
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import textwrap
 from pathlib import Path
@@ -455,6 +456,9 @@ class TestRenderStubRust:
         assert "pricing" in result
 
     def test_empty_contract_compiles_without_external_crates(self, tmp_path):
+        compiler = shutil.which("rustc")
+        if compiler is None:
+            pytest.skip("Rust compiler (rustc) is unavailable")
         (tmp_path / "lib.rs").write_text(render_stub_rust(self._make_contract()))
         # With no Cargo manifest or --extern flags, an unconditional crate
         # import prevents a dependency-free consumer from building this library.
@@ -465,7 +469,7 @@ class TestRenderStubRust:
             "RUSTUP_AUTO_INSTALL": "0",
         }
         compiled = subprocess.run(
-            ["rustc", "--edition=2021", "--crate-type=lib", "--emit=metadata", "lib.rs"],
+            [compiler, "--edition=2021", "--crate-type=lib", "--emit=metadata", "lib.rs"],
             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
         )
         assert compiled.returncode == 0, compiled.stderr

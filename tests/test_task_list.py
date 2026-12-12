@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+from pathlib import Path
+
 import pytest
 
+from pact.project import ProjectManager
 from pact.schemas import (
     ComponentContract,
     ContractTestSuite,
@@ -301,17 +306,82 @@ class TestGenerateTaskList:
         assert TaskPhase.component in phases
         assert TaskPhase.integration in phases
 
-    def test_file_paths_populated(self):
+    def test_file_paths_used_by_pact_test(self, tmp_path):
+        project_dir = tmp_path / "project"
+        project_dir.mkdir()
+        home = tmp_path / "home"
+        home.mkdir()
+        env = {
+            "HOME": str(home),
+            "PATH": os.environ["PATH"],
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+
+        def pact(*args):
+            return subprocess.run(
+                ["pact", *args], cwd=tmp_path, env=env,
+                capture_output=True, text=True, timeout=60,
+            )
+
+        initialized = pact("init", project_dir)
+        assert initialized.returncode == 0, initialized.stdout + initialized.stderr
+        project = ProjectManager(project_dir)
         tree = _single_leaf_tree()
-        contracts = {"root": _make_contract("root", "Root")}
-        suites = {"root": _make_test_suite("root")}
-        tl = generate_task_list(tree, contracts, suites, "proj")
+        contract = ComponentContract(
+            component_id="root", name="Root", description="Integer arithmetic",
+            functions=[FunctionContract(
+                name="twice", description="Double an integer",
+                inputs=[FieldSpec(name="n", type_ref="int")], output_type="int",
+            )],
+        )
+        # Count successful native checks directly, independently of CLI formatting.
+        observed = project_dir / "completed-calculations"
+        suite = ContractTestSuite(
+            component_id="root", contract_version=1,
+            test_cases=[TestCase(
+                id="test_twice", description="Double seven", function="twice",
+                category="happy_path",
+            )],
+            generated_code=(
+                "from pathlib import Path\n"
+                "from pact_task_fixture_arithmetic import twice\n\n"
+                "def test_twice():\n"
+                "    assert twice(7) == 14\n"
+                f"    with Path({str(observed)!r}).open('a') as completed:\n"
+                "        print('test_twice', file=completed)\n"
+            ),
+        )
+        project.save_tree(tree)
+        project.save_contract(contract)
+        project.save_test_suite(suite)
+        tasks = generate_task_list(tree, {"root": contract}, {"root": suite}, "proj").tasks
 
-        review_task = [t for t in tl.tasks if t.category == TaskCategory.contract_review and t.component_id == "root"]
-        assert review_task[0].file_path == "contracts/root/interface.json"
+        review = next(t for t in tasks if t.category == TaskCategory.contract_review and t.component_id == "root")
+        assert review.file_path == "contracts/root/interface.json"
+        assert (project_dir / review.file_path).is_file()
 
-        impl_task = [t for t in tl.tasks if t.category == TaskCategory.implement and t.component_id == "root"]
-        assert impl_task[0].file_path == "implementations/root/src/"
+        implement = next(t for t in tasks if t.category == TaskCategory.implement and t.component_id == "root")
+        advertised = Path(implement.file_path)
+        assert not advertised.is_absolute()
+        directory = (project_dir / advertised).resolve()
+        assert directory.is_relative_to(project_dir.resolve())
+        directory.mkdir(parents=True, exist_ok=True)
+        source = directory / "pact_task_fixture_arithmetic.py"
+        source.write_text("def twice(n):\n    return n * 2\n")
+
+        passed = pact("test", project_dir, "root")
+        assert passed.returncode == 0, passed.stdout + passed.stderr
+        assert observed.is_file(), passed.stdout + passed.stderr
+        assert observed.read_text().splitlines().count("test_twice") > 0
+        observed.unlink()
+
+        legacy = project_dir / "implementations" / "root" / "src"
+        legacy.mkdir(parents=True, exist_ok=True)
+        source.rename(legacy / source.name)
+        missing = pact("test", project_dir, "root")
+        assert missing.returncode != 0, missing.stdout + missing.stderr
+        assert not observed.exists()
 
     def test_empty_tree(self):
         """Empty tree (root only, no contracts) produces minimal task list."""

@@ -471,7 +471,14 @@ class TestRenderStubTsAsync:
 
     def test_sync_and_async_declarations_from_a_consumer(self, tmp_path):
         import os
+        import shutil
         import subprocess
+
+        import pytest
+
+        compiler = shutil.which("tsc")
+        if compiler is None:
+            pytest.skip("TypeScript compiler (tsc) is unavailable")
 
         contract = ComponentContract(
             component_id="arithmetic",
@@ -490,9 +497,9 @@ class TestRenderStubTsAsync:
                 ),
             ],
         )
-        (tmp_path / "api.d.ts").write_text(render_stub_ts(contract))
+        (tmp_path / "interface.ts").write_text(render_stub_ts(contract))
         (tmp_path / "consumer.ts").write_text(
-            'import { fetch_number, parse } from "./api";\n'
+            'import { fetch_number, parse } from "./interface";\n'
             'const immediate: number = parse("7");\n'
             'const pending: Promise<number> = fetch_number("seven");\n'
             '// @ts-expect-error A synchronous result cannot be used as a promise.\n'
@@ -502,10 +509,9 @@ class TestRenderStubTsAsync:
             '// @ts-expect-error The parser accepts text.\n'
             'parse(7);\n'
         )
-        # .d.ts is the reusable artifact. The compiler also rejects each unused
-        # @ts-expect-error, so erasing a type to "any" fails this consumer.
+        # An unused @ts-expect-error makes an erased argument or return type fail.
         checked = subprocess.run(
-            ["tsc", "--strict", "--noEmit", "--target", "ES2020", "consumer.ts"],
+            [compiler, "--strict", "--noEmit", "--target", "ES2020", "consumer.ts"],
             cwd=tmp_path, capture_output=True, text=True, timeout=30,
             env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
         )
