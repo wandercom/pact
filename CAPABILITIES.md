@@ -162,6 +162,9 @@ free-form JSON structured responses.
 | TypeScript | Full | Planned | Full | Planned |
 | Rust | Full | Planned | Full | Planned |
 | JavaScript | Full | Planned | Partial | Planned |
+| PHP | Full | — | — | — |
+| Ruby | Full | — | — | — |
+| Go | Full | — | — | — |
 
 ## Decision Guide for AI Agents
 
