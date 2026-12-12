@@ -39,10 +39,21 @@ def module_filename(component_id: str, language: str) -> str:
     return component_id.replace("-", "_") + target_for(language).extension
 
 
-def suite_instructions(component_id: str, language: str) -> str:
+def suite_instructions(
+    component_id: str, language: str, test_framework: str = ""
+) -> str:
     """How the selected test file locates its component in the native runner."""
     filename = module_filename(component_id, language)
     module = filename.removesuffix(target_for(language).extension)
+    if language in ("typescript", "javascript") and test_framework in (
+        "vitest",
+        "jest",
+    ):
+        package = "vitest" if test_framework == "vitest" else "@jest/globals"
+        return (
+            f"Import test and expect from '{package}'. Load {filename} using the absolute "
+            "component directory in process.env.PACT_IMPL_DIR. Use the project's module configuration."
+        )
     return {
         "python": f"Use pytest and import {module}.",
         "typescript": f"Use node:test and node:assert/strict. Import named exports from './{filename}'. Use erasable TypeScript syntax.",
@@ -57,10 +68,14 @@ def suite_instructions(component_id: str, language: str) -> str:
 def source_instructions(component_id: str, language: str) -> str:
     target = target_for(language)
     filename = module_filename(component_id, language)
-    text = f"Write {target.name} source to src/{component_id}/{filename}. {suite_instructions(component_id, language)}"
+    text = f"Write {target.name} source to src/{component_id}/{filename}. "
+    if language in ("typescript", "javascript"):
+        text += "Use named exports matching the supplied suite."
+    else:
+        text += suite_instructions(component_id, language)
     if language != "python":
         text += (
-            " Pact stages each component module alongside the selected suite. "
+            " Keep the component module and its children individually importable. "
             "Use the standard library. When PACT_EVENT_LOG is set, append one JSON object per line "
             "on each public function invocation and completion or error, with event and pact_key "
             f"(literal PACT:{component_id}:<function>). Otherwise the event sink is optional."

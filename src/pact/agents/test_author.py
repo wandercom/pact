@@ -210,6 +210,7 @@ async def author_tests(
     prior_research: ResearchReport | None = None,
     language: str = "python",
     package_namespace: str = "",
+    test_framework: str = "",
 ) -> tuple[ContractTestSuite, ResearchReport, PlanEvaluation]:
     """Generate a ContractTestSuite following the Research-First Protocol.
 
@@ -220,7 +221,8 @@ async def author_tests(
         sops: Standard operating procedures text.
         max_plan_revisions: Max plan revision cycles.
         prior_research: Existing research to augment instead of starting fresh.
-        language: Test language — "python" (default) or "typescript".
+        language: Canonical project target name (defaults to Python).
+        test_framework: Optional runner for an existing JavaScript or TypeScript project.
 
     Returns:
         Tuple of (test_suite, research_report, plan_evaluation).
@@ -306,7 +308,7 @@ async def author_tests(
             f"Write executable {target.name} tests for the contracted behavior."
         )
         prompt = f"""Generate a complete ContractTestSuite for {contract.component_id}, version {contract.version}.
-Use test_language="{language}". {suite_instructions(contract.component_id, language)}
+Use test_language="{language}". {suite_instructions(contract.component_id, language, test_framework)}
 Cover each public function, error case, and contract invariant with meaningful assertions.
 Use the documented contract exports. The generated_code field contains the complete native suite.
 Research approach: {research.recommended_approach}
@@ -444,6 +446,7 @@ async def author_goodhart_tests(
     dependency_contracts: dict[str, ComponentContract] | None = None,
     language: str = "python",
     package_namespace: str = "",
+    test_framework: str = "",
 ) -> ContractTestSuite:
     """Generate adversarial hidden tests (single LLM call, no research/plan).
 
@@ -484,8 +487,10 @@ async def author_goodhart_tests(
             "You are starting fresh on this adversarial review with no prior context.\n"
             f"Exercise contract boundaries with hidden {target.name} tests."
         )
-        import_hint = suite_instructions(contract.component_id, language)
+        import_hint = suite_instructions(contract.component_id, language, test_framework)
         framework = target.framework
+        if language in ("typescript", "javascript") and test_framework in ("vitest", "jest"):
+            framework = test_framework
         test_lang = language
     else:
         system_prompt = GOODHART_SYSTEM

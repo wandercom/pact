@@ -12,10 +12,13 @@ Supports tiered evaluation:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
+import shutil
 import sys
+import tempfile
 from pact.languages import target_for
 
 from enum import StrEnum
@@ -23,7 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from pact.schemas import EnvironmentSpec
+    from pact.config import EnvironmentSpec
 
 from pact.schemas import TestFailure, TestResults
 
@@ -205,13 +208,17 @@ async def run_contract_tests(
         )
 
     if language != "python":
-        # Keep the configured project runner for previously generated JS-family suites.
-        if language in ("typescript", "javascript") and re.search(
-            r"""(?:from\s+|require\(\s*)['"](?:vitest|@jest/globals)['"]""", test_file.read_text(),
-        ):
-            return await run_typescript_tests(test_file, impl_dir, extra_paths, timeout, project_dir)
+        if language in ("typescript", "javascript"):
+            framework = _js_suite_framework(test_file, project_dir)
+            if framework != "node:test":
+                return await run_typescript_tests(
+                    test_file, impl_dir, extra_paths, timeout, project_dir,
+                    framework=framework, environment=environment,
+                )
         from pact.native_runner import run_native_suite
-        return await run_native_suite(test_file, impl_dir, language, extra_paths, environment, timeout)
+        return await run_native_suite(
+            test_file, impl_dir, language, extra_paths, environment, timeout, project_dir, evidence_root,
+        )
 
     parts = [str(impl_dir), str(impl_dir.parent)]
     if extra_paths:
@@ -335,87 +342,131 @@ def parse_pytest_output(stdout: str, stderr: str) -> TestResults:
 # ── TypeScript / Vitest support ──────────────────────────────────────
 
 
+def _js_suite_framework(test_file: Path, project_dir: Path | None) -> str:
+    source = test_file.read_text()
+    packages = {"node:test": "node:test", "vitest": "vitest", "@jest/globals": "jest"}
+    imports = re.findall(
+        r"""(?:\bfrom\s*|\b(?:import|require)\s*\(?\s*)['"](node:test|vitest|@jest/globals)['"]""",
+        source,
+    )
+    if imports:
+        return packages[imports[0]]
+    # Older suites may use globals supplied by their installed project runner.
+    if project_dir:
+        from pact.config import load_project_config
+
+        configured = load_project_config(project_dir).test_framework
+        if configured in ("jest", "vitest"):
+            return configured
+    if re.search(r"\b(?:describe|it|test)\s*\(", source):
+        return "auto"
+    return "node:test"
+
+
 async def run_typescript_tests(
     test_file: Path,
     src_dir: Path,
     extra_paths: list[Path] | None = None,
     timeout: int = 120,
     project_dir: Path | None = None,
+    *,
+    framework: str = "auto",
+    environment: "EnvironmentSpec | None" = None,
 ) -> TestResults:
-    """Run vitest (or fall back to jest) on a TypeScript contract test file.
-
-    Args:
-        test_file: Path to the contract test .ts file.
-        src_dir: Path to the implementation source directory (added to NODE_PATH).
-        extra_paths: Additional directories to add to NODE_PATH.
-        timeout: Max seconds to wait for tests.
-        project_dir: Project root directory (where package.json / vitest.config.ts
-            live). Used as cwd for vitest. If None, discovered by walking up
-            from src_dir looking for pact.yaml.
-
-    Returns:
-        TestResults with pass/fail counts and failure details.
-    """
+    """Run the project's installed Vitest or Jest and count assertions from the selected file."""
     if not test_file.is_file():
-        return TestResults(
-            total=0, passed=0, failed=0, errors=1,
-            failure_details=[TestFailure(
-                test_id="setup",
-                error_message=f"Test file not found: {test_file}",
-            )],
-        )
-
-    # Resolve project root: walk up from src_dir looking for pact.yaml
+        return _error_results("setup", f"Test file not found: {test_file}")
     if project_dir is None:
-        candidate = src_dir
-        while candidate != candidate.parent:
-            if (candidate / "pact.yaml").exists():
-                project_dir = candidate
-                break
-            candidate = candidate.parent
-        if project_dir is None:
-            # Fallback: use src_dir.parent (legacy behaviour)
-            project_dir = src_dir.parent
-
-    # Build NODE_PATH
-    node_parts = [str(src_dir), str(src_dir.parent)]
-    if extra_paths:
-        node_parts.extend(str(p) for p in extra_paths)
-    node_path = ":".join(node_parts)
-
-    env = {
-        "NODE_PATH": node_path,
-        "NODE_NO_WARNINGS": "1",
-        "PATH": os.environ.get("PATH", "/usr/bin:/usr/local/bin"),
-        # Inherit HOME so npx can locate global caches
-        "HOME": os.environ.get("HOME", ""),
-    }
-
-    # Prefer vitest; fall back to jest if vitest is unavailable
-    cmd = [
-        "npx", "--offline", "vitest", "run", str(test_file),
-        "--reporter=verbose", "--no-color",
-    ]
-
-    try:
-        rc, stdout_text, stderr_text = await _run_test_subprocess(
-            cmd, env, str(project_dir), timeout,
+        project_dir = next(
+            (p for p in [src_dir, *src_dir.parents] if (p / "pact.yaml").is_file()),
+            src_dir.parent,
         )
-    except TestSubprocessError as e:
-        return _error_results(e.test_id, e.message)
+    env = (
+        environment.build_env("")
+        if environment
+        else {"PATH": os.environ.get("PATH", os.defpath)}
+    )
+    env.update(
+        NODE_PATH=os.pathsep.join(
+            map(str, [src_dir, src_dir.parent, *(extra_paths or [])])
+        ),
+        NODE_NO_WARNINGS="1",
+        PACT_IMPL_DIR=str(src_dir.resolve()),
+    )
+    if "HOME" in os.environ:
+        env.setdefault("HOME", os.environ["HOME"])
+    candidates = ("vitest", "jest") if framework == "auto" else (framework,)
+    for runner in candidates:
+        if runner not in {"vitest", "jest"}:
+            raise ValueError(f"Unsupported JavaScript suite runner: {runner}")
+        installed = project_dir / "node_modules" / ".bin" / runner
+        executable = (
+            str(installed.resolve())
+            if installed.is_file()
+            else shutil.which(runner, path=env["PATH"])
+        )
+        if executable:
+            break
+    else:
+        return _error_results(
+            "environment",
+            f"Install {' or '.join(candidates)} for the suite {test_file}",
+        )
 
-    # If vitest was not found, retry with jest
-    if "vitest" in stderr_text.lower() and "not found" in stderr_text.lower():
-        logger.info("vitest not found, falling back to jest")
-        cmd = ["npx", "--offline", "jest", str(test_file), "--verbose"]
+    selected = test_file.resolve()
+    with tempfile.TemporaryDirectory(prefix="pact-js-report-") as tmp:
+        report = Path(tmp) / "results.json"
+        if runner == "vitest":
+            cmd = [
+                executable,
+                "run",
+                str(selected),
+                "--reporter=json",
+                f"--outputFile={report}",
+            ]
+        else:
+            cmd = [
+                executable,
+                "--runInBand",
+                "--runTestsByPath",
+                str(selected),
+                "--json",
+                f"--outputFile={report}",
+            ]
         try:
-            rc, stdout_text, stderr_text = await _run_test_subprocess(
-                cmd, env, str(project_dir), timeout,
+            status, stdout, stderr = await _run_test_subprocess(
+                cmd, env, str(project_dir), timeout
             )
-        except TestSubprocessError as e:
-            return _error_results(e.test_id, f"{e.message} (jest fallback)")
-
-    return _checked_results(parse_vitest_output(stdout_text, stderr_text), rc, stdout_text, stderr_text)
+            if not report.is_file():
+                return _error_results(
+                    "execution",
+                    f"{runner} produced no run report.\n{(stdout + stderr)[-4000:]}",
+                )
+            files = json.loads(report.read_text())["testResults"]
+            assertions = [
+                assertion
+                for file in files
+                if (project_dir / file["name"]).resolve() == selected
+                for assertion in file["assertionResults"]
+            ]
+            passed = sum(a["status"] == "passed" for a in assertions)
+            failures = [
+                TestFailure(
+                    test_id=a.get("fullName", test_file.name),
+                    error_message="\n".join(a.get("failureMessages", [])) or "FAILED",
+                )
+                for a in assertions
+                if a["status"] == "failed"
+            ]
+            result = TestResults(
+                total=passed + len(failures),
+                passed=passed,
+                failed=len(failures),
+                failure_details=failures,
+            )
+            return _checked_results(result, status, stdout, stderr)
+        except (TestSubprocessError, OSError, ValueError, TypeError, KeyError) as exc:
+            return _error_results("execution", f"{runner}: {exc}")
 
 
 def parse_vitest_output(stdout: str, stderr: str) -> TestResults:

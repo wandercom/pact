@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 from pact.config import EnvironmentSpec
@@ -178,6 +179,8 @@ async def run_native_suite(
     extra_paths: list[Path] | None,
     environment: EnvironmentSpec | None,
     timeout: int,
+    project_dir: Path | None = None,
+    evidence_root: Path | None = None,
 ) -> TestResults:
 
     target = target_for(language)
@@ -214,11 +217,25 @@ async def run_native_suite(
                         f"Visible suite escapes emission suite directory: {visible}"
                     )
                 trace = work / "pact-events.jsonl"
-                env["PACT_EVENT_LOG"] = str(trace)
-                result = await run(visible)
+                from pact.test_harness import run_contract_tests
+
+                base_env = environment or EnvironmentSpec()
+                tracing_env = replace(
+                    base_env,
+                    env_vars={**base_env.env_vars, "PACT_EVENT_LOG": str(trace)},
+                )
+                result = await run_contract_tests(
+                    visible,
+                    impl_dir,
+                    timeout=timeout,
+                    environment=tracing_env,
+                    extra_paths=extra_paths,
+                    language=language,
+                    project_dir=project_dir,
+                    evidence_root=evidence_root,
+                )
                 if not result.all_passed:
                     return result
-                del env["PACT_EVENT_LOG"]
                 if trace.is_symlink():
                     raise ValueError(
                         "Emission trace must be a regular file in the suite directory"

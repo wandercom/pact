@@ -113,7 +113,12 @@ temporary directory. Use distinct module filenames across composed components.
 Node and Ruby tests import sibling modules. PHP suites use `require_once`.
 Rust tests import `crate::counter`. Go tests call functions in the same
 package. These runners use the standard toolchain and standard library. An
-existing Vitest suite needs its dependencies installed in its project.
+existing Vitest or Jest project can retain that runner by setting
+`test_framework: vitest` or `test_framework: jest` in `pact.yaml`. Install the
+runner and its project configuration locally. Pact runs suites that import
+`vitest` or `@jest/globals` with the corresponding runner and counts assertion
+results for the selected file. The legacy runner exposes the component source
+directory through `PACT_IMPL_DIR`.
 
 For native emission checks, Pact reruns the visible suite with a fresh
 `PACT_EVENT_LOG`. When this variable is set, each public function appends

@@ -577,9 +577,10 @@ async def decompose_and_contract(
     Returns:
         GateResult from contract validation.
     """
-    if language is not None and language != project.language:
-        raise ValueError(f"Expected project language {project.language}, received {language}")
-    language = project.language
+    config = project.load_config()
+    if language is not None and language != config.language:
+        raise ValueError(f"Expected project language {config.language}, received {language}")
+    language = config.language
     task = project.load_task()
     sops = f"Project target: {language}. Use native {language} public APIs.\n{sops}"
 
@@ -733,6 +734,7 @@ async def decompose_and_contract(
                 max_plan_revisions=max_plan_revisions,
                 language=language,
                 package_namespace=package_namespace,
+                test_framework=config.test_framework,
             )
             test_suites[component_id] = suite
             project.save_test_suite(suite)
@@ -748,7 +750,9 @@ async def decompose_and_contract(
         if _needs_suite(hidden, contract, language, project.goodhart_test_code_path(component_id)):
             hidden = await author_goodhart_tests(
                 agent, contract, suite, dependency_contracts=dep_contracts,
-                language=language, package_namespace=package_namespace,
+                language=language,
+                package_namespace=package_namespace,
+                test_framework=config.test_framework,
             )
             project.save_goodhart_suite(hidden)
             project.append_audit("goodhart_tests", f"{component_id}: {len(hidden.test_cases)} hidden cases")
