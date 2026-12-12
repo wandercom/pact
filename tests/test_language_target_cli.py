@@ -101,6 +101,14 @@ def write_spec(path, target):
         "config": {
             "shaping": False,
             "processing_register": "pragmatic-implementation",
+            # Select the API backend for every role so all model work reaches the offline fixture.
+            "role_backends": {
+                "code_author": "anthropic",
+                "test_author": "anthropic",
+                "trace_analyst": "anthropic",
+                "decomposer": "anthropic",
+                "contract_author": "anthropic",
+            },
         },
     }
     if target is not None:
