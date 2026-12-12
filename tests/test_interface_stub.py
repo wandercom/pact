@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-
 from pact.interface_stub import (
     _map_type_js,
     render_dependency_map,
@@ -473,6 +470,9 @@ class TestRenderStubTsAsync:
     """Tests for TypeScript stub async function rendering."""
 
     def test_sync_and_async_declarations_from_a_consumer(self, tmp_path):
+        import os
+        import subprocess
+
         contract = ComponentContract(
             component_id="arithmetic",
             name="Arithmetic",

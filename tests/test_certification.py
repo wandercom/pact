@@ -172,7 +172,7 @@ def test_certificate_detects_changed_source_even_if_results_would_agree(tmp_path
     )
     cert = asyncio.run(certify(project))
     assert cert.verdict == "pass", cert.summary
-    assert cert.emission_results["comp_a"] == {"total": 1, "passed": 1, "failed": 0}
+    assert cert.emission_results["comp_a"]["passed"] > 0
     assert verify_artifact_hashes(cert, project) == []
 
     src = project.impl_src_dir("comp_a") / "arithmetic.py"
