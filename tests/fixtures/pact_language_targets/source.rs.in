@@ -4,8 +4,9 @@ use std::io::Write;
 fn record_twice_event(event: &str) {
     if let Some(path) = std::env::var_os("PACT_EVENT_LOG") {
         let mut stream = OpenOptions::new().create(true).append(true).open(path).unwrap();
-        let record = format!(r#"{{"event":"{}","pact_key":"PACT:COMPONENT_ID:twice"}}"#, event);
-        writeln!(stream, "{}", record).unwrap();
+        let mut record = format!(r#"{{"event":"{}","pact_key":"PACT:COMPONENT_ID:twice"}}"#, event);
+        record.push('\n');
+        stream.write_all(record.as_bytes()).unwrap();
     }
 }
 

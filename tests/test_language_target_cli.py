@@ -209,7 +209,25 @@ def certified_calculation(pact, project, component):
         assert counts["passed"] == counts["total"] > 0, report
 
 
-def run_bursts(pact, project, mode, *, implementation_response="correct", scenario="single"):
+def rejected_delivery(state, component):
+    if state["status"] == "failed":
+        return True
+    if not state["phase"].startswith("diagnos"):
+        return False
+    tasks = state["component_tasks"]
+    if isinstance(tasks, dict):
+        task = tasks.get(component)
+        if isinstance(task, str):
+            return task == "failed"
+        if isinstance(task, dict):
+            return task.get("status") == "failed"
+        tasks = tasks.values()
+    return any(isinstance(task, dict) and task.get("component_id") == component
+               and task.get("status") == "failed" for task in tasks)
+
+
+def run_bursts(pact, project, mode, *, implementation_response="correct", scenario="single",
+               rejected_component=None):
     """Follow actual scheduler transitions, including active bursts with no artifacts yet."""
     history = []
     state_file = project / ".pact" / "state.json"
@@ -222,7 +240,7 @@ def run_bursts(pact, project, mode, *, implementation_response="correct", scenar
         reason = state.get("pause_reason") or ""
         history.append((phase, status, reason))
         diagnostic = f"{mode} history={history} state={state}\n{result.stdout}"
-        if status == "failed" and implementation_response != "correct":
+        if rejected_component is not None and rejected_delivery(state, rejected_component):
             return state
         assert status not in {"failed", "budget_exceeded"}, diagnostic
         assert result.returncode == 0, diagnostic
@@ -375,13 +393,15 @@ def test_missing_ruby_runtime_fails_validation(pact, tmp_path):
     # Remove just the selected interpreter from a known-working PATH.
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for tool in ("git", "ruby"):
+    for tool in ("git", "uname", "ruby"):
         path = shutil.which(tool)
         if path:
             (bin_dir / tool).symlink_to(path)
     restricted = {"PATH": str(bin_dir)}
     run_tests = ("test", project, component)
-    require_success(pact(*run_tests, env_overrides=restricted))
+    working = pact(*run_tests, env_overrides=restricted)
+    require_success(working)
+    assert visible_counts(working) == (3, 3), working.stdout
     (bin_dir / "ruby").unlink()
     missing_tool = pact(*run_tests, env_overrides=restricted)
     assert missing_tool.returncode != 0, missing_tool.stdout
@@ -421,10 +441,18 @@ def test_implementation_rejects_a_bad_model_delivery(pact, tmp_path, response):
     project, component = plan_calculation(pact, tmp_path, "go")
     if not shutil.which("go"):
         pytest.skip("Go unavailable for native integration check")
-    state = run_bursts(pact, project, "--implement", implementation_response=response)
+    state = run_bursts(pact, project, "--implement", implementation_response=response,
+                       rejected_component=component)
     requests = (tmp_path / "provider-events.jsonl").read_text(encoding="utf-8").splitlines()
     assert any(json.loads(item).get("delivery") == response for item in requests), state
-    assert state["status"] == "failed", state
+    assert rejected_delivery(state, component), state
+    source = project / "src" / component / f"{component.replace('-', '_')}.go"
+    if source.is_file():
+        tested = pact("test", project, component)
+        assert tested.returncode != 0, tested.stdout
+        if response == "wrong-result":
+            passed, total = visible_counts(tested)
+            assert 0 <= passed < total, tested.stdout
     report = certificate(pact, project)
     visible = report["visible_results"].get(component)
     assert not visible or visible["total"] == 0 or visible["passed"] < visible["total"], report
