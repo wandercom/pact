@@ -1796,12 +1796,12 @@ class Scheduler:
         contracts = self.project.load_all_contracts()
         test_suites = self.project.load_all_test_suites()
 
-        if component_id not in contracts:
-            state.fail(f"No contract for component: {component_id}")
-            self.project.save_state(state)
-            return state
-        if component_id not in test_suites:
-            state.fail(f"No test suite for component: {component_id}")
+        if component_id not in contracts or component_id not in test_suites:
+            missing = "contract" if component_id not in contracts else "test suite"
+            node.test_results = None
+            node.implementation_status = "failed"
+            self.project.save_tree(tree)
+            state.fail(f"No {missing} for component: {component_id}")
             self.project.save_state(state)
             return state
 

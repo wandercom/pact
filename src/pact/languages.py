@@ -69,7 +69,9 @@ def source_instructions(component_id: str, language: str) -> str:
     target = target_for(language)
     filename = module_filename(component_id, language)
     text = f"Write {target.name} source to src/{component_id}/{filename}. "
-    if language in ("typescript", "javascript"):
+    if language == "python":
+        text += "Use Python 3.12+ and preserve the public types and signatures."
+    elif language in ("typescript", "javascript"):
         text += "Use named exports matching the supplied suite."
     else:
         text += suite_instructions(component_id, language)

@@ -1174,6 +1174,8 @@ async def cmd_run(args: argparse.Namespace) -> None:
         state = await scheduler.run_forever()
 
     print(format_run_summary(state))
+    if state.status in ("failed", "budget_exceeded"):
+        raise SystemExit(1)
     _kindex_publish_project(args.project_dir)
 
 
@@ -1775,12 +1777,12 @@ async def cmd_build(args: argparse.Namespace) -> None:
 
     if not project.has_state():
         print("No active run. Use 'pact run' or 'pact daemon' first.")
-        return
+        raise SystemExit(1)
 
     tree = project.load_tree()
     if not tree:
         print("No decomposition tree found.")
-        return
+        raise SystemExit(1)
 
     node = tree.nodes.get(args.component_id)
     if not node:
@@ -1788,7 +1790,7 @@ async def cmd_build(args: argparse.Namespace) -> None:
         print("Available components:")
         for n in tree.nodes.values():
             print(f"  {n.component_id}: {n.name}")
-        return
+        raise SystemExit(1)
 
     if getattr(args, "plan_only", False):
         contracts = project.load_all_contracts()
@@ -1821,25 +1823,23 @@ async def cmd_build(args: argparse.Namespace) -> None:
     else:
         print("  Mode: sequential")
 
-    await scheduler.build_component(
+    state = await scheduler.build_component(
         args.component_id,
         competitive=args.competitive,
         num_agents=args.agents,
     )
 
-    # Show result
-    updated_tree = project.load_tree()
-    if updated_tree:
-        updated_node = updated_tree.nodes.get(args.component_id)
-        if updated_node and updated_node.test_results:
-            tr = updated_node.test_results
-            if tr.all_passed:
-                print(f"\nSUCCESS: {tr.passed}/{tr.total} tests passed")
-            else:
-                print(f"\nFAILED: {tr.passed}/{tr.total} tests passed, "
-                      f"{tr.failed} failed, {tr.errors} errors")
-
     print(f"\nSpend: ${budget.project_spend:.4f}")
+    updated_tree = project.load_tree()
+    updated_node = updated_tree.nodes.get(args.component_id) if updated_tree else None
+    result = updated_node.test_results if updated_node else None
+    if result is None:
+        raise SystemExit(f"Build failed: {state.pause_reason or 'no component test results'}")
+    if not result.all_passed:
+        print(f"FAILED: {result.passed}/{result.total} tests passed, "
+              f"{result.failed} failed, {result.errors} errors")
+        raise SystemExit(1)
+    print(f"SUCCESS: {result.passed}/{result.total} tests passed")
 
 
 def cmd_tree(args: argparse.Namespace) -> None:

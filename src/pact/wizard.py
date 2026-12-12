@@ -197,7 +197,8 @@ def resolve_test_framework(config: WizardConfig) -> str:
     """Auto-detect test framework from language if not explicitly set."""
     if config.test_framework:
         return config.test_framework
-    return target_for(config.language).framework
+    defaults = {"typescript": "vitest", "javascript": "jest", "rust": "cargo test"}
+    return defaults.get(config.language, target_for(config.language).framework)
 
 
 # ── File generators ──────────────────────────────────────────────────
@@ -367,7 +368,7 @@ def generate_sops_md(config: WizardConfig) -> str:
         tech_stack = f"""\
 ## Tech Stack
 - Language: Rust (latest stable)
-- Compiler: rustc (2021 edition)
+- Build: cargo
 - Testing: {framework}
 - Linting: clippy
 - Formatting: rustfmt"""

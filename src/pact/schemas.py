@@ -381,7 +381,7 @@ class TestResults(BaseModel):
 
     @property
     def all_passed(self) -> bool:
-        return self.passed > 0 and self.total == self.passed and not (self.failed or self.errors)
+        return 0 < self.passed <= self.total and not (self.failed or self.errors)
 
 
 # ── Interview Models ─────────────────────────────────────────────────

@@ -871,13 +871,13 @@ _RUST_PRIMITIVE_MAP: dict[str, str] = {
     "int": "i64",
     "float": "f64",
     "bool": "bool",
-    "dict": "std::collections::HashMap<String, Box<dyn std::fmt::Debug>>",
-    "list": "Vec<Box<dyn std::fmt::Debug>>",
-    "any": "Box<dyn std::fmt::Debug>",
-    "Any": "Box<dyn std::fmt::Debug>",
+    "dict": "std::collections::HashMap<String, serde_json::Value>",
+    "list": "Vec<serde_json::Value>",
+    "any": "serde_json::Value",
+    "Any": "serde_json::Value",
     "bytes": "Vec<u8>",
     "None": "()",
-    "object": "Box<dyn std::fmt::Debug>",
+    "object": "serde_json::Value",
 }
 
 
@@ -920,7 +920,7 @@ def _map_type_rust(type_ref: str) -> str:
             key = inner[:split_idx].strip()
             val = inner[split_idx + 1:].strip()
             return f"std::collections::HashMap<{_map_type_rust(key)}, {_map_type_rust(val)}>"
-        return "std::collections::HashMap<String, Box<dyn std::fmt::Debug>>"
+        return "std::collections::HashMap<String, serde_json::Value>"
 
     # Union with pipe: X | Y | Z -> not directly representable, use enum or first type
     # For Rust we just pass through — the agent will need to model this as an enum
@@ -1005,7 +1005,9 @@ def render_stub_rust(contract: ComponentContract) -> str:
         lines.append(f"// {contract.description}")
     lines.append("")
 
-    # Common imports
+    if any(t.kind in ("enum", "struct") for t in contract.types):
+        lines.append("use serde::{Deserialize, Serialize};")
+        lines.append("")
 
     # Invariants (module-level)
     if contract.invariants:
@@ -1043,7 +1045,7 @@ def _render_type_rust(t: TypeSpec) -> list[str]:
     if t.kind == "enum":
         if t.description:
             lines.append(f"/// {t.description}")
-        lines.append("#[derive(Debug, Clone, PartialEq)]")
+        lines.append("#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]")
         lines.append(f"pub enum {t.name} {{")
         for variant in t.variants:
             lines.append(f"    {variant},")
@@ -1056,7 +1058,7 @@ def _render_type_rust(t: TypeSpec) -> list[str]:
     if t.kind == "struct":
         if t.description:
             lines.append(f"/// {t.description}")
-        lines.append("#[derive(Debug)]")
+        lines.append("#[derive(Debug, Clone, Serialize, Deserialize)]")
         lines.append(f"pub struct {t.name} {{")
         for field in t.fields:
             lines.append(f"    {_render_field_line_rust(field)}")
@@ -1064,14 +1066,14 @@ def _render_type_rust(t: TypeSpec) -> list[str]:
         return lines
 
     if t.kind == "list":
-        item_rs = _map_type_rust(t.item_type) if t.item_type else "Box<dyn std::fmt::Debug>"
+        item_rs = _map_type_rust(t.item_type) if t.item_type else "serde_json::Value"
         if t.description:
             lines.append(f"/// {t.description}")
         lines.append(f"pub type {t.name} = Vec<{item_rs}>;")
         return lines
 
     if t.kind == "optional":
-        inner = t.inner_types[0] if t.inner_types else "Box<dyn std::fmt::Debug>"
+        inner = t.inner_types[0] if t.inner_types else "serde_json::Value"
         inner_rs = _map_type_rust(inner)
         if t.description:
             lines.append(f"/// {t.description}")
@@ -1088,7 +1090,7 @@ def _render_type_rust(t: TypeSpec) -> list[str]:
             # Use first type as alias for now
             lines.append(f"pub type {t.name} = {_map_type_rust(t.inner_types[0])};")
         else:
-            lines.append(f"pub type {t.name} = Box<dyn std::fmt::Debug>;")
+            lines.append(f"pub type {t.name} = serde_json::Value;")
         return lines
 
     if t.kind == "map":
@@ -1100,14 +1102,14 @@ def _render_type_rust(t: TypeSpec) -> list[str]:
             val_rs = _map_type_rust(t.item_type)
         else:
             key_rs = "String"
-            val_rs = "Box<dyn std::fmt::Debug>"
+            val_rs = "serde_json::Value"
         if t.description:
             lines.append(f"/// {t.description}")
         lines.append(f"pub type {t.name} = std::collections::HashMap<{key_rs}, {val_rs}>;")
         return lines
 
     if t.kind == "newtype":
-        inner = t.inner_types[0] if t.inner_types else t.item_type or "Box<dyn std::fmt::Debug>"
+        inner = t.inner_types[0] if t.inner_types else t.item_type or "serde_json::Value"
         inner_rs = _map_type_rust(inner)
         if t.description:
             lines.append(f"/// {t.description}")
@@ -1122,7 +1124,7 @@ def _render_type_rust(t: TypeSpec) -> list[str]:
     elif t.inner_types:
         underlying = _map_type_rust(t.inner_types[0])
     else:
-        underlying = "Box<dyn std::fmt::Debug>"
+        underlying = "serde_json::Value"
     if t.description:
         lines.append(f"/// {t.description}")
     lines.append(f"pub type {t.name} = {underlying};")

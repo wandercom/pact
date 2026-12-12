@@ -193,11 +193,13 @@ async def run_contract_tests(
             return _error_results("setup", f"Test file outside evidence root: {test_file}")
     if test_file.suffix != target.extension:
         return _error_results("setup", f"Expected {target.extension} test for {language}: {test_file}")
-    source_files = [p for p in impl_dir.rglob(f"*{target.extension}") if p.is_file()]
-    if any(not p.resolve().is_relative_to(impl_dir.resolve()) for p in source_files):
-        return _error_results("setup", f"{target.name} source escapes component directory: {impl_dir}")
-    if not any(p.stat().st_size for p in source_files):
-        return _error_results("setup", f"No {target.name} implementation in {impl_dir}")
+    source_dirs = [impl_dir, *(extra_paths or [])]
+    for directory in source_dirs:
+        source_files = [p for p in directory.rglob(f"*{target.extension}") if p.is_file()]
+        if any(not p.resolve().is_relative_to(directory.resolve()) for p in source_files):
+            return _error_results("setup", f"{target.name} source escapes component directory: {directory}")
+        if not any(p.stat().st_size for p in source_files):
+            return _error_results("setup", f"No {target.name} implementation in {directory}")
     if not test_file.is_file():
         return TestResults(
             total=0, passed=0, failed=0, errors=1,
@@ -220,10 +222,14 @@ async def run_contract_tests(
             test_file, impl_dir, language, extra_paths, environment, timeout, project_dir, evidence_root,
         )
 
-    parts = [str(impl_dir), str(impl_dir.parent)]
-    if extra_paths:
-        parts.extend(str(p) for p in extra_paths)
-    env_path = ":".join(parts)
+    # Older compositions placed their importable modules one level below the
+    # component. Keep the selected parent and children ahead of sibling packages.
+    roots = []
+    for directory in source_dirs:
+        roots.append(directory.resolve())
+        if (directory / "src").is_dir():
+            roots.append((directory / "src").resolve())
+    env_path = os.pathsep.join(map(str, [*roots, impl_dir.parent.resolve()]))
 
     if environment:
         env = environment.build_env(env_path)
@@ -236,7 +242,7 @@ async def run_contract_tests(
 
     python = environment.python_path if environment else sys.executable
     cmd = [
-        python, "-m", "pytest",
+        python, "-P", "-m", "pytest",
         str(test_file),
         "-v", "--tb=short", "--no-header",
         f"--rootdir={impl_dir.parent}",
@@ -358,8 +364,8 @@ def _js_suite_framework(test_file: Path, project_dir: Path | None) -> str:
         configured = load_project_config(project_dir).test_framework
         if configured in ("jest", "vitest"):
             return configured
-    if re.search(r"\b(?:describe|it|test)\s*\(", source):
-        return "auto"
+    if re.search(r"\b(?:describe|it|test|expect)\s*[.(]", source):
+        return "jest" if test_file.suffix == ".js" else "vitest"
     return "node:test"
 
 
