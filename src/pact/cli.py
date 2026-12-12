@@ -3133,12 +3133,12 @@ async def cmd_certify(args: argparse.Namespace) -> None:
                 print(f"  - {m}")
             raise SystemExit(1)
 
+        if cert.verdict != "pass":
+            raise SystemExit(f"Certification {cert.verdict.upper()}: {cert.summary}")
         print(f"Certification VALID (verdict: {cert.verdict})")
         print(f"  Timestamp: {cert.timestamp}")
         print(f"  Components: {len(cert.components)}")
         print(f"  Summary: {cert.summary}")
-        if cert.verdict != "pass":
-            raise SystemExit(1)
         return
 
     # Full certification run

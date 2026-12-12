@@ -173,7 +173,10 @@ The glue code should:
             test_file.write_text(parent_test_suite.generated_code)
 
         # Include child implementation src/ dirs so glue code can import them
-        child_paths = project.child_source_dirs(parent_id) or [project.impl_src_dir(cid) for cid in child_contracts]
+        child_paths = list(dict.fromkeys([
+            *(project.impl_src_dir(cid) for cid in child_contracts),
+            *project.child_source_dirs(parent_id),
+        ]))
 
         test_results = await run_contract_tests(
             test_file, comp_dir, extra_paths=child_paths,
@@ -479,7 +482,7 @@ Do NOT use sys.path manipulation. Just import children by their module name.
     )
 
     # Run parent tests for official results — include child src/ dirs
-    child_paths = project.child_source_dirs(parent_id) or list(child_src_dirs.values())
+    child_paths = list(dict.fromkeys([*child_src_dirs.values(), *project.child_source_dirs(parent_id)]))
     test_results = await run_contract_tests(
         test_file, comp_dir, extra_paths=child_paths,
         language=language,

@@ -30,6 +30,33 @@ def _source_hash(project: ProjectManager, cid: str) -> str:
     }
     if not files:
         raise ValueError(f"No {project.language} implementation under src/{cid}")
+    if project.language == "rust":
+        from pact.native_runner import _cargo_manifest
+
+        manifest = _cargo_manifest(directory, project.project_dir)
+        if manifest:
+            # The selected Cargo suite also links the package library and resolves
+            # its dependencies through the manifest and workspace lockfile.
+            import tomllib
+
+            package = manifest.parent
+            spec = tomllib.loads(manifest.read_text())
+            library = package / spec.get("lib", {}).get("path", "src/lib.rs")
+            cargo_inputs = {
+                manifest,
+                package / "Cargo.lock",
+                library,
+                project.project_dir / "Cargo.toml",
+                project.project_dir / "Cargo.lock",
+            }
+            if package != directory:
+                cargo_inputs.update((package / "src").glob("*.rs"))
+            for path in cargo_inputs:
+                if path.is_file():
+                    path = confined_path(project.project_dir, path)
+                    files[
+                        "cargo/" + path.relative_to(project.project_dir).as_posix()
+                    ] = _hash_file(path)
     return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
@@ -108,6 +135,27 @@ def verify_artifact_hashes(
 ) -> list[str]:
     mismatches = []
     try:
+        if cert.verdict == "pass":
+            for suite, outcomes in (
+                ("visible", cert.visible_results),
+                ("goodhart", cert.goodhart_results),
+                ("emission", cert.emission_results),
+            ):
+                for cid in cert.components:
+                    result = outcomes.get(cid, {})
+                    passed = result.get("passed", 0)
+                    total = result.get("total", 0)
+                    if (
+                        not isinstance(passed, int)
+                        or not isinstance(total, int)
+                        or not 0 < passed <= total
+                        or result.get("failed")
+                        or result.get("errors")
+                        or result.get("error")
+                    ):
+                        mismatches.append(
+                            f"{cid}: no successful {suite} execution recorded"
+                        )
         if not cert.tree_hash or cert.tree_hash != _hash_file(
             confined_path(project.audit_root, project.tree_path)
         ):

@@ -49,9 +49,13 @@ def suite_instructions(
         "vitest",
         "jest",
     ):
-        package = "vitest" if test_framework == "vitest" else "@jest/globals"
+        framework_hint = (
+            "Import test and expect from 'vitest'."
+            if test_framework == "vitest"
+            else "Use Jest's global test and expect, or import them from '@jest/globals' in ESM."
+        )
         return (
-            f"Import test and expect from '{package}'. Load {filename} using the absolute "
+            f"{framework_hint} Load {filename} using the absolute "
             "component directory in process.env.PACT_IMPL_DIR. Use the project's module configuration."
         )
     return {
@@ -75,10 +79,16 @@ def source_instructions(component_id: str, language: str) -> str:
         text += "Use named exports matching the supplied suite."
     else:
         text += suite_instructions(component_id, language)
+    if language == "rust":
+        text += (
+            f" If the contract uses serde derives or serde_json::Value, supply Cargo.toml in "
+            f'src/{component_id}/ with [lib] path = "{filename}" and the required serde '
+            "(derive feature) or serde_json dependencies."
+        )
     if language != "python":
         text += (
             " Keep the component module and its children individually importable. "
-            "Use the standard library. When PACT_EVENT_LOG is set, append one JSON object per line "
+            "When PACT_EVENT_LOG is set, append one JSON object per line "
             "on each public function invocation and completion or error, with event and pact_key "
             f"(literal PACT:{component_id}:<function>). Otherwise the event sink is optional."
         )

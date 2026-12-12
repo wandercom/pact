@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import tempfile
+import tomllib
 from dataclasses import replace
 from pathlib import Path
 
@@ -60,6 +61,111 @@ def _stage_modules(work: Path, dirs: list[Path], extension: str) -> list[Path]:
     return modules
 
 
+def _cargo_manifest(component: Path, project: Path) -> Path | None:
+    for directory in (component, *component.parents):
+        if not directory.is_relative_to(project):
+            break
+        manifest = directory / "Cargo.toml"
+        if manifest.is_file():
+            return manifest
+    return None
+
+
+def _cargo_suite_command(
+    work: Path,
+    project: Path,
+    manifest: Path | None,
+    sources: list[Path],
+    suite: Path,
+) -> list[str]:
+    # Add one explicit integration-test target to a private copy of the manifest.
+    # Cargo keeps resolving the project's library, local dependencies and workspace.
+    shadow = work / "cargo-project"
+    shadow.mkdir()
+    package = shadow
+    manifest_text = (
+        '[package]\nname = "pact-component"\nversion = "0.0.0"\nedition = "2021"\n'
+    )
+    config = {}
+    if manifest:
+        manifest_text = manifest.read_text()
+        config = tomllib.loads(manifest_text)
+        if "package" not in config:
+            raise ValueError(
+                f"Select a Cargo package under the project workspace: {manifest}"
+            )
+        directory = project
+        for part in (*manifest.parent.relative_to(project).parts, None):
+            for entry in directory.iterdir():
+                if entry.name in {
+                    part,
+                    ".git",
+                    ".pact",
+                    ".kin",
+                    "target",
+                    "node_modules",
+                }:
+                    continue
+                destination = package / entry.name
+                if not entry.resolve().is_relative_to(project):
+                    continue
+                if entry.name in {"Cargo.toml", "Cargo.lock"}:
+                    shutil.copyfile(entry, destination)
+                else:
+                    destination.symlink_to(entry, target_is_directory=entry.is_dir())
+            if part is not None:
+                directory = directory / part
+                package = package / part
+                package.mkdir()
+
+    # Native Pact suites can import crate::<component>, while historical Cargo
+    # integration suites import the library by the name declared in Cargo.toml.
+    modules = []
+    for directory in sources:
+        identifier = directory.name.replace("-", "_")
+        if not identifier.isidentifier():
+            continue
+        module = directory / f"{identifier}.rs"
+        if module.is_file():
+            modules.append(
+                f"#[path = {json.dumps(str(module), ensure_ascii=False)}] pub mod {identifier};"
+            )
+        elif manifest and manifest.parent == directory:
+            crate_name = config.get("lib", {}).get("name") or config["package"][
+                "name"
+            ].replace("-", "_")
+            modules.append(f"pub use {crate_name} as {identifier};")
+    wrapper = work / "pact_suite.rs"
+    wrapper.write_text(
+        "\n".join(
+            [
+                *modules,
+                f"#[path = {json.dumps(str(suite), ensure_ascii=False)}] mod pact_suite;",
+            ]
+        )
+    )
+    name = "pact_selected_suite"
+    (package / "Cargo.toml").write_text(
+        manifest_text
+        + f'\n[[test]]\nname = "{name}"\npath = {json.dumps(str(wrapper))}\n'
+    )
+    return [
+        "cargo",
+        "test",
+        "--offline",
+        "--color",
+        "never",
+        "--manifest-path",
+        str(package / "Cargo.toml"),
+        "--target-dir",
+        str(work / "target"),
+        "--test",
+        name,
+        "--",
+        "pact_suite::",
+    ]
+
+
 async def _execute_suite(
     language: str,
     suite: Path,
@@ -67,9 +173,12 @@ async def _execute_suite(
     modules: list[Path],
     env: dict[str, str],
     timeout: int,
+    cargo_command: list[str] | None = None,
 ) -> TestResults:
 
-    if language == "rust":
+    if cargo_command:
+        cmd = cargo_command
+    elif language == "rust":
         # The module filter selects this suite even if a source contains unit tests.
         root = work / "pact_harness.rs"
         paths = [p for p in modules if p.stem.isidentifier()]
@@ -195,8 +304,21 @@ async def run_native_suite(
     try:
         with tempfile.TemporaryDirectory(prefix="pact-suite-") as tmp:
             work = Path(tmp)
-            modules = _stage_modules(
-                work, [impl_dir, *(extra_paths or [])], target.extension
+            sources = [path.resolve() for path in [impl_dir, *(extra_paths or [])]]
+            project = (project_dir or impl_dir).resolve()
+            cargo_manifest = (
+                _cargo_manifest(sources[0], project) if language == "rust" else None
+            )
+            use_cargo = bool(cargo_manifest)
+            if language == "rust" and project_dir and not use_cargo:
+                from pact.config import load_project_config
+
+                use_cargo = load_project_config(project_dir).test_framework in (
+                    "cargo",
+                    "cargo test",
+                )
+            modules = (
+                [] if use_cargo else _stage_modules(work, sources, target.extension)
             )
             env["PACT_IMPL_DIR"] = str(work)
             if language in ("typescript", "javascript"):
@@ -208,7 +330,16 @@ async def run_native_suite(
                 if dest in modules:
                     raise ValueError(f"Reserved suite filename: {dest.name}")
                 shutil.copyfile(path, dest)
-                return await _execute_suite(language, dest, work, modules, env, timeout)
+                cargo = (
+                    _cargo_suite_command(
+                        work, project, cargo_manifest, sources, path.resolve()
+                    )
+                    if use_cargo
+                    else None
+                )
+                return await _execute_suite(
+                    language, dest, work, modules, env, timeout, cargo
+                )
 
             if test_file.name == f"emission_test{target.test_extension}":
                 visible = test_file.with_name(f"contract_test{target.test_extension}")

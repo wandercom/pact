@@ -12,6 +12,7 @@ Supports tiered evaluation:
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import json
 import logging
 import os
@@ -191,6 +192,16 @@ async def run_contract_tests(
                 return _error_results("setup", f"Source path outside project: {path}")
         if ".." in test_file.parts or not test_file.resolve().is_relative_to((evidence_root or root).resolve()):
             return _error_results("setup", f"Test file outside evidence root: {test_file}")
+    test_file = test_file.resolve()
+    impl_dir = impl_dir.resolve()
+    extra_paths = [path.resolve() for path in (extra_paths or [])]
+    if project_dir is not None:
+        project_dir = project_dir.resolve()
+    elif language in ("rust", "typescript", "javascript"):
+        roots = [impl_dir, *impl_dir.parents]
+        package = "Cargo.toml" if language == "rust" else "package.json"
+        project_dir = next((root for marker in ("pact.yaml", package)
+                            for root in roots if (root / marker).is_file()), None)
     if test_file.suffix != target.extension:
         return _error_results("setup", f"Expected {target.extension} test for {language}: {test_file}")
     source_dirs = [impl_dir, *(extra_paths or [])]
@@ -213,10 +224,13 @@ async def run_contract_tests(
         if language in ("typescript", "javascript"):
             framework = _js_suite_framework(test_file, project_dir)
             if framework != "node:test":
-                return await run_typescript_tests(
-                    test_file, impl_dir, extra_paths, timeout, project_dir,
-                    framework=framework, environment=environment,
-                )
+                try:
+                    return await run_typescript_tests(
+                        test_file, impl_dir, extra_paths, timeout, project_dir,
+                        framework=framework, environment=environment,
+                    )
+                except (OSError, ValueError) as exc:
+                    return _error_results("setup", str(exc))
         from pact.native_runner import run_native_suite
         return await run_native_suite(
             test_file, impl_dir, language, extra_paths, environment, timeout, project_dir, evidence_root,
@@ -275,43 +289,31 @@ def parse_pytest_output(stdout: str, stderr: str) -> TestResults:
     errors = 0
     failures: list[TestFailure] = []
 
-    # Parse individual test lines (pytest -v format)
-    for line in stdout.splitlines():
-        if " PASSED" in line:
-            total += 1
-            passed += 1
-        elif " FAILED" in line:
-            total += 1
-            failed += 1
-            test_name = line.split(" FAILED")[0].strip()
-            failures.append(TestFailure(
-                test_id=test_name,
-                error_message="FAILED",
-                stdout=stdout,
-                stderr=stderr,
-            ))
-        elif " ERROR" in line:
-            total += 1
-            errors += 1
-            test_name = line.split(" ERROR")[0].strip()
-            failures.append(TestFailure(
-                test_id=test_name,
-                error_message="ERROR",
-                stdout=stdout,
-                stderr=stderr,
-            ))
-
-    # Fallback: parse summary line "X passed, Y failed, Z errors"
-    if total == 0:
-        summary = re.search(
-            r"(\d+) passed(?:.*?(\d+) failed)?(?:.*?(\d+) error)?",
-            stdout,
+    # Count verbose outcomes only on pytest node IDs. Tracebacks and captured
+    # output can also contain the words PASSED, FAILED, or ERROR.
+    outcomes = re.findall(
+        r"^(\S.*?::.+?) (PASSED|FAILED|ERROR)(?:\s+\[.*?\])?\s*$", stdout, re.M
+    )
+    for node_id, status in outcomes:
+        passed += status == "PASSED"
+        failed += status == "FAILED"
+        errors += status == "ERROR"
+        if status != "PASSED":
+            failures.append(TestFailure(test_id=node_id, error_message=status,
+                                        stdout=stdout, stderr=stderr))
+    # The final summary is authoritative even when an error occurred during
+    # teardown after a test passed, or pytest was configured for quiet output.
+    for line in reversed(stdout.splitlines()):
+        summary = re.fullmatch(
+            r"[= ]*((?:\d+ [a-zA-Z]+(?:, )?)+)(?: in [\d.:]+s)?[= ]*", line.strip()
         )
         if summary:
-            passed = int(summary.group(1))
-            failed = int(summary.group(2) or 0)
-            errors = int(summary.group(3) or 0)
-            total = passed + failed + errors
+            counts = {kind: int(n) for n, kind in re.findall(r"(\d+) (\w+)", summary[1])}
+            passed = counts.get("passed", 0)
+            failed = counts.get("failed", 0)
+            errors = counts.get("error", counts.get("errors", 0))
+            break
+    total = passed + failed + errors
 
     # If still nothing parsed, check for collection errors.
     # Use specific pytest error patterns to avoid false positives from test
@@ -369,6 +371,48 @@ def _js_suite_framework(test_file: Path, project_dir: Path | None) -> str:
     return "node:test"
 
 
+@contextmanager
+def _installed_js_suite(test_file: Path, source_dirs: list[Path], project: Path):
+    """Give legacy sibling imports the selected implementation in project runner scope."""
+    suite = test_file.resolve()
+    modules = {}
+    for directory in source_dirs:
+        for module in directory.rglob(f"*{suite.suffix}"):
+            if module.is_file() and not module.name.endswith((".test.js", ".test.ts")):
+                modules.setdefault(module.stem, []).append(module)
+    imports = re.findall(
+        r"""(?:\bfrom\s*|\b(?:import|require)\s*\(?\s*)['"]\./(?:src/)?([^/'"]+)['"]""",
+        suite.read_text(),
+    )
+    siblings = {Path(name).stem for name in imports} & modules.keys()
+    if not siblings and suite.is_relative_to(project.resolve()):
+        yield suite
+        return
+
+    # A sibling temporary suite retains ../../src and the project's package/config
+    # lookup, without writing source files into the canonical evidence directory.
+    parent = suite.parent.parent if suite.is_relative_to(project.resolve()) else project / "tests"
+    parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="pact-run-", dir=parent) as temporary:
+        cwd = Path(temporary)
+        source_names = {p.name for group in modules.values() for p in group}
+        for sibling in suite.parent.iterdir():
+            if sibling != suite and sibling.name != "src" and sibling.name not in source_names:
+                (cwd / sibling.name).symlink_to(sibling, target_is_directory=sibling.is_dir())
+        for name, paths in modules.items():
+            if len(paths) == 1:
+                (cwd / paths[0].name).symlink_to(paths[0].resolve())
+            elif name in siblings:
+                raise ValueError(f"Ambiguous component module {name} in {source_dirs}")
+        source_root = source_dirs[0].resolve()
+        if (source_root / "src").is_dir():
+            source_root = source_root / "src"
+        (cwd / "src").symlink_to(source_root, target_is_directory=True)
+        selected = cwd / suite.name
+        shutil.copyfile(suite, selected)
+        yield selected
+
+
 async def run_typescript_tests(
     test_file: Path,
     src_dir: Path,
@@ -419,8 +463,10 @@ async def run_typescript_tests(
             f"Install {' or '.join(candidates)} for the suite {test_file}",
         )
 
-    selected = test_file.resolve()
-    with tempfile.TemporaryDirectory(prefix="pact-js-report-") as tmp:
+    with (
+        tempfile.TemporaryDirectory(prefix="pact-js-report-") as tmp,
+        _installed_js_suite(test_file, [src_dir, *(extra_paths or [])], project_dir) as selected,
+    ):
         report = Path(tmp) / "results.json"
         if runner == "vitest":
             cmd = [
@@ -431,6 +477,11 @@ async def run_typescript_tests(
                 f"--outputFile={report}",
             ]
         else:
+            package = project_dir / "package.json"
+            if package.is_file() and json.loads(package.read_text()).get("type") == "module":
+                options = env.get("NODE_OPTIONS", "")
+                if "--experimental-vm-modules" not in options.split():
+                    env["NODE_OPTIONS"] = (options + " --experimental-vm-modules").strip()
             cmd = [
                 executable,
                 "--runInBand",
@@ -606,7 +657,7 @@ async def run_rust_tests(
         "CARGO_TERM_COLOR": "never",
     }
 
-    cmd = ["cargo", "test", "--", "--format=terse"]
+    cmd = ["cargo", "test", "--offline", "--", "--format=pretty"]
 
     try:
         rc, stdout_text, stderr_text = await _run_test_subprocess(

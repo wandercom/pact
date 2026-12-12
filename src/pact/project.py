@@ -792,11 +792,12 @@ class ProjectManager:
         children = []
         seen = {component_id}
         def visit(cid: str) -> None:
-            for node in tree.children_of(cid):
-                if node.component_id not in seen:
-                    seen.add(node.component_id)
-                    children.append(self._visible_src_dir / node.component_id)
-                    visit(node.component_id)
+            node = tree.nodes.get(cid)
+            for child in node.children if node else ():
+                if child not in seen:
+                    seen.add(child)
+                    children.append(confined_path(self.project_dir, self._visible_src_dir / child))
+                    visit(child)
         if tree:
             visit(component_id)
         return children

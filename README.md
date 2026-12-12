@@ -78,7 +78,10 @@ integration.
 Select a target when creating the project. Python is the default. A build spec
 can set `config.language` through `pact init --spec` or `pact spec apply`.
 The interactive `pact wizard` language question and the top-level `language` in
-`pact wizard DIR --config FILE` accept the same names.
+`pact wizard DIR --config FILE` accept the same names. The wizard retains
+Vitest for TypeScript, Jest for JavaScript and Cargo for Rust. It writes the
+framework to both `pact.yaml` and `sops.md`. Plain `pact init` projects use
+the lightweight runners below unless a project framework is selected.
 
 ```bash
 pact init wordcount --language go
@@ -99,7 +102,7 @@ pact certify wordcount
 | `javascript` | `counter.js` | `contract_test.test.js` | Node 22.18+, `node:test` and named ESM exports |
 | `php` | `counter.php` | `contract_test.php` | PHP CLI 8+, `test_*` functions with assertions enabled |
 | `ruby` | `counter.rb` | `contract_test.rb` | Ruby with Minitest, `Minitest::Test` and `test_*` methods |
-| `rust` | `counter.rs` | `contract_test.rs` | Rust 2021 toolchain, `rustc --test` and `#[test]` functions |
+| `rust` | `counter.rs` | `contract_test.rs` | Rust 2021 with `#[test]` functions, using `cargo test` for Cargo projects or `rustc --test` for standalone modules |
 | `go` | `counter.go` | `contract_test.go` | Go 1.18+, `go test`, package `pactcomponent` |
 
 Interface stubs live under `contracts/<id>/interface.<ext>`. Implementations
@@ -112,20 +115,27 @@ native source files and its child modules beside one selected test file in a
 temporary directory. Use distinct module filenames across composed components.
 Node and Ruby tests import sibling modules. PHP suites use `require_once`.
 Rust tests import `crate::counter`. Go tests call functions in the same
-package. These runners use the standard toolchain and standard library. An
-existing Vitest or Jest project can retain that runner by setting
-`test_framework: vitest` or `test_framework: jest` in `pact.yaml`. Install the
-runner and its project configuration locally. Pact runs suites that import
-`vitest` or `@jest/globals` with the corresponding runner and counts assertion
-results for the selected file. The legacy runner exposes the component source
-directory through `PACT_IMPL_DIR`.
+package. Install Vitest or Jest locally for projects that use those frameworks.
+Pact honors `test_framework: vitest` or `test_framework: jest` in `pact.yaml`,
+explicit framework imports, and existing Jest suites using global `test` and
+`expect`. The selected file can load sibling component modules or use
+`PACT_IMPL_DIR`.
+
+A Rust component can provide `src/<id>/Cargo.toml` or use its enclosing project
+package. Cargo runs only the selected Pact suite with the project's library and
+dependencies. Preinstall dependencies for offline execution. Serializable
+structs and enums use `serde` with its `derive` feature. Arbitrary JSON values
+use `serde_json`. A standalone calculation with primitive inputs needs only
+`rustc`. Setting `test_framework: cargo test` also runs a standalone module
+through Cargo.
 
 For native emission checks, Pact reruns the visible suite with a fresh
 `PACT_EVENT_LOG`. When this variable is set, each public function appends
 JSON lines with a literal `pact_key` of the form `PACT:counter:add` and an
 `event` of `invoked` followed by `completed` or `error`. Pact runs the
-generated emission suite against those observations. Python retains its
-event-handler interface.
+generated emission suite against those observations. Python uses its
+`event_handler` interface. Its generated checks pass the required primitive
+arguments or observe the visible suite exercising constrained and composite inputs.
 
 `pact test` exits unsuccessfully if the executable is missing or no native
 tests pass. Certification checks every component's visible, hidden and emission
