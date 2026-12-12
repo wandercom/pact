@@ -2,8 +2,10 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
+from importlib.util import find_spec
 from pathlib import Path
 
 import pytest
@@ -16,26 +18,35 @@ TASK = "Implement twice(n), returning the input integer multiplied by two."
 
 @pytest.fixture
 def pact(tmp_path):
-    """Use the CLI installed alongside pytest in the candidate environment."""
-    executable = Path(sys.executable).with_name("pact")
+    """Run the candidate selected by pytest with an isolated user environment."""
+    package = find_spec("pact")
+    assert package and package.submodule_search_locations, "Install the candidate and its dependencies"
+    package_root = Path(next(iter(package.submodule_search_locations))).parent
     home = tmp_path / "home"
     home.mkdir()
     env = {
         "HOME": str(home),
-        "PATH": os.pathsep.join([str(executable.parent), os.environ["PATH"]]),
+        "PATH": os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]]),
+        "PYTHONPATH": str(package_root),
         "PYTHONNOUSERSITE": "1",
     }
 
-    def run(*args):
-        return subprocess.run(
-            [str(executable), *map(str, args)],
+    def run(*args, model_project=None, env_overrides=None):
+        backend = Path(__file__).with_name("language_target_backend.py")
+        events = tmp_path / "provider-events.jsonl"
+        events.unlink(missing_ok=True)
+        result = subprocess.run(
+            [sys.executable, str(backend), str(model_project or ""), str(events), *map(str, args)],
             cwd=tmp_path,
-            env=env,
+            env=env | (env_overrides or {}),
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             timeout=60,
         )
+        if model_project is None:
+            assert not events.exists(), f"Unexpected model work for {args}: {result.stdout}"
+        return result
 
     return run
 
@@ -112,3 +123,49 @@ def test_wizard_persists_its_requested_language(pact, tmp_path):
     result = pact("wizard", project, "--config", config)
     assert result.returncode == 0, result.stdout
     assert effective_language(project) == "rust"
+
+
+def require_success(result):
+    assert result.returncode == 0, result.stdout
+
+
+def test_ruby_plan_implementation_and_handoff(pact, tmp_path):
+    """A Ruby handoff must accept twice(n) = 2*n and reject the same suite against 2*n+1."""
+    if not shutil.which("ruby"):
+        pytest.skip("Ruby CLI unavailable for native Minitest execution")
+    project = tmp_path / "calculation"
+    spec = tmp_path / "build.yaml"
+    write_spec(spec, "ruby")
+    require_success(pact("init", project, "--spec", spec))
+    assert effective_language(project) == "ruby"
+    plan = pact("run", project, "--once", "--plan-only", model_project=project)
+    require_success(plan)
+    contracts = project / "contracts"
+    if not list(contracts.glob("*/interface.json")):
+        require_success(pact("approve", project))
+        plan = pact("run", project, "--once", "--plan-only", model_project=project)
+        require_success(plan)
+
+    interfaces = list(contracts.glob("*/interface.json"))
+    assert len(interfaces) == 1, f"Expected a contract for the single calculation. {plan.stdout}"
+    [interface] = interfaces
+    component = interface.parent.name
+    assert interface.with_suffix(".rb").is_file()
+    tests = project / "tests" / component
+    suite = json.loads((tests / "contract_test_suite.json").read_text(encoding="utf-8"))
+    assert suite["test_language"] == "ruby"
+    visible = {path.name: path.read_bytes() for path in tests.glob("*.rb")}
+    assert visible, f"No visible Ruby tests for {component}"
+
+    require_success(pact("run", project, "--once", "--implement", model_project=project))
+    implementation = project / "src" / component / "twice.rb"
+    correct = implementation.read_bytes()
+    require_success(pact("handoff", project, component, "--validate"))
+    require_success(pact("certify", project))
+
+    implementation.write_text("def twice(n)\n  n * 2 + 1\nend\n", encoding="utf-8")
+    rejected = pact("handoff", project, component, "--validate")
+    assert rejected.returncode != 0, rejected.stdout
+    assert visible == {path.name: path.read_bytes() for path in tests.glob("*.rb")}
+    implementation.write_bytes(correct)
+    require_success(pact("handoff", project, component, "--validate"))
