@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from language_target_fixtures import EXTENSIONS
+from language_target_fixtures import EXTENSIONS, render
 
 
 TARGETS = ("python", "typescript", "php", "ruby", "rust", "go", "javascript")
@@ -170,24 +170,40 @@ def run_visible_control(pact, project, component):
     assert visible_counts(result) == (3, 3), result.stdout
 
 
-def run_bursts(pact, project, mode, ready, *, implementation_response="correct"):
-    """Advance the scheduler synchronously and keep the sequence for failure diagnostics."""
+def run_bursts(pact, project, mode, *, implementation_response="correct"):
+    """Follow actual scheduler transitions, including active bursts with no artifacts yet."""
     history = []
-    approved_interview = False
+    state_file = project / ".pact" / "state.json"
     for _ in range(32):
         result = pact("run", project, "--once", mode, model_project=project,
                       implementation_response=implementation_response)
-        history.append(result.stdout)
-        if result.returncode != 0 or ready():
-            return result
-        progress = result.stdout.casefold()
-        if "paused" in progress and "interview" in progress and "pact approve" in progress:
-            assert not approved_interview, f"Interview remained paused after approval:\n{result.stdout}"
+        assert state_file.is_file(), result.stdout
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        phase, status = state["phase"], state["status"]
+        reason = state.get("pause_reason") or ""
+        history.append((phase, status, reason))
+        diagnostic = f"{mode} history={history} state={state}\n{result.stdout}"
+        if status == "failed" and implementation_response != "correct":
+            return state
+        assert status not in {"failed", "budget_exceeded"}, diagnostic
+        assert result.returncode == 0, diagnostic
+        if status == "completed":
+            assert mode == "--implement", diagnostic
+            return state
+        if status == "active":
+            continue
+        assert status == "paused", diagnostic
+        # One additional burst lets the normal opt-in transition clear a previous plan-only pause.
+        if reason.startswith("Plan-only mode"):
+            if mode == "--plan-only":
+                return state
+            assert len(history) == 1 or history[-1] != history[-2], diagnostic
+        elif phase == "interview" or "interview" in reason.casefold():
+            assert len(history) == 1 or history[-1] != history[-2], diagnostic
             require_success(pact("approve", project))
-            approved_interview = True
-        elif len(history) > 1 and history[-1] == history[-2] and "paused" in progress:
-            pytest.fail(f"{mode} remained paused before reaching its public output:\n{result.stdout}")
-    pytest.fail(f"{mode} exhausted 32 scheduler bursts:\n" + "\n".join(history))
+        else:
+            pytest.fail(diagnostic)
+    pytest.fail(f"{mode} exhausted its scheduler-burst bound. {history}")
 
 
 def plan_calculation(pact, tmp_path, target):
@@ -198,15 +214,10 @@ def plan_calculation(pact, tmp_path, target):
     target = target or "python"
     assert effective_language(project) == target
     contracts = project / "contracts"
-    def has_planned_suite():
-        return any((project / "tests" / artifact.parent.name / "contract_test_suite.json").is_file()
-                   for artifact in contracts.glob("*/interface.json"))
-
-    plan = run_bursts(pact, project, "--plan-only", has_planned_suite)
-    require_success(plan)
+    state = run_bursts(pact, project, "--plan-only")
 
     interfaces = list(contracts.glob("*/interface.json"))
-    assert len(interfaces) == 1, f"Expected a contract for the single calculation. {plan.stdout}"
+    assert len(interfaces) == 1, f"Expected a contract for the single calculation. {state}"
     [interface] = interfaces
     component = interface.parent.name
     extension = EXTENSIONS[target]
@@ -224,6 +235,18 @@ def plan_calculation(pact, tmp_path, target):
     return project, component
 
 
+def test_ruby_plan_only_handoff(pact, tmp_path):
+    """A developer can implement the plan-only handoff and run its selected tests."""
+    project, component = plan_calculation(pact, tmp_path, "ruby")
+    if not shutil.which("ruby"):
+        pytest.skip("Ruby unavailable to execute the generated handoff")
+    module = component.replace("-", "_")
+    source = project / "src" / component / f"{module}.rb"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text(render("source", "ruby", component), encoding="utf-8")
+    run_visible_control(pact, project, component)
+
+
 def visible_tests(directory, extension):
     return {path.relative_to(directory): path.read_bytes() for path in directory.rglob(f"*.{extension}")}
 
@@ -237,9 +260,8 @@ def implement_calculation(pact, tmp_path, target):
         pytest.skip(f"{executable} unavailable for {target} execution; planning completed")
     module = component.replace("-", "_")
     implementation = project / "src" / component / f"{module}.{EXTENSIONS[target]}"
-    result = run_bursts(pact, project, "--implement", implementation.is_file)
-    require_success(result)
-    assert implementation.is_file(), result.stdout
+    state = run_bursts(pact, project, "--implement")
+    assert implementation.is_file(), state
     return project, component, implementation
 
 
@@ -317,9 +339,9 @@ def test_implementation_rejects_a_bad_model_delivery(pact, tmp_path, response):
     project, _ = plan_calculation(pact, tmp_path, "go")
     if not shutil.which("go"):
         pytest.skip("Go unavailable for native integration check")
-    run = run_bursts(pact, project, "--implement", lambda: False, implementation_response=response)
+    state = run_bursts(pact, project, "--implement", implementation_response=response)
     requests = (tmp_path / "provider-events.jsonl").read_text(encoding="utf-8").splitlines()
-    assert any(json.loads(item).get("delivery") == response for item in requests), run.stdout
-    assert run.returncode != 0, run.stdout
+    assert any(json.loads(item).get("delivery") == response for item in requests), state
+    assert state["status"] == "failed", state
     certificate = pact("certify", project)
     assert certificate.returncode != 0, certificate.stdout
