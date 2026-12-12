@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 
 TARGETS = ("python", "typescript", "php", "ruby", "rust", "go", "javascript")
@@ -47,6 +48,11 @@ def assert_unknown_target(invalid):
     ), invalid.stdout
 
 
+def effective_language(project):
+    config = yaml.safe_load((project / "pact.yaml").read_text(encoding="utf-8")) or {}
+    return config.get("language", "python")
+
+
 @pytest.mark.parametrize("target", [None, *TARGETS], ids=["default", *TARGETS])
 def test_init_accepts_each_project_target(pact, tmp_path, target):
     """A user can create a project with each canonical name or the default."""
@@ -54,7 +60,7 @@ def test_init_accepts_each_project_target(pact, tmp_path, target):
     options = [] if target is None else ["--language", target]
     result = pact("init", project, *options)
     assert result.returncode == 0, result.stdout
-    assert project.is_dir()
+    assert effective_language(project) == (target or "python")
 
 
 def test_init_rejects_an_unknown_target(pact, tmp_path):
@@ -67,7 +73,15 @@ def test_init_rejects_an_unknown_target(pact, tmp_path):
 
 def write_spec(path, target):
     # JSON is a YAML input syntax. Keep both controls identical except for the target.
-    spec = {"version": "1", "task": TASK, "config": {"language": target}}
+    spec = {
+        "version": "1",
+        "task": TASK,
+        "config": {
+            "language": target,
+            "shaping": False,
+            "processing_register": "pragmatic-implementation",
+        },
+    }
     path.write_text(json.dumps(spec), encoding="utf-8")
 
 
@@ -81,5 +95,20 @@ def test_spec_apply_rejects_an_unknown_target(pact, tmp_path):
     write_spec(spec, "go")
     accepted = pact("spec", "apply", project, spec)
     assert accepted.returncode == 0, accepted.stdout
+    assert effective_language(project) == "go"
     write_spec(spec, "unobtainium")
     assert_unknown_target(pact("spec", "apply", project, spec))
+    assert effective_language(project) == "go"
+
+
+def test_wizard_persists_its_requested_language(pact, tmp_path):
+    """Noninteractive wizard projects must retain the operator's explicit choice."""
+    project = tmp_path / "calculation"
+    config = tmp_path / "wizard.yaml"
+    config.write_text(json.dumps({
+        "project_name": "demo", "description": TASK, "language": "rust",
+        "run_interview": False,
+    }), encoding="utf-8")
+    result = pact("wizard", project, "--config", config)
+    assert result.returncode == 0, result.stdout
+    assert effective_language(project) == "rust"
