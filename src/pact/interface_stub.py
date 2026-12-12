@@ -636,9 +636,13 @@ def _render_function_ts(func: FunctionContract) -> list[str]:
     return_ts = _map_type_ts(func.output_type)
 
     params: list[str] = []
-    for inp in func.inputs:
+    last_required = max((i for i, field in enumerate(func.inputs) if field.required), default=-1)
+    for i, inp in enumerate(func.inputs):
         ts_type = _map_type_ts(inp.type_ref)
-        optional_mark = "" if inp.required else "?"
+        # Only trailing parameters can use "?". Earlier slots accept explicit undefined.
+        optional_mark = "?" if i > last_required else ""
+        if not inp.required and i < last_required:
+            ts_type += " | undefined"
         p = f"  {inp.name}{optional_mark}: {ts_type}"
         # Add inline validator comment
         if inp.validators:
