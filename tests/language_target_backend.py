@@ -17,9 +17,10 @@ CASES = [
 ]
 
 class CalculationModel:
-    def __init__(self, project, events):
+    def __init__(self, project, events, implementation_response):
         self.project = project
         self.events = events
+        self.implementation_response = implementation_response
 
     def set_model(self, model):
         pass
@@ -64,8 +65,13 @@ class CalculationModel:
             [artifact] = (self.project / "contracts").glob("*/interface.json")
             component = artifact.parent.name
             target = requested_target(request)
+            if self.implementation_response == "wrong-language":
+                target = "python"
             filename = f"{component.replace('-', '_')}.{EXTENSIONS[target]}"
-            payload = {"files": {filename: render("source", target, component)}}
+            code = render("source", target, component)
+            if self.implementation_response == "wrong-result":
+                code = code.replace("* 2", "* 2 + 1")
+            payload = {"files": {filename: code}}
         else:
             payload = {}
 
@@ -81,17 +87,22 @@ class CalculationModel:
                 payload[name] = []
             else:
                 raise AssertionError(f"Unspecified provider response field {name!r}: {description}")
-        return schema.model_validate(payload), 1, 1
+        response = schema.model_validate(payload)
+        if "files" in payload:
+            with self.events.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({"delivery": self.implementation_response,
+                                         "files": list(payload["files"])}) + "\n")
+        return response, 1, 1
 
 
 def run_cli():
     from pact import backends
 
-    project_arg, events, *args = sys.argv[1:]
+    project_arg, events, implementation_response, *args = sys.argv[1:]
     project = Path(project_arg) if project_arg else None
 
     def offline_provider(name, budget, model, repo_path=None):
-        return CalculationModel(project, Path(events))
+        return CalculationModel(project, Path(events), implementation_response)
 
     # Install at the documented provider factory before loading the CLI.
     backends.create_backend = offline_provider

@@ -37,12 +37,13 @@ def pact(tmp_path):
         "CARGO_NET_OFFLINE": "true",
     }
 
-    def run(*args, model_project=None, env_overrides=None):
+    def run(*args, model_project=None, implementation_response="correct", env_overrides=None):
         backend = Path(__file__).with_name("language_target_backend.py")
         events = tmp_path / "provider-events.jsonl"
         events.unlink(missing_ok=True)
         result = subprocess.run(
-            [sys.executable, str(backend), str(model_project or ""), str(events), *map(str, args)],
+            [sys.executable, str(backend), str(model_project or ""), str(events),
+             implementation_response, *map(str, args)],
             cwd=tmp_path,
             env=env | (env_overrides or {}),
             text=True,
@@ -94,11 +95,12 @@ def write_spec(path, target):
         "version": "1",
         "task": TASK,
         "config": {
-            "language": target,
             "shaping": False,
             "processing_register": "pragmatic-implementation",
         },
     }
+    if target is not None:
+        spec["config"]["language"] = target
     path.write_text(json.dumps(spec), encoding="utf-8")
 
 
@@ -155,6 +157,7 @@ def plan_calculation(pact, tmp_path, target):
     spec = tmp_path / "build.yaml"
     write_spec(spec, target)
     require_success(pact("init", project, "--spec", spec))
+    target = target or "python"
     assert effective_language(project) == target
     plan = pact("run", project, "--once", "--plan-only", model_project=project)
     require_success(plan)
@@ -188,6 +191,7 @@ def visible_tests(directory, extension):
 
 def implement_calculation(pact, tmp_path, target):
     project, component = plan_calculation(pact, tmp_path, target)
+    target = target or "python"
     executable = {"php": "php", "ruby": "ruby", "rust": "rustc", "go": "go",
                   "typescript": "node", "javascript": "node"}.get(target)
     if executable and not shutil.which(executable):
@@ -200,12 +204,13 @@ def implement_calculation(pact, tmp_path, target):
     return project, component, implementation
 
 
-@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("target", [None, *TARGETS], ids=["default", *TARGETS])
 def test_calculation_plan_implementation_and_handoff(pact, tmp_path, target):
     """The same native tests must accept twice(n) = 2*n and reject 2*n+1."""
     project, component, implementation = implement_calculation(pact, tmp_path, target)
     directory = project / "tests" / component
-    before = visible_tests(directory, EXTENSIONS[target])
+    extension = EXTENSIONS[target or "python"]
+    before = visible_tests(directory, extension)
     correct = implementation.read_bytes()
     assert correct.count(b"* 2") == 1, "Cannot apply the declared arithmetic mutation to the fixture"
     validate = ("handoff", project, component, "--validate")
@@ -215,7 +220,7 @@ def test_calculation_plan_implementation_and_handoff(pact, tmp_path, target):
     implementation.write_bytes(correct.replace(b"* 2", b"* 2 + 1"))
     rejected = pact(*validate)
     assert rejected.returncode != 0, rejected.stdout
-    assert before == visible_tests(directory, EXTENSIONS[target])
+    assert before == visible_tests(directory, extension)
     implementation.write_bytes(correct)
     require_success(pact(*validate))
 
@@ -263,3 +268,18 @@ def test_certification_rejects_replacement_in_another_language(pact, tmp_path):
     implementation.with_suffix(".py").write_text("def twice(n):\n    return n * 2\n", encoding="utf-8")
     wrong_language = pact("certify", project)
     assert wrong_language.returncode != 0, wrong_language.stdout
+
+
+@pytest.mark.parametrize("response", ["wrong-language", "wrong-result"])
+def test_implementation_rejects_a_bad_model_delivery(pact, tmp_path, response):
+    """Correct planning cannot make an unrunnable or incorrect implementation certifiable."""
+    project, _ = plan_calculation(pact, tmp_path, "go")
+    if not shutil.which("go"):
+        pytest.skip("Go unavailable for native integration check")
+    run = pact("run", project, "--once", "--implement", model_project=project,
+               implementation_response=response)
+    requests = (tmp_path / "provider-events.jsonl").read_text(encoding="utf-8").splitlines()
+    assert any(json.loads(item).get("delivery") == response for item in requests), run.stdout
+    assert run.returncode != 0, run.stdout
+    certificate = pact("certify", project)
+    assert certificate.returncode != 0, certificate.stdout
