@@ -19,13 +19,7 @@ def rust_inputs(root: Path, *, cargo_project: bool = False) -> Iterator[Path]:
         children[:] = [name for name in children if name not in _EXCLUDED]
         for name in children.copy():
             child = base / name
-            # Cargo's target directory is disposable. A Rust module named
-            # target has its own target.rs or target/mod.rs entry point.
-            if name == "target" and "target.rs" not in names and (
-                child.is_symlink() or not (child / "mod.rs").is_file()
-            ):
-                children.remove(name)
-            elif child.is_symlink():
+            if child.is_symlink():
                 if cargo_project:
                     raise ValueError(f"Cannot certify Rust inputs through a directory symlink: {child}")
                 children.remove(name)
