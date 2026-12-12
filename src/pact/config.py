@@ -10,6 +10,8 @@ import logging
 import os
 import sys
 from dataclasses import dataclass, field
+from pact.languages import validate_language
+
 from enum import StrEnum
 from pathlib import Path
 
@@ -171,7 +173,7 @@ class ProjectConfig:
     register_check_rate: float = 0.1  # Probability of drift-checking each component (0.0-1.0)
 
     # Language support
-    language: str = "python"        # Valid values: "python", "typescript", "javascript", "rust"
+    language: str = "python"
     test_framework: str = ""        # Auto-detect: "pytest" for python, "vitest" for typescript/javascript
 
     # Package namespace — when set, generated test imports use this prefix.
@@ -341,7 +343,7 @@ def load_project_config(project_dir: str | Path) -> ProjectConfig:
         build_mode=raw.get("build_mode"),
         processing_register=raw.get("processing_register", ""),
         register_check_rate=raw.get("register_check_rate", 0.1),
-        language=raw.get("language", "python"),
+        language=validate_language(raw.get("language", "python")),
         test_framework=raw.get("test_framework", ""),
         health_thresholds=raw.get("health_thresholds", {}),
         audit_repo=raw.get("audit_repo", ""),

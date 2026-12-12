@@ -123,6 +123,9 @@ checklist.json linguist-generated=true
 """
 
 
+from pact.languages import target_for
+
+
 class ProjectManager:
     """Manages project directory lifecycle."""
 
@@ -303,12 +306,13 @@ class ProjectManager:
 
     # ── Init ───────────────────────────────────────────────────────
 
-    def init(self, budget: float = 10.00) -> None:
+    def init(self, budget: float = 10.00, language: str = "python") -> None:
         """Scaffold a new project directory.
 
         If artifacts from a previous session exist, they are archived
         into ``.pact/archive/<slug>/`` before fresh templates are written.
         """
+        target = target_for(language)
         self.project_dir.mkdir(parents=True, exist_ok=True)
 
         # Archive existing artifacts before scaffolding fresh templates
@@ -348,8 +352,8 @@ class ProjectManager:
         self.sops_path.write_text(
             "# Operating Procedures\n\n"
             "## Tech Stack\n"
-            "- Language: Python 3.12+\n"
-            "- Testing: pytest\n\n"
+            f"- Language: {target.name}\n"
+            f"- Testing: {target.framework}\n\n"
             "## Standards\n"
             "- Type annotations on all public functions\n"
             "- Prefer composition over inheritance\n\n"
@@ -376,6 +380,8 @@ class ProjectManager:
                 "notes": "",
             },
         }
+        if language != "python":
+            config["language"] = language
         with open(self.config_path, "w") as f:
             yaml.dump(config, f, default_flow_style=False, sort_keys=False)
 
@@ -387,8 +393,11 @@ class ProjectManager:
 
         from pact.readiness import default_build_spec, dump_build_spec
 
+        template = default_build_spec()
+        if language != "python":
+            template.config["language"] = language
         (self.project_dir / "build_spec.yaml").write_text(
-            dump_build_spec(default_build_spec()),
+            dump_build_spec(template),
             encoding="utf-8",
         )
 

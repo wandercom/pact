@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 import yaml
-from pydantic import BaseModel, Field
+from pact.languages import TARGETS, target_for, validate_language
+from pydantic import field_validator, BaseModel, Field
 
 from pact.schemas import InterviewQuestion, QuestionType, validate_answer
 from pact.readiness import ReadinessProfile
@@ -19,6 +20,8 @@ from pact.readiness import ReadinessProfile
 
 class WizardConfig(BaseModel):
     """Collected wizard answers -- input to file generation."""
+
+    _check_language = field_validator("language")(validate_language)
 
     project_name: str = ""
     description: str = ""
@@ -51,7 +54,7 @@ def build_wizard_questions() -> list[InterviewQuestion]:
             id="language",
             text="Primary language",
             question_type=QuestionType.ENUM,
-            options=["python", "typescript", "javascript", "rust"],
+            options=list(TARGETS),
             default="python",
         ),
         InterviewQuestion(
@@ -194,8 +197,7 @@ def resolve_test_framework(config: WizardConfig) -> str:
     """Auto-detect test framework from language if not explicitly set."""
     if config.test_framework:
         return config.test_framework
-    defaults = {"python": "pytest", "typescript": "vitest", "javascript": "jest", "rust": "cargo test"}
-    return defaults.get(config.language, "pytest")
+    return target_for(config.language).framework
 
 
 # ── File generators ──────────────────────────────────────────────────
@@ -268,6 +270,8 @@ def _task_example(language: str) -> str:
 # - pool.shutdown() blocks until all queued jobs complete
 # - Panicking jobs are caught; pool continues operating"""
 
+    elif language in ("go", "php", "ruby"):
+        return f"# Example: Word counter in {target_for(language).name}\n# Count the words in a string, including the empty string."
     else:
         return """\
 # Example: Event Emitter
@@ -399,6 +403,9 @@ def generate_sops_md(config: WizardConfig) -> str:
 - Prefer interfaces over type aliases for object shapes
 - Use readonly where possible
 - No any -- use unknown + type guards instead"""
+    elif lang in ("php", "ruby", "go"):
+        tech_stack = f"## Tech Stack\n- Language: {target_for(lang).name}\n- Testing: {framework}"
+        standards = "## Standards\n- Keep public signatures consistent with the component contract"
     else:  # javascript
         tech_stack = f"""\
 ## Tech Stack

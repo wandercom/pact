@@ -101,6 +101,8 @@ def main() -> None:
     p_init = subparsers.add_parser("init", help="Initialize a new project")
     p_init.add_argument("project_dir", help="Project directory path")
     p_init.add_argument("--budget", type=float, default=10.00, help="Budget cap in dollars")
+    from pact.languages import TARGETS
+    p_init.add_argument("--language", choices=list(TARGETS), help="Project implementation and test language")
     p_init.add_argument("--spec", default=None, metavar="FILE", help="AI-authored .json/.yaml/.yml build spec")
 
     # status
@@ -666,7 +668,7 @@ def cmd_wizard(args: argparse.Namespace) -> None:
         config.budget = args.budget
 
     project = ProjectManager(project_dir)
-    project.init(budget=config.budget)
+    project.init(budget=config.budget, language=config.language)
 
     project.task_path.write_text(generate_task_md(config))
     project.sops_path.write_text(generate_sops_md(config))
@@ -817,7 +819,11 @@ def cmd_init(args: argparse.Namespace) -> None:
             raise SystemExit(str(exc)) from exc
 
     project = ProjectManager(args.project_dir)
-    project.init(budget=args.budget)
+    language = getattr(args, "language", None)
+    spec_language = spec.config.get("language") if spec else None
+    if language and spec_language and language != spec_language:
+        raise SystemExit(f"--language {language} conflicts with config.language {spec_language}")
+    project.init(budget=args.budget, language=language or spec_language or "python")
     if spec is not None:
         apply_build_spec(project.project_dir, spec, source_path=args.spec)
 

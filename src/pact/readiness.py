@@ -35,6 +35,9 @@ class ReadinessLevel(StrEnum):
     REGULATED = "regulated"
 
 
+from pact.languages import validate_language
+
+
 class BuildSpecError(ValueError):
     """A build spec could not be read or validated."""
 
@@ -253,6 +256,13 @@ class BuildSpec(BaseModel):
     readiness: ReadinessProfile = Field(default_factory=ReadinessProfile)
     config: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("config")
+    @classmethod
+    def _check_language(cls, config: dict[str, Any]) -> dict[str, Any]:
+        if "language" in config:
+            validate_language(config["language"])
+        return config
 
     @field_validator("version")
     @classmethod
