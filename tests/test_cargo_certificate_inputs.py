@@ -1,7 +1,10 @@
 """A saved Rust certificate covers the project-owned code behind the calculation."""
 
+import os
 import re
 import shutil
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -54,9 +57,27 @@ pair_sum = { path = "crates/pair_sum" }
 @pytest.mark.skipif(
     not shutil.which("cargo") or not shutil.which("rustc"), reason="Cargo and rustc are required",
 )
-def test_saved_certificate_covers_enclosing_library_and_local_dependency(pact, tmp_path):
+def test_saved_certificate_covers_enclosing_library_and_local_dependency(pact, tmp_path, tmp_path_factory):
     project, component, implementation = implement_calculation(pact, tmp_path, "rust")
     helper, dependency = _add_enclosing_library(project, implementation)
+    cargo_home = tmp_path_factory.mktemp("cargo-home")
+    env = {
+        "HOME": str(cargo_home),
+        "CARGO_HOME": str(cargo_home),
+        "PATH": os.environ["PATH"],
+        "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
+        "RUSTUP_AUTO_INSTALL": "0",
+    }
+
+    def cargo(*args):
+        subprocess.run(
+            ["cargo", *args, "--offline"], cwd=project, env=env,
+            check=True, capture_output=True, text=True, timeout=60,
+        )
+
+    # Establish dependency resolution before issuing the receipt. The later
+    # build can then change generated output without changing the lockfile.
+    cargo("generate-lockfile")
     certified_calculation(pact, project, component)
 
     def verify():
@@ -64,6 +85,13 @@ def test_saved_certificate_covers_enclosing_library_and_local_dependency(pact, t
 
     fresh = verify()
     assert fresh.returncode == 0, fresh.stdout + fresh.stderr
+
+    cache = project / "target" / "certificate-check"
+    assert not cache.exists()
+    cargo("build", "--lib", "--locked", "--target-dir", cache)
+    assert any(cache.rglob("*.rlib")), "Cargo did not build a library in the fresh cache"
+    after_build = verify()
+    assert after_build.returncode == 0, after_build.stdout + after_build.stderr
 
     # Both edits still double the input. A verifier that merely reruns the
     # calculation would accept the stale certificate in both cases.
