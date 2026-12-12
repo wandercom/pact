@@ -10,7 +10,10 @@ Covers:
 
 from __future__ import annotations
 
+import os
+import subprocess
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -451,11 +454,21 @@ class TestRenderStubRust:
         assert "Pricing Engine" in result
         assert "pricing" in result
 
-    def test_includes_serde_import(self):
-        contract = self._make_contract()
-        result = render_stub_rust(contract)
-        assert "use serde::{Deserialize, Serialize};" in result
-        assert "use thiserror::Error;" in result
+    def test_empty_contract_compiles_without_external_crates(self, tmp_path):
+        (tmp_path / "lib.rs").write_text(render_stub_rust(self._make_contract()))
+        # With no Cargo manifest or --extern flags, an unconditional crate
+        # import prevents a dependency-free consumer from building this library.
+        env = {
+            "HOME": str(tmp_path),
+            "PATH": os.environ["PATH"],
+            "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
+            "RUSTUP_AUTO_INSTALL": "0",
+        }
+        compiled = subprocess.run(
+            ["rustc", "--edition=2021", "--crate-type=lib", "--emit=metadata", "lib.rs"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert compiled.returncode == 0, compiled.stderr
 
     def test_renders_struct_type(self):
         contract = self._make_contract(
