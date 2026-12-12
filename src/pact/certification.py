@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from datetime import datetime
 from pathlib import Path
 
@@ -11,6 +12,9 @@ from pact.languages import component_source_files
 from pact.project import ProjectManager, confined_path
 from pact.schemas import CertificationArtifact, ComponentContract, ContractTestSuite
 from pact.test_harness import run_contract_tests
+
+
+logger = logging.getLogger(__name__)
 
 
 def _hash_file(path: Path) -> str:
@@ -140,6 +144,19 @@ def _check_emission(path: Path, contract: ComponentContract, language: str) -> N
         raise ValueError(f"{path}: emission suite differs from the contract")
 
 
+def _suite_passed(result: dict) -> bool:
+    """Both issuance and verification require a positive executed check count."""
+    passed = result.get("passed")
+    total = result.get("total")
+    return (
+        type(passed) is int and type(total) is int and 0 < passed <= total
+        and result.get("failed") == 0
+        and not any(result.get(key) for key in (
+            "errors", "error", "skipped", "missing_test", "missing_implementation",
+        ))
+    )
+
+
 def verify_artifact_hashes(
     cert: CertificationArtifact, project: ProjectManager
 ) -> list[str]:
@@ -154,17 +171,7 @@ def verify_artifact_hashes(
                 ("emission", cert.emission_results),
             ):
                 for cid in cert.components:
-                    result = outcomes.get(cid, {})
-                    passed = result.get("passed", 0)
-                    total = result.get("total", 0)
-                    if (
-                        not isinstance(passed, int)
-                        or not isinstance(total, int)
-                        or not 0 < passed <= total
-                        or result.get("failed")
-                        or result.get("errors")
-                        or result.get("error")
-                    ):
+                    if not _suite_passed(outcomes.get(cid, {})):
                         mismatches.append(
                             f"{cid}: no successful {suite} execution recorded"
                         )
@@ -260,6 +267,7 @@ async def _certify_component(
     except FileNotFoundError as exc:
         cert.source_hashes[cid] = ""
         missing_source = str(exc)
+        issues.append(missing_source)
 
     for kind, hashes, results in (
         ("visible", cert.test_hashes, cert.visible_results),
@@ -270,27 +278,25 @@ async def _certify_component(
         path = metadata if kind == "emission" else _test_file(project, cid, kind)
         hashes[cid] = _hash_file(metadata)
         missing_test = not hashes[cid] or not path.is_file()
-        if missing_source or missing_test or contract is None:
-            reasons = []
-            result = {"total": 0, "passed": 0, "failed": 1 if kind == "emission" else 0}
-            if kind != "emission":
-                result["skipped"] = True
+        if missing_source or missing_test:
+            result = {"total": 0, "passed": 0, "failed": 0}
             if missing_test:
-                result["missing_test"] = True
                 label = "emission compliance" if kind == "emission" else kind
                 missing_path = metadata if not hashes[cid] else path
-                reasons.append(f"Missing {label} test: {missing_path}")
-            if missing_source:
-                result["missing_implementation"] = True
-                reasons.append(missing_source)
-            if contract is None:
-                reasons.append(contract_error)
-            result["error"] = "; ".join(reasons)
+                issues.append(f"Missing {label} test: {missing_path}")
+            if kind != "emission":
+                result["skipped"] = True
+            elif missing_test:
+                result.update(failed=1, missing_test=True, error="Missing emission compliance test")
+            else:
+                error = missing_source if source.is_dir() else "Missing implementation directory"
+                result.update(failed=1, missing_implementation=True, error=error)
             results[cid] = result
-            issues.extend(reasons)
             continue
 
         try:
+            if contract is None:
+                raise ValueError(contract_error)
             if kind == "emission":
                 _check_emission(path, contract, language)
             else:
@@ -300,21 +306,19 @@ async def _certify_component(
                 project_dir=project.project_dir, evidence_root=project.audit_root,
                 environment=project.test_environment(), extra_paths=children,
             )
-            result = {
-                "total": run.total, "passed": run.passed,
-                "failed": run.failed, "errors": run.errors,
-            }
-            if not run.all_passed:
-                result["error"] = (
-                    "; ".join(f.error_message for f in run.failure_details)
-                    or "No passing execution"
-                )
-                if not (run.passed or run.failed):
-                    issues.append(f"{cid}: no {kind} tests executed")
+            result = {"total": run.total, "passed": run.passed, "failed": run.failed}
+            if run.errors:
+                result["errors"] = run.errors
+                result["error"] = "; ".join(
+                    f"{f.test_id}: {f.error_message}"[:1200] for f in run.failure_details[:3]
+                ) or "Test runner error"
+            if not (run.passed or run.failed):
+                issues.append(f"{cid}: no {kind} tests executed")
             results[cid] = result
         except (ValueError, OSError) as exc:
-            issues.append(str(exc))
-            results[cid] = {"total": 0, "passed": 0, "failed": 1, "error": str(exc)}
+            message = str(exc)[:4000]
+            issues.append(message)
+            results[cid] = {"total": 0, "passed": 0, "failed": 1, "error": message}
     return issues
 
 
@@ -329,8 +333,10 @@ async def certify(project: ProjectManager) -> CertificationArtifact:
     try:
         cert.tree_hash = _hash_file(confined_path(project.audit_root, project.tree_path))
         tree = project.load_tree()
-        if not tree or tree.root_id not in tree.nodes:
-            raise ValueError("No decomposition tree found or tree root missing")
+        if tree is None:
+            raise ValueError("No decomposition tree found")
+        if tree.root_id not in tree.nodes:
+            raise ValueError("Decomposition tree root missing")
         cert.components = list(tree.nodes)
         for cid, node in tree.nodes.items():
             try:
@@ -342,8 +348,11 @@ async def certify(project: ProjectManager) -> CertificationArtifact:
     except (ValueError, OSError) as exc:
         issues.append(str(exc))
 
-    visible_failed = any("error" in r for r in cert.visible_results.values())
-    emission_failed = any("error" in r for r in cert.emission_results.values())
+    visible_failed = any(
+        not _suite_passed(r) for r in cert.visible_results.values() if not r.get("skipped")
+    )
+    emission_failed = any(not _suite_passed(r) for r in cert.emission_results.values())
+    issue_summary = "; ".join(dict.fromkeys(issues))[:4000]
     if emission_failed:
         cert.summary = (
             "Emission compliance and visible test failures detected"
@@ -351,20 +360,21 @@ async def certify(project: ProjectManager) -> CertificationArtifact:
         )
     elif visible_failed:
         cert.summary = "Test failures detected"
-    elif not issues:
-        if any("error" in r for r in cert.goodhart_results.values()):
-            cert.verdict = "partial"
-            cert.summary = "Visible and emission compliance tests pass but Goodhart tests have failures"
-        else:
-            cert.verdict = "pass"
-            cert.summary = "All visible, Goodhart, and emission compliance tests pass"
+    elif issues:
+        cert.summary = issue_summary
+    elif any(not _suite_passed(r) for r in cert.goodhart_results.values()):
+        cert.verdict = "partial"
+        cert.summary = "Visible and emission compliance tests pass but Goodhart tests have failures"
+    else:
+        cert.verdict = "pass"
+        cert.summary = "All visible, Goodhart, and emission compliance tests pass"
 
-    if issues:
-        cert.summary = "; ".join(dict.fromkeys(filter(None, [cert.summary, *issues])))
+    if issues and cert.summary != issue_summary:
+        logger.warning("%s", issue_summary)
     if cert.verdict == "pass":
         changed = verify_artifact_hashes(cert, project)
         if changed:
             cert.verdict = "fail"
-            cert.summary = "; ".join(changed)
+            cert.summary = "; ".join(changed)[:4000]
     cert.self_hash = compute_self_hash(cert)
     return cert

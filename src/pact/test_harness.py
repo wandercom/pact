@@ -286,6 +286,13 @@ async def run_contract_tests(
         )
 
     results = parse_pytest_output(stdout_text, stderr_text)
+    if results.errors and not results.failure_details:
+        # A collection error can have a summary count without a pytest node ID.
+        output = stdout_text + stderr_text
+        cause = next((line[4:].strip() for line in output.splitlines() if line.startswith("E   ")), "")
+        results.failure_details.append(TestFailure(
+            test_id=test_file.name, error_message=(cause or output.strip()[-1000:])[:1000],
+        ))
     return _checked_results(results, rc, stdout_text, stderr_text)
 
 

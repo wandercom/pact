@@ -433,10 +433,12 @@ pact certify ./my-project       # Tamper-evident certification proof
 
 The coding agent cannot modify the tests that judge its work. The certification artifact includes SHA-256 hashes of all contracts, tests, and implementations with a self-integrity hash.
 Certification also requires an emission compliance test for every contracted
-component. The certificate records `missing_test: true` for a missing suite
-and `missing_implementation: true` for a component without source in the selected
-language. Either condition fails certification. Results for other components
-remain available. Adding a missing file requires a fresh certification.
+component. Emission results record `missing_test: true` for a missing emission
+suite or `missing_implementation: true` when the component lacks source in the
+selected language. Visible and Goodhart suites that cannot run because their
+files or source are missing record `skipped: true`. Missing evidence fails
+certification. Results for other components remain available. Adding a missing
+file requires a fresh certification.
 An emission is the structured PACT event/log record that a component writes at
 its contract boundary so an auditor can verify what happened without trusting
 the implementation. An emission compliance test is the deterministic test that
