@@ -421,6 +421,11 @@ def validate_all_contracts(
     """
     all_errors: list[str] = []
 
+    expected_language = None
+    if project_dir is not None:
+        from pact.config import load_project_config
+        expected_language = load_project_config(project_dir).language
+
     # Check dependency graph
     graph_errors = validate_dependency_graph(tree)
     all_errors.extend(graph_errors)
@@ -443,7 +448,10 @@ def validate_all_contracts(
         if node_id not in test_suites:
             all_errors.append(f"Component '{node_id}' missing test suite")
         else:
-            all_errors.extend(validate_test_suite(test_suites[node_id]))
+            suite = test_suites[node_id]
+            all_errors.extend(validate_test_suite(suite))
+            if expected_language and suite.test_language != expected_language:
+                all_errors.append(f"{node_id}: expected {expected_language} tests, found {suite.test_language}")
 
         # Quality audit — non-blocking warnings for vague language
         from pact.quality import audit_contract_specificity

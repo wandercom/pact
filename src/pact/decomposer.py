@@ -562,7 +562,9 @@ async def decompose_and_contract(
     Returns:
         GateResult from contract validation.
     """
+    language = project.language
     task = project.load_task()
+    sops = f"Project target: {language}. Use native {language} public APIs.\n{sops}"
 
     # Load or run interview — register comes from interview or config override
     interview = project.load_interview()
@@ -619,7 +621,7 @@ async def decompose_and_contract(
     # Generate or load type registry — canonical shared types
     type_registry = project.load_type_registry()
     if type_registry is None:
-        type_registry = await _generate_type_registry(agent, task, decomp_tree)
+        type_registry = await _generate_type_registry(agent, f"Project target: {language}\n{task}", decomp_tree)
         project.save_type_registry(type_registry)
         project.append_audit(
             "type_registry",
@@ -671,6 +673,7 @@ async def decompose_and_contract(
                 type_registry=type_registry,
                 readiness_profile=readiness_profile,
                 boundary_register_context=boundary_register_context,
+                language=language,
             )
 
             # Mechanical correction: replace shared types with registry versions.
@@ -713,7 +716,7 @@ async def decompose_and_contract(
                 dependency_contracts=dep_contracts,
                 sops=sops,
                 max_plan_revisions=max_plan_revisions,
-                language=project.language,
+                language=language,
                 package_namespace=package_namespace,
             )
             test_suites[component_id] = suite
@@ -728,7 +731,7 @@ async def decompose_and_contract(
                 goodhart_suite = await author_goodhart_tests(
                     agent, contract, suite,
                     dependency_contracts=dep_contracts,
-                    language=project.language,
+                    language=language,
                     package_namespace=package_namespace,
                 )
                 project.save_goodhart_suite(goodhart_suite)
@@ -739,7 +742,7 @@ async def decompose_and_contract(
 
             # Generate emission compliance test (mechanical, no LLM)
             emission_code = generate_emission_compliance_test(
-                contract, language=project.language,
+                contract, language=language,
             )
             project.save_emission_test(component_id, emission_code)
             project.append_audit(

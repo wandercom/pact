@@ -16,6 +16,8 @@ import logging
 import os
 import re
 import sys
+from pact.languages import target_for
+
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -57,8 +59,7 @@ def select_test_files(
         standard: Contract test suite only
         exhaustive: Contract + Goodhart + emission compliance
     """
-    ext_map = {"typescript": ".test.ts", "rust": ".rs", "python": ".py"}
-    ext = ext_map.get(language, ".py")
+    ext = target_for(language).test_extension
     tests_dir = project_dir / "tests" / component_id
     files: list[Path] = []
 
@@ -112,7 +113,7 @@ async def _run_test_subprocess(
     env: dict[str, str],
     cwd: str,
     timeout: int,
-) -> tuple[str, str]:
+) -> tuple[int, str, str]:
     """Run a test subprocess with timeout and error handling.
 
     Returns (stdout, stderr) as decoded strings.
@@ -130,11 +131,13 @@ async def _run_test_subprocess(
             proc.communicate(), timeout=timeout,
         )
     except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
         raise TestSubprocessError("timeout", f"Tests timed out after {timeout}s")
     except Exception as e:
         raise TestSubprocessError("execution", str(e))
 
-    return stdout.decode(errors="replace"), stderr.decode(errors="replace")
+    return proc.returncode, stdout.decode(errors="replace"), stderr.decode(errors="replace")
 
 
 def _error_results(test_id: str, message: str) -> TestResults:
@@ -145,6 +148,12 @@ def _error_results(test_id: str, message: str) -> TestResults:
     )
 
 
+def _checked_results(results: TestResults, status: int, stdout: str, stderr: str) -> TestResults:
+    if (status or not results.passed) and not (results.failed or results.errors):
+        return _error_results("execution", f"Test runner exited {status}; {results.passed} passed.\n{(stdout + stderr)[-4000:]}")
+    return results
+
+
 async def run_contract_tests(
     test_file: Path,
     impl_dir: Path,
@@ -153,6 +162,7 @@ async def run_contract_tests(
     extra_paths: list[Path] | None = None,
     language: str = "python",
     project_dir: Path | None = None,
+    evidence_root: Path | None = None,
 ) -> TestResults:
     """Run tests on a contract test file against an implementation.
 
@@ -170,17 +180,18 @@ async def run_contract_tests(
     Returns:
         TestResults with pass/fail counts and failure details.
     """
-    if language == "typescript":
-        return await run_typescript_tests(
-            test_file, impl_dir, extra_paths=extra_paths, timeout=timeout,
-            project_dir=project_dir,
-        )
-
-    if language == "rust":
-        return await run_rust_tests(
-            impl_dir, timeout=timeout, project_dir=project_dir,
-        )
-
+    target = target_for(language)
+    if project_dir:
+        root = Path(project_dir).resolve()
+        for path in [impl_dir, *(extra_paths or [])]:
+            if ".." in path.parts or not path.resolve().is_relative_to(root):
+                return _error_results("setup", f"Source path outside project: {path}")
+        if ".." in test_file.parts or not test_file.resolve().is_relative_to((evidence_root or root).resolve()):
+            return _error_results("setup", f"Test file outside evidence root: {test_file}")
+    if test_file.suffix != target.extension:
+        return _error_results("setup", f"Expected {target.extension} test for {language}: {test_file}")
+    if not impl_dir.is_dir() or not any(p.is_file() for p in impl_dir.rglob(f"*{target.extension}")):
+        return _error_results("setup", f"No {target.name} implementation in {impl_dir}")
     if not test_file.exists():
         return TestResults(
             total=0, passed=0, failed=0, errors=1,
@@ -189,6 +200,15 @@ async def run_contract_tests(
                 error_message=f"Test file not found: {test_file}",
             )],
         )
+
+    if language != "python":
+        # Existing project-local Vitest/Jest suites retain their configured module resolution.
+        if language in ("typescript", "javascript") and re.search(
+            r"""(?:from\s+|require\(\s*)['"](?:vitest|@jest/globals)['"]""", test_file.read_text(),
+        ):
+            return await run_typescript_tests(test_file, impl_dir, extra_paths, timeout, project_dir)
+        from pact.native_runner import run_native_suite
+        return await run_native_suite(test_file, impl_dir, language, extra_paths, environment, timeout)
 
     parts = [str(impl_dir), str(impl_dir.parent)]
     if extra_paths:
@@ -213,7 +233,7 @@ async def run_contract_tests(
     ]
 
     try:
-        stdout_text, stderr_text = await _run_test_subprocess(
+        rc, stdout_text, stderr_text = await _run_test_subprocess(
             cmd, env, str(impl_dir.parent), timeout,
         )
     except TestSubprocessError as e:
@@ -227,7 +247,8 @@ async def run_contract_tests(
             "environment.python_path to an interpreter that has it",
         )
 
-    return parse_pytest_output(stdout_text, stderr_text)
+    results = parse_pytest_output(stdout_text, stderr_text)
+    return _checked_results(results, rc, stdout_text, stderr_text)
 
 
 def parse_pytest_output(stdout: str, stderr: str) -> TestResults:
@@ -369,12 +390,12 @@ async def run_typescript_tests(
 
     # Prefer vitest; fall back to jest if vitest is unavailable
     cmd = [
-        "npx", "vitest", "run", str(test_file),
+        "npx", "--offline", "vitest", "run", str(test_file),
         "--reporter=verbose", "--no-color",
     ]
 
     try:
-        stdout_text, stderr_text = await _run_test_subprocess(
+        rc, stdout_text, stderr_text = await _run_test_subprocess(
             cmd, env, str(project_dir), timeout,
         )
     except TestSubprocessError as e:
@@ -383,15 +404,15 @@ async def run_typescript_tests(
     # If vitest was not found, retry with jest
     if "vitest" in stderr_text.lower() and "not found" in stderr_text.lower():
         logger.info("vitest not found, falling back to jest")
-        cmd = ["npx", "jest", str(test_file), "--verbose"]
+        cmd = ["npx", "--offline", "jest", str(test_file), "--verbose"]
         try:
-            stdout_text, stderr_text = await _run_test_subprocess(
+            rc, stdout_text, stderr_text = await _run_test_subprocess(
                 cmd, env, str(project_dir), timeout,
             )
         except TestSubprocessError as e:
             return _error_results(e.test_id, f"{e.message} (jest fallback)")
 
-    return parse_vitest_output(stdout_text, stderr_text)
+    return _checked_results(parse_vitest_output(stdout_text, stderr_text), rc, stdout_text, stderr_text)
 
 
 def parse_vitest_output(stdout: str, stderr: str) -> TestResults:
@@ -528,13 +549,13 @@ async def run_rust_tests(
     cmd = ["cargo", "test", "--", "--format=terse"]
 
     try:
-        stdout_text, stderr_text = await _run_test_subprocess(
+        rc, stdout_text, stderr_text = await _run_test_subprocess(
             cmd, env, str(project_dir), timeout,
         )
     except TestSubprocessError as e:
         return _error_results(e.test_id, e.message)
 
-    return parse_cargo_test_output(stdout_text, stderr_text)
+    return _checked_results(parse_cargo_test_output(stdout_text, stderr_text), rc, stdout_text, stderr_text)
 
 
 def parse_cargo_test_output(stdout: str, stderr: str) -> TestResults:

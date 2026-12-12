@@ -9,6 +9,8 @@ When parent-level tests fail, I/O tracing finds the failure point.
 
 from __future__ import annotations
 
+from pact.languages import module_filename, source_instructions, target_for
+
 import asyncio
 import logging
 from collections.abc import Callable
@@ -70,7 +72,7 @@ async def integrate_component(
     language = project.language
     is_ts = language == "typescript"
     is_js = language == "javascript"
-    glue_ext = ".js" if is_js else (".ts" if is_ts else ".py")
+    target = target_for(language)
 
     class GlueResponse(BaseModel):
         """Generated glue code."""
@@ -97,22 +99,8 @@ async def integrate_component(
                 + "\n".join(f"  - {f}" for f in prior_failures)
             )
 
-        if is_ts:
-            lang_label = "TypeScript"
-            import_hint = (
-                "- Import from each child using ESM imports "
-                "(e.g., `import { fn } from './child_module';`)"
-            )
-        elif is_js:
-            lang_label = "JavaScript"
-            import_hint = (
-                "- Import from each child using ESM imports with .js extensions "
-                "(e.g., `import { fn } from './child_module.js';`)"
-            )
-        else:
-            lang_label = "Python"
-            import_hint = "- Import from each child's module"
-
+        lang_label = target.name
+        import_hint = source_instructions(parent_id, language)
         # Build full child contract JSON
         child_contracts_json = "\n\n".join(
             f'"{cid}":\n{c.model_dump_json(indent=2)}'
@@ -125,7 +113,7 @@ async def integrate_component(
             impl_src = project.impl_src_dir(cid)
             if impl_src.exists():
                 for src_file in impl_src.rglob("*"):
-                    if src_file.is_file() and src_file.suffix in (".py", ".ts", ".js"):
+                    if src_file.is_file() and src_file.suffix == target.extension:
                         child_impls += f"\n\n=== {cid} implementation ({src_file.name}) ===\n{src_file.read_text()}"
 
         prompt = f"""Generate glue code to compose children into the parent interface.
@@ -156,15 +144,17 @@ The glue code should:
 - Propagate errors according to parent contract"""
 
         system = GLUE_SYSTEM_TS if is_ts else (GLUE_SYSTEM_JS if is_js else GLUE_SYSTEM)
+        if language not in ("python", "typescript", "javascript"):
+            system = f"You are starting fresh on this integration task with no prior context. Compose the child modules in {lang_label}."
         response, _, _ = await agent.assess(GlueResponse, prompt, system)
 
         # Save glue code
         comp_dir = project.composition_dir(parent_id)
-        glue_path = comp_dir / f"glue{glue_ext}"
+        glue_path = comp_dir / (module_filename(parent_id, language) if language != "python" else "glue.py")
         glue_path.write_text(response.glue_code)
 
         if response.composition_test:
-            test_ext = ".test.ts" if is_ts else ".py"
+            test_ext = target.test_extension
             # Save composition tests to visible tests dir
             visible_test_dir = project._visible_tests_dir / parent_id
             visible_test_dir.mkdir(parents=True, exist_ok=True)
@@ -183,15 +173,13 @@ The glue code should:
             test_file.write_text(parent_test_suite.generated_code)
 
         # Include child implementation src/ dirs so glue code can import them
-        child_paths = [
-            project.impl_src_dir(cid) for cid in child_contracts
-        ]
+        child_paths = project.child_source_dirs(parent_id) or [project.impl_src_dir(cid) for cid in child_contracts]
 
         test_results = await run_contract_tests(
             test_file, comp_dir, extra_paths=child_paths,
             language=language,
             project_dir=project.project_dir,
-            environment=project.test_environment(),
+            environment=project.test_environment(), evidence_root=project.audit_root,
         )
 
         # Save results to internal composition dir
@@ -339,9 +327,7 @@ async def integrate_component_iterative(
         TestResults from running parent-level tests.
     """
     language = project.language
-    is_ts = language == "typescript"
-    is_js = language == "javascript"
-    file_ext = ".js" if is_js else (".ts" if is_ts else ".py")
+
 
     children_summary = "\n".join(
         f"  - {cid}: {c.name} — {', '.join(f.name for f in c.functions)}"
@@ -378,75 +364,16 @@ async def integrate_component_iterative(
 
     module_name = parent_id.replace("-", "_")
 
-    if is_ts or is_js:
-        # Build NODE_PATH for TypeScript/JavaScript module resolution
-        node_path_parts = [str(comp_dir), str(comp_dir.parent)]
-        node_path_parts.extend(str(p) for p in child_src_dirs.values())
-        env_path_str = ":".join(node_path_parts)
-
-        ts_specific = ""
-        if is_ts:
-            ts_specific = "   - Use named exports only (no default exports)\n"
-        js_specific = ""
-        if is_js:
-            js_specific = (
-                "   - Use ESM imports with .js file extensions\n"
-                "   - Do NOT use TypeScript syntax — plain JavaScript only\n"
-            )
-
-        prompt = f"""You are an integration engineer. Wire child components together into the parent interface.
-
-## Parent Component: {parent_contract.name} (id: {parent_id})
-
-Parent functions:
-{parent_funcs}
-
-Parent contract (JSON):
-{parent_contract.model_dump_json(indent=2)}
-
-## Children
-
-{children_summary}
-
-Child contracts:
-{chr(10).join(f'{cid}: {c.model_dump_json(indent=2)}' for cid, c in child_contracts.items())}
-
-## Child Implementation Locations
-
+    if language != "python":
+        prompt = f"""You are starting fresh on this integration task with no prior context.
+{source_instructions(parent_id, language)}
+Parent contract: {parent_contract.model_dump_json(indent=2)}
+Read the child modules and delegate to their public APIs:
 {child_impl_listing}
-
-## CRITICAL: Module Structure Convention
-
-The test file imports from: `./src/{module_name}`
-
-You MUST write your glue module at: {comp_dir_rel}/src/{module_name}{file_ext}
-
-Create the directory if needed: mkdir -p {comp_dir_rel}/src/
-
-Children are importable using ESM imports. For example:
-{chr(10).join(f'  import {{ ... }} from "./{cid.replace("-", "_")}";' for cid in child_contracts)}
-
-## Your Task
-
-1. Read each child implementation to understand their actual APIs:
-{chr(10).join(f'   - {path}/{cid.replace("-", "_")}{file_ext}' for cid, path in child_src_dirs_rel.items())}
-2. Read the parent test file: {test_file_rel}
-3. Write your glue module at: {comp_dir_rel}/src/{module_name}{file_ext}
-   - Import from each child module using ESM imports
-   - Re-export ALL types and functions that the test file imports
-   - Implement each parent function by delegating to appropriate children
-   - Match the exact type names, function signatures, and enum values from the contract
-{ts_specific}{js_specific}   - Use named exports only (no default exports)
-   - Do NOT add business logic — only wiring and delegation
-4. Run tests:
-   NODE_PATH="{env_path_str}" npx vitest run {test_file_rel}
-5. If tests fail, read the errors, fix your glue code, and re-run
-6. Keep iterating until ALL tests pass
-
-{f'SOPs: {sops}' if sops else ''}
-{f'Context: {external_context}' if external_context else ''}
-{f'Learnings: {learnings}' if learnings else ''}
-"""
+Read the parent suite at {test_file_rel}. Verify with pact test . {parent_id}.
+{sops}
+{external_context}
+{learnings}"""
     else:
         # Build PYTHONPATH that includes child implementation dirs
         pythonpath_parts = [str(comp_dir), str(comp_dir.parent)]
@@ -552,14 +479,12 @@ Do NOT use sys.path manipulation. Just import children by their module name.
     )
 
     # Run parent tests for official results — include child src/ dirs
-    child_paths = [
-        project.impl_src_dir(cid) for cid in child_contracts
-    ]
+    child_paths = project.child_source_dirs(parent_id) or list(child_src_dirs.values())
     test_results = await run_contract_tests(
         test_file, comp_dir, extra_paths=child_paths,
         language=language,
         project_dir=project.project_dir,
-        environment=project.test_environment(),
+        environment=project.test_environment(), evidence_root=project.audit_root,
     )
 
     # Save results to internal composition dir

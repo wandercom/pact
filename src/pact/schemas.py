@@ -381,9 +381,7 @@ class TestResults(BaseModel):
 
     @property
     def all_passed(self) -> bool:
-        # total == 0 means all tests were skipped (no failures) — treat as passing.
-        # Test-file-not-found produces errors > 0, so it still fails correctly.
-        return self.failed == 0 and self.errors == 0
+        return self.passed > 0 and self.total == self.passed and not (self.failed or self.errors)
 
 
 # ── Interview Models ─────────────────────────────────────────────────

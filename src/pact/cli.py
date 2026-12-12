@@ -233,6 +233,10 @@ def main() -> None:
     p_build.add_argument("--agents", type=int, default=2, help="Number of competing agents (default: 2)")
     p_build.add_argument("--plan-only", action="store_true", help="Show what would be built without building")
 
+    p_test = subparsers.add_parser("test", help="Execute one component's visible contract tests")
+    p_test.add_argument("project_dir")
+    p_test.add_argument("component_id")
+
     # tree
     p_tree = subparsers.add_parser("tree", help="ASCII tree visualization of decomposition")
     p_tree.add_argument("project_dir", help="Project directory path")
@@ -546,6 +550,8 @@ def main() -> None:
         cmd_answer(args)
     elif args.command == "approve":
         cmd_approve(args)
+    elif args.command == "test":
+        asyncio.run(cmd_test(args))
     elif args.command == "validate":
         cmd_validate(args)
     elif args.command == "design":
@@ -1617,6 +1623,25 @@ def cmd_approve(args: argparse.Namespace) -> None:
         print("Daemon signaled to continue.")
     else:
         print("No daemon running. Start with: pact daemon <project-dir>")
+
+
+async def cmd_test(args: argparse.Namespace) -> None:
+    from pact.test_harness import run_contract_tests
+
+    project = ProjectManager(args.project_dir)
+    cid = args.component_id
+    if not cid or Path(cid).name != cid or cid in {".", ".."}:
+        raise SystemExit(f"Invalid component ID: {cid!r}")
+    result = await run_contract_tests(
+        project.dev_test_code_path(cid), project.project_dir / "src" / cid,
+        language=project.language, project_dir=project.project_dir,
+        extra_paths=project.child_source_dirs(cid), environment=project.test_environment(),
+    )
+    print(f"{result.passed}/{result.total} passed ({project.language})")
+    for failure in result.failure_details:
+        print(f"{failure.test_id}: {failure.error_message}")
+    if not result.all_passed:
+        raise SystemExit(1)
 
 
 def cmd_validate(args: argparse.Namespace) -> None:
@@ -2768,6 +2793,7 @@ def cmd_handoff(args: argparse.Namespace) -> None:
         sops=sops,
         learnings=learnings,
         standards_brief=standards_brief,
+        language=project.language,
         max_context_tokens=args.max_tokens,
         boundary_entries=load_register_entries(project.project_dir),
     )

@@ -1441,7 +1441,7 @@ class Scheduler:
             # Determine src_dir: leaf -> impl_src_dir, non-leaf -> composition_dir
             if node.children:
                 src_dir = self.project.composition_dir(cid)
-                extra_paths = [self.project.impl_src_dir(child) for child in node.children]
+                extra_paths = self.project.child_source_dirs(cid)
             else:
                 src_dir = self.project.impl_src_dir(cid)
                 extra_paths = []
@@ -1450,7 +1450,7 @@ class Scheduler:
                 results = await run_contract_tests(
                     test_file, src_dir, extra_paths=extra_paths,
                     language=language,
-                    project_dir=self.project.project_dir,
+                    project_dir=self.project.project_dir, evidence_root=self.project.audit_root,
                     environment=resolve_environment(
                         self.project_config, self.global_config,
                     ),
@@ -1636,7 +1636,7 @@ class Scheduler:
             # Determine src_dir
             if node.children:
                 src_dir = self.project.composition_dir(cid)
-                extra_paths = [self.project.impl_src_dir(child) for child in node.children]
+                extra_paths = self.project.child_source_dirs(cid)
             else:
                 src_dir = self.project.impl_src_dir(cid)
                 extra_paths = []
@@ -1645,7 +1645,7 @@ class Scheduler:
                 results = await run_contract_tests(
                     test_file, src_dir, extra_paths=extra_paths,
                     language=language,
-                    project_dir=self.project.project_dir,
+                    project_dir=self.project.project_dir, evidence_root=self.project.audit_root,
                     environment=resolve_environment(
                         self.project_config, self.global_config,
                     ),

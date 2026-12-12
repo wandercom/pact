@@ -8,6 +8,8 @@ Follows the Research-First Protocol:
 
 from __future__ import annotations
 
+from pact.languages import suite_instructions, target_for
+
 import logging
 
 from pact.agents.base import AgentBase
@@ -223,6 +225,7 @@ async def author_tests(
     Returns:
         Tuple of (test_suite, research_report, plan_evaluation).
     """
+    target = target_for(language)
     func_summary = "\n".join(
         f"  - {'async ' if f.is_async else ''}{f.name}({', '.join(i.name + ': ' + i.type_ref for i in f.inputs)}) -> {f.output_type}"
         + (f" [errors: {', '.join(e.name for e in f.error_cases)}]" if f.error_cases else "")
@@ -235,7 +238,7 @@ async def author_tests(
     )
 
     task_desc = (
-        f"Generate tests for component '{contract.name}' "
+        f"Generate {target.name} tests for component '{contract.name}' "
         f"(id: {contract.component_id}).\n"
         f"Functions:\n{func_summary}\n"
         f"Types:\n{type_summary}"
@@ -297,70 +300,17 @@ async def author_tests(
     cache_prefix = "\n\n".join(cache_parts)
 
     # Dynamic prompt — language-specific
-    if language == "typescript":
-        system_prompt = TEST_SYSTEM_TS
-        prompt = f"""Generate a complete ContractTestSuite with executable Vitest test code in TypeScript.
-
+    if language != "python":
+        system_prompt = (
+            "You are starting fresh on this test suite with no prior context.\n"
+            f"Write executable {target.name} tests for the contracted behavior."
+        )
+        prompt = f"""Generate a complete ContractTestSuite for {contract.component_id}, version {contract.version}.
+Use test_language="{language}". {suite_instructions(contract.component_id, language)}
+Cover each public function, error case, and contract invariant with meaningful assertions.
+Use the documented contract exports. The generated_code field contains the complete native suite.
 Research approach: {research.recommended_approach}
-Plan: {plan.plan_summary}
-
-Requirements:
-- component_id must be "{contract.component_id}"
-- contract_version must be {contract.version}
-- Include test_cases for:
-  * At least one happy_path test per function
-  * Edge cases based on preconditions and field validators
-  * Error case tests for each ErrorCase defined
-  * Invariant tests if contract has invariants
-- generated_code must be valid TypeScript Vitest code
-- Use describe() and it() blocks to organize tests
-- Use expect() assertions (toBe, toEqual, toThrow, toHaveBeenCalled, etc.)
-- Mock all dependencies using vi.mock() and vi.fn()
-- Import from vitest: import {{ describe, it, expect, vi }} from 'vitest'
-- Import the component module using relative ESM imports, e.g.:
-  import {{ functionName }} from './{contract.component_id}'
-- Each test should have clear assertions
-- test_language must be "typescript"
-- ONLY use vitest — do NOT use jest, mocha, or any other test framework
-- TypeScript strict mode — no implicit any, proper type annotations
-- For enum types, access variants using the EXACT names from the contract
-  (e.g., if the contract says variants: ["active", "paused"], use
-  MyEnum.active, NOT MyEnum.ACTIVE)
-
-The generated_code field should contain the COMPLETE test file content,
-ready to be saved as contract_test.ts and run with vitest."""
-    elif language == "javascript":
-        system_prompt = TEST_SYSTEM_JS
-        prompt = f"""Generate a complete ContractTestSuite with executable Vitest test code in JavaScript.
-
-Research approach: {research.recommended_approach}
-Plan: {plan.plan_summary}
-
-Requirements:
-- component_id must be "{contract.component_id}"
-- contract_version must be {contract.version}
-- Include test_cases for:
-  * At least one happy_path test per function
-  * Edge cases based on preconditions and field validators
-  * Error case tests for each ErrorCase defined
-  * Invariant tests if contract has invariants
-- generated_code must be valid JavaScript Vitest code (NOT TypeScript)
-- Use describe() and it() blocks to organize tests
-- Use expect() assertions (toBe, toEqual, toThrow, toHaveBeenCalled, etc.)
-- Mock all dependencies using vi.mock() and vi.fn()
-- Import from vitest: import {{ describe, it, expect, vi }} from 'vitest'
-- Import the component module using relative ESM imports with .js extensions, e.g.:
-  import {{ functionName }} from './{contract.component_id}.js'
-- Each test should have clear assertions
-- test_language must be "javascript"
-- ONLY use vitest — do NOT use jest, mocha, or any other test framework
-- Do NOT use TypeScript annotations — plain JavaScript only
-- For enum types, access variants using the EXACT names from the contract
-  (e.g., if the contract says variants: ["active", "paused"], use
-  MyEnum.active, NOT MyEnum.ACTIVE)
-
-The generated_code field should contain the COMPLETE test file content,
-ready to be saved as contract_test.js and run with vitest."""
+Plan: {plan.plan_summary}"""
     else:
         system_prompt = TEST_SYSTEM
         prompt = f"""Generate a complete ContractTestSuite with executable pytest code.
@@ -524,10 +474,14 @@ async def author_goodhart_tests(
                 dep_mock_info += f"  - {func.name}({inputs_str}) -> {func.output_type}\n"
 
     # Select language-specific system prompt and instructions
-    if language in ("typescript", "javascript"):
-        system_prompt = GOODHART_SYSTEM_TS
-        import_hint = f"import {{ ... }} from '../src/{contract.component_id}'"
-        framework = "Vitest"
+    target = target_for(language)
+    if language != "python":
+        system_prompt = (
+            "You are starting fresh on this adversarial review with no prior context.\n"
+            f"Exercise contract boundaries with hidden {target.name} tests."
+        )
+        import_hint = suite_instructions(contract.component_id, language)
+        framework = target.framework
         test_lang = language
     else:
         system_prompt = GOODHART_SYSTEM
@@ -553,7 +507,7 @@ Visible tests already covering this contract:
 Requirements:
 - component_id must be "{contract.component_id}"
 - contract_version must be {contract.version}
-- All test functions prefixed with test_goodhart_ (Python) or described as "goodhart: ..." (TS/JS)
+- Name hidden tests according to the selected native framework
 - Each test_case description must explain the BEHAVIORAL PROPERTY, not the assertion
   Good: "The add function should be commutative for all numeric inputs"
   Bad: "Test that add(2,3) equals add(3,2)"
@@ -601,8 +555,9 @@ def generate_emission_compliance_test(
     class_name = "".join(w.capitalize() for w in cid.replace("-", "_").split("_"))
     method_names = [f.name for f in contract.functions]
 
-    if language in ("typescript", "javascript"):
-        return _generate_emission_test_ts(cid, class_name, method_names)
+    if language != "python":
+        from pact.native_emission import render_emission_suite
+        return render_emission_suite(cid, method_names, language)
 
     # Python emission compliance test
     lines = [
@@ -665,45 +620,5 @@ def generate_emission_compliance_test(
         lines.append("        except (TypeError, Exception):")
         lines.append("            pass")
     lines.append("")
-
-    return "\n".join(lines)
-
-
-def _generate_emission_test_ts(cid: str, class_name: str, method_names: list[str]) -> str:
-    """Generate TypeScript/JavaScript emission compliance test."""
-    lines = [
-        'import { describe, it, expect } from "vitest";',
-        f'import {{ {class_name} }} from "../src/{cid}/{cid}.js";',
-        "",
-        f'describe("{cid} emission compliance", () => {{',
-    ]
-
-    for method in method_names:
-        lines.extend([
-            f'  it("{method} emits invoked and completed events", () => {{',
-            "    const events: any[] = [];",
-            f"    const obj = new {class_name}({{ eventHandler: (e: any) => events.push(e) }});",
-            "    try {",
-            f"      (obj as any).{method}();",
-            "    } catch (e) {{}}",
-            '    const invoked = events.filter(e => e.event === "invoked");',
-            '    const completed = events.filter(e => ["completed", "error"].includes(e.event));',
-            "    expect(invoked.length).toBeGreaterThanOrEqual(1);",
-            "    expect(completed.length).toBeGreaterThanOrEqual(1);",
-            f'    expect(invoked[0].pact_key).toBe("PACT:{cid}:{method}");',
-            "  }});",
-            "",
-        ])
-
-    lines.extend([
-        '  it("null handler causes no errors", () => {{',
-        f"    const obj = new {class_name}();",
-    ])
-    for method in method_names:
-        lines.append(f"    try {{ (obj as any).{method}(); }} catch (e) {{}}")
-    lines.extend([
-        "  }});",
-        "}});",
-    ])
 
     return "\n".join(lines)

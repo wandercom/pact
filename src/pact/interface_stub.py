@@ -24,6 +24,8 @@ Six output formats:
 
 from __future__ import annotations
 
+from pact.languages import source_instructions, target_for
+
 import hashlib
 
 from pact.schemas import (
@@ -870,13 +872,13 @@ _RUST_PRIMITIVE_MAP: dict[str, str] = {
     "int": "i64",
     "float": "f64",
     "bool": "bool",
-    "dict": "std::collections::HashMap<String, serde_json::Value>",
-    "list": "Vec<serde_json::Value>",
-    "any": "serde_json::Value",
-    "Any": "serde_json::Value",
+    "dict": "std::collections::HashMap<String, Box<dyn std::fmt::Debug>>",
+    "list": "Vec<Box<dyn std::fmt::Debug>>",
+    "any": "Box<dyn std::fmt::Debug>",
+    "Any": "Box<dyn std::fmt::Debug>",
     "bytes": "Vec<u8>",
     "None": "()",
-    "object": "serde_json::Value",
+    "object": "Box<dyn std::fmt::Debug>",
 }
 
 
@@ -919,7 +921,7 @@ def _map_type_rust(type_ref: str) -> str:
             key = inner[:split_idx].strip()
             val = inner[split_idx + 1:].strip()
             return f"std::collections::HashMap<{_map_type_rust(key)}, {_map_type_rust(val)}>"
-        return "std::collections::HashMap<String, serde_json::Value>"
+        return "std::collections::HashMap<String, Box<dyn std::fmt::Debug>>"
 
     # Union with pipe: X | Y | Z -> not directly representable, use enum or first type
     # For Rust we just pass through — the agent will need to model this as an enum
@@ -1005,9 +1007,6 @@ def render_stub_rust(contract: ComponentContract) -> str:
     lines.append("")
 
     # Common imports
-    lines.append("use serde::{Deserialize, Serialize};")
-    lines.append("use thiserror::Error;")
-    lines.append("")
 
     # Invariants (module-level)
     if contract.invariants:
@@ -1045,7 +1044,7 @@ def _render_type_rust(t: TypeSpec) -> list[str]:
     if t.kind == "enum":
         if t.description:
             lines.append(f"/// {t.description}")
-        lines.append("#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]")
+        lines.append("#[derive(Debug, Clone, PartialEq)]")
         lines.append(f"pub enum {t.name} {{")
         for variant in t.variants:
             lines.append(f"    {variant},")
@@ -1058,7 +1057,7 @@ def _render_type_rust(t: TypeSpec) -> list[str]:
     if t.kind == "struct":
         if t.description:
             lines.append(f"/// {t.description}")
-        lines.append("#[derive(Debug, Clone, Serialize, Deserialize)]")
+        lines.append("#[derive(Debug)]")
         lines.append(f"pub struct {t.name} {{")
         for field in t.fields:
             lines.append(f"    {_render_field_line_rust(field)}")
@@ -1066,14 +1065,14 @@ def _render_type_rust(t: TypeSpec) -> list[str]:
         return lines
 
     if t.kind == "list":
-        item_rs = _map_type_rust(t.item_type) if t.item_type else "serde_json::Value"
+        item_rs = _map_type_rust(t.item_type) if t.item_type else "Box<dyn std::fmt::Debug>"
         if t.description:
             lines.append(f"/// {t.description}")
         lines.append(f"pub type {t.name} = Vec<{item_rs}>;")
         return lines
 
     if t.kind == "optional":
-        inner = t.inner_types[0] if t.inner_types else "serde_json::Value"
+        inner = t.inner_types[0] if t.inner_types else "Box<dyn std::fmt::Debug>"
         inner_rs = _map_type_rust(inner)
         if t.description:
             lines.append(f"/// {t.description}")
@@ -1090,7 +1089,7 @@ def _render_type_rust(t: TypeSpec) -> list[str]:
             # Use first type as alias for now
             lines.append(f"pub type {t.name} = {_map_type_rust(t.inner_types[0])};")
         else:
-            lines.append(f"pub type {t.name} = serde_json::Value;")
+            lines.append(f"pub type {t.name} = Box<dyn std::fmt::Debug>;")
         return lines
 
     if t.kind == "map":
@@ -1102,14 +1101,14 @@ def _render_type_rust(t: TypeSpec) -> list[str]:
             val_rs = _map_type_rust(t.item_type)
         else:
             key_rs = "String"
-            val_rs = "serde_json::Value"
+            val_rs = "Box<dyn std::fmt::Debug>"
         if t.description:
             lines.append(f"/// {t.description}")
         lines.append(f"pub type {t.name} = std::collections::HashMap<{key_rs}, {val_rs}>;")
         return lines
 
     if t.kind == "newtype":
-        inner = t.inner_types[0] if t.inner_types else t.item_type or "serde_json::Value"
+        inner = t.inner_types[0] if t.inner_types else t.item_type or "Box<dyn std::fmt::Debug>"
         inner_rs = _map_type_rust(inner)
         if t.description:
             lines.append(f"/// {t.description}")
@@ -1124,7 +1123,7 @@ def _render_type_rust(t: TypeSpec) -> list[str]:
     elif t.inner_types:
         underlying = _map_type_rust(t.inner_types[0])
     else:
-        underlying = "serde_json::Value"
+        underlying = "Box<dyn std::fmt::Debug>"
     if t.description:
         lines.append(f"/// {t.description}")
     lines.append(f"pub type {t.name} = {underlying};")
@@ -1244,6 +1243,70 @@ def _render_function_rust(func: FunctionContract) -> list[str]:
     lines.append("}")
 
     return lines
+
+
+def _go_type(ref: str) -> str:
+    types = {"str": "string", "int": "int", "float": "float64", "bool": "bool",
+             "bytes": "[]byte", "list": "[]any", "dict": "map[string]any",
+             "any": "any", "Any": "any", "None": "any", "object": "any"}
+    if ref.startswith("list[") and ref.endswith("]"):
+        return "[]" + _go_type(ref[5:-1])
+    return types.get(ref, ref if ref.isidentifier() else "any")
+
+
+def _render_native_stub(contract: ComponentContract, language: str) -> str:
+    prefix = "#" if language == "ruby" else "//"
+    lines = {"php": ["<?php"], "go": ["package pactcomponent"], "ruby": []}[language]
+    for t in contract.types:
+        if t.kind == "primitive":
+            continue
+        fields = ", ".join(f"{f.name}: {f.type_ref}" for f in t.fields)
+        detail = fields or ", ".join(t.variants or t.inner_types) or t.item_type
+        lines.append(f"{prefix} {t.name} ({t.kind}): {detail}")
+        if language == "go":
+            if t.kind == "struct":
+                lines.append(f"type {t.name} struct {{")
+                lines.extend(f"    {f.name} {_go_type(f.type_ref)}" for f in t.fields)
+                lines.append("}")
+            elif t.kind == "enum":
+                lines.append(f"type {t.name} string")
+            elif t.kind == "list":
+                lines.append(f"type {t.name} []{_go_type(t.item_type or 'any')}")
+            else:
+                lines.append(f"type {t.name} = any")
+        elif t.kind == "struct":
+            if language == "php":
+                lines.append(f"class {t.name} {{")
+                lines.extend(f"    public ${f.name};" for f in t.fields)
+                lines.append("}")
+            else:
+                lines.append(f"class {t.name}")
+                if t.fields:
+                    lines.append("  attr_accessor " + ", ".join(f":{f.name}" for f in t.fields))
+                lines.append("end")
+    for func in contract.functions:
+        args = ", ".join(f"{f.name}: {f.type_ref}" for f in func.inputs)
+        lines.append(f"{prefix} {func.name}({args}) -> {func.output_type}")
+        if language == "go":
+            args = ", ".join(f"{f.name} {_go_type(f.type_ref)}" for f in func.inputs)
+            result = "" if func.output_type == "None" else " " + _go_type(func.output_type)
+            lines.append(f'func {func.name}({args}){result} {{ panic("interface stub") }}')
+        elif language == "php":
+            args = ", ".join(f"${f.name}" for f in func.inputs)
+            lines.append(f"function {func.name}({args}) {{ throw new LogicException('interface stub'); }}")
+        else:
+            args = ", ".join(f.name for f in func.inputs)
+            lines.extend([f"def {func.name}({args})", "  raise NotImplementedError", "end"])
+    return "\n".join(lines) + "\n"
+
+
+def render_target_stub(contract: ComponentContract, language: str) -> str:
+    target_for(language)
+    renderers = {"python": render_stub, "typescript": render_stub_ts,
+                 "javascript": render_stub_js, "rust": render_stub_rust}
+    if language in renderers:
+        return renderers[language](contract)
+    return _render_native_stub(contract, language)
 
 
 def render_log_key_preamble_rust(key: str) -> str:
@@ -1520,16 +1583,12 @@ def render_handoff_brief(
     # Interface stub — the domain primer. This is the most important content.
     # Paper XX: 15 tokens of domain-matched content capture 98.8% of benefit.
     # Dispatch to language-specific stub renderer
-    _stub_renderers = {
-        "typescript": (render_stub_ts, "typescript"),
-        "javascript": (render_stub_js, "javascript"),
-        "rust": (render_stub_rust, "rust"),
-    }
-    stub_renderer, code_fence_lang = _stub_renderers.get(language, (render_stub, "python"))
+    code_fence_lang = language
 
+    tier1_lines.append(source_instructions(component_id, language))
     tier1_lines.append("Here is the interface contract you need to implement:")
     tier1_lines.append(f"```{code_fence_lang}")
-    tier1_lines.append(stub_renderer(contract))
+    tier1_lines.append(render_target_stub(contract, language))
     tier1_lines.append("```")
     tier1_lines.append("")
 
@@ -1595,7 +1654,7 @@ def render_handoff_brief(
 
             if test_suite.generated_code:
                 tier2_lines.append("Test code:")
-                tier2_lines.append("```python")
+                tier2_lines.append(f"```{language}")
                 tier2_lines.append(test_suite.generated_code)
                 tier2_lines.append("```")
                 tier2_lines.append("")
@@ -1778,13 +1837,8 @@ def build_code_agent_context(
     used_tokens = 0
 
     # Tier 1: Always include contract stub and test code
-    _stub_renderers = {
-        "typescript": (render_stub_ts, "typescript"),
-        "javascript": (render_stub_js, "javascript"),
-        "rust": (render_stub_rust, "rust"),
-    }
-    stub_renderer, code_fence_lang = _stub_renderers.get(language, (render_stub, "python"))
-    stub = stub_renderer(contract)
+    code_fence_lang = language
+    stub = render_target_stub(contract, language)
     tier1_parts = [
         "## CONTRACT",
         f"```{code_fence_lang}",
@@ -1795,7 +1849,7 @@ def build_code_agent_context(
         tier1_parts.extend([
             "",
             "## TESTS TO PASS",
-            "```python",
+            f"```{language}",
             test_suite.generated_code,
             "```",
         ])

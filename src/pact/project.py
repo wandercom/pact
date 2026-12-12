@@ -184,7 +184,7 @@ class ProjectManager:
         In single-repo mode: returns the canonical test path.
         """
         if self._synced_tests_dir:
-            ext = ".test.ts" if self.language in ("typescript", "javascript") else ".py"
+            ext = target_for(self.language).test_extension
             return self._synced_tests_dir / component_id / f"contract_test{ext}"
         return self.test_code_path(component_id)
 
@@ -640,13 +640,10 @@ class ProjectManager:
         d = self.contract_dir(contract.component_id)
         path = d / "interface.json"
         path.write_text(contract.model_dump_json(indent=2))
-        from pact.interface_stub import render_stub, render_stub_ts, render_stub_js, render_stub_rust
-        _stub_ext_map = {"typescript": ".ts", "javascript": ".js", "rust": ".rs"}
-        _stub_fn_map = {"typescript": render_stub_ts, "javascript": render_stub_js, "rust": render_stub_rust}
-        stub_ext = _stub_ext_map.get(self.language, ".py")
-        stub_fn = _stub_fn_map.get(self.language, render_stub)
-        stub_path = d / f"interface{stub_ext}"
-        stub_path.write_text(stub_fn(contract))
+        from pact.interface_stub import render_target_stub
+        language = self.language
+        stub_path = d / f"interface{target_for(language).extension}"
+        stub_path.write_text(render_target_stub(contract, language))
         # History alongside contract
         history = d / "history"
         history.mkdir(exist_ok=True)
@@ -685,7 +682,7 @@ class ProjectManager:
         json_path.write_text(suite.model_dump_json(indent=2))
         # Test code
         if suite.generated_code:
-            test_ext = ".test.ts" if self.language == "typescript" else ".py"
+            test_ext = target_for(self.language).test_extension
             test_filename = f"contract_test{test_ext}"
             code_path = visible_test_dir / test_filename
             code_path.write_text(suite.generated_code)
@@ -713,7 +710,7 @@ class ProjectManager:
         return suites
 
     def test_code_path(self, component_id: str) -> Path:
-        test_ext = ".test.ts" if self.language == "typescript" else ".py"
+        test_ext = target_for(self.language).test_extension
         return self._visible_tests_dir / component_id / f"contract_test{test_ext}"
 
     # ── Goodhart (Hidden) Test Suites ─────────────────────────────
@@ -724,7 +721,7 @@ class ProjectManager:
         json_path = d / "goodhart_test_suite.json"
         json_path.write_text(suite.model_dump_json(indent=2))
         if suite.generated_code:
-            test_ext = ".test.ts" if self.language == "typescript" else ".py"
+            test_ext = target_for(self.language).test_extension
             code_path = d / f"goodhart_test{test_ext}"
             code_path.write_text(suite.generated_code)
         return json_path
@@ -747,7 +744,7 @@ class ProjectManager:
         return suites
 
     def goodhart_test_code_path(self, component_id: str) -> Path:
-        test_ext = ".test.ts" if self.language == "typescript" else ".py"
+        test_ext = target_for(self.language).test_extension
         return self._visible_tests_dir / component_id / "goodhart" / f"goodhart_test{test_ext}"
 
     # ── Emission Compliance Tests ─────────────────────────────────
@@ -756,16 +753,31 @@ class ProjectManager:
         """Save a generated emission compliance test for a component."""
         d = self._visible_tests_dir / component_id
         d.mkdir(parents=True, exist_ok=True)
-        test_ext = ".test.ts" if self.language == "typescript" else ".py"
+        test_ext = target_for(self.language).test_extension
         path = d / f"emission_test{test_ext}"
         path.write_text(code)
         return path
 
     def emission_test_path(self, component_id: str) -> Path:
-        test_ext = ".test.ts" if self.language == "typescript" else ".py"
+        test_ext = target_for(self.language).test_extension
         return self._visible_tests_dir / component_id / f"emission_test{test_ext}"
 
     # ── Implementations ────────────────────────────────────────────
+
+    def child_source_dirs(self, component_id: str) -> list[Path]:
+        """Provide transitive child modules when re-running a composed component."""
+        tree = self.load_tree()
+        children = []
+        seen = {component_id}
+        def visit(cid: str) -> None:
+            for node in tree.children_of(cid):
+                if node.component_id not in seen:
+                    seen.add(node.component_id)
+                    children.append(self._visible_src_dir / node.component_id)
+                    visit(node.component_id)
+        if tree:
+            visit(component_id)
+        return children
 
     def impl_dir(self, component_id: str) -> Path:
         d = self._impl_dir / component_id
