@@ -12,6 +12,7 @@ Orchestrates the full decomposition pipeline:
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
@@ -546,6 +547,19 @@ def _enforce_type_registry(
 # ── Full Pipeline ────────────────────────────────────────────────────
 
 
+def _needs_suite(
+    suite: ContractTestSuite | None, contract: ComponentContract, language: str, path: Path,
+) -> bool:
+    if not suite or not suite.generated_code.strip():
+        return True
+    if suite.test_language != language or suite.contract_version != contract.version:
+        return True
+    # Older Rust and unrecognized targets generated pytest, even when metadata
+    # carried the requested language. Re-author instead of renaming those bytes.
+    return (language in ("rust", "php", "ruby", "go") and not path.exists()
+            and path.with_suffix(".py").is_file())
+
+
 async def decompose_and_contract(
     agent: AgentBase,
     project: ProjectManager,
@@ -711,7 +725,7 @@ async def decompose_and_contract(
 
         # Author tests (skip if already exist)
         suite = test_suites.get(component_id)
-        if suite is None or suite.test_language != language or suite.contract_version != contract.version:
+        if _needs_suite(suite, contract, language, project.test_code_path(component_id)):
             suite, test_research, test_plan = await author_tests(
                 agent, contract,
                 dependency_contracts=dep_contracts,
@@ -731,7 +745,7 @@ async def decompose_and_contract(
             project.save_test_suite(suite)
 
         hidden = project.load_goodhart_suite(component_id)
-        if hidden is None or hidden.test_language != language or hidden.contract_version != contract.version:
+        if _needs_suite(hidden, contract, language, project.goodhart_test_code_path(component_id)):
             hidden = await author_goodhart_tests(
                 agent, contract, suite, dependency_contracts=dep_contracts,
                 language=language, package_namespace=package_namespace,

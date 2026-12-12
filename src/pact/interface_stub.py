@@ -1253,9 +1253,18 @@ def _go_type(ref: str) -> str:
     return types.get(ref, ref if ref.isidentifier() else "any")
 
 
+def _php_type(ref: str, structs: set[str]) -> str:
+    if ref in structs:
+        return ref
+    base = ref.split("[", 1)[0]
+    return {"str": "string", "bytes": "string", "int": "int", "float": "float",
+            "bool": "bool", "list": "array", "dict": "array"}.get(base, "mixed")
+
+
 def _render_native_stub(contract: ComponentContract, language: str) -> str:
     prefix = "#" if language == "ruby" else "//"
     lines = {"php": ["<?php"], "go": ["package pactcomponent"], "ruby": []}[language]
+    structs = {t.name for t in contract.types if t.kind == "struct"}
     for t in contract.types:
         if t.kind == "primitive":
             continue
@@ -1276,7 +1285,7 @@ def _render_native_stub(contract: ComponentContract, language: str) -> str:
         elif t.kind == "struct":
             if language == "php":
                 lines.append(f"class {t.name} {{")
-                lines.extend(f"    public ${f.name};" for f in t.fields)
+                lines.extend(f"    public {_php_type(f.type_ref, structs)} ${f.name};" for f in t.fields)
                 lines.append("}")
             else:
                 lines.append(f"class {t.name}")
@@ -1291,8 +1300,15 @@ def _render_native_stub(contract: ComponentContract, language: str) -> str:
             result = "" if func.output_type == "None" else " " + _go_type(func.output_type)
             lines.append(f'func {func.name}({args}){result} {{ panic("interface stub") }}')
         elif language == "php":
-            args = ", ".join(f"${f.name}" for f in func.inputs)
-            lines.append(f"function {func.name}({args}) {{ throw new LogicException('interface stub'); }}")
+            params = []
+            for field in func.inputs:
+                hint = _php_type(field.type_ref, structs)
+                if not field.required and hint != "mixed":
+                    hint = "?" + hint
+                default = "" if field.required else " = null"
+                params.append(f"{hint} ${field.name}{default}")
+            result = "void" if func.output_type == "None" else _php_type(func.output_type, structs)
+            lines.append(f"function {func.name}({', '.join(params)}): {result} {{ throw new LogicException('interface stub'); }}")
         else:
             args = ", ".join(f.name for f in func.inputs)
             lines.extend([f"def {func.name}({args})", "  raise NotImplementedError", "end"])
