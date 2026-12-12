@@ -133,6 +133,15 @@ use `serde_json`. A standalone calculation with primitive inputs needs only
 `rustc`. Setting `test_framework: cargo test` also runs a standalone module
 through Cargo.
 
+Rust v1.2 certificates for Cargo packages hash project-local `.rs` files,
+`Cargo.toml` manifests, and `Cargo.lock` files, including nested modules and
+local path dependencies. Cargo build caches are excluded. An edit to another
+crate in the project can therefore require fresh certification. Local path
+dependencies and explicit library or build-script sources must be inside the
+certified tree. Pact reports an error for symlinked inputs it cannot cover.
+Run `pact certify DIR` to replace a v1.1 receipt for a Cargo package. Existing
+v1.1 standalone Rust receipts can still verify against their source.
+
 For native emission checks, Pact reruns the visible suite with a fresh
 `PACT_EVENT_LOG`. When this variable is set, each public function appends
 JSON lines with a literal `pact_key` of the form `PACT:counter:add` and an
