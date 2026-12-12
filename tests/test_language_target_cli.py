@@ -125,6 +125,21 @@ def test_wizard_persists_its_requested_language(pact, tmp_path):
     assert effective_language(project) == "rust"
 
 
+@pytest.mark.parametrize("mode", ["--plan-only", "--implement"])
+def test_run_refuses_an_invalid_project_language_before_model_work(pact, tmp_path, mode):
+    """An edited project must not start planning or implementation in a fallback language."""
+    project = tmp_path / "calculation"
+    spec = tmp_path / "build.yaml"
+    write_spec(spec, "ruby")
+    require_success(pact("init", project, "--spec", spec))
+    config_file = project / "pact.yaml"
+    config = yaml.safe_load(config_file.read_text(encoding="utf-8"))
+    config["language"] = "unobtainium"
+    config_file.write_text(yaml.safe_dump(config), encoding="utf-8")
+    # With no model_project the provider records and fails any inference attempt.
+    assert_unknown_target(pact("run", project, "--once", mode))
+
+
 def require_success(result):
     assert result.returncode == 0, result.stdout
 
@@ -169,3 +184,27 @@ def test_ruby_plan_implementation_and_handoff(pact, tmp_path):
     assert visible == {path.name: path.read_bytes() for path in tests.glob("*.rb")}
     implementation.write_bytes(correct)
     require_success(pact("handoff", project, component, "--validate"))
+
+    # Remove just the selected interpreter from a known-working PATH.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("git", "ruby"):
+        path = shutil.which(tool)
+        if path:
+            (bin_dir / tool).symlink_to(path)
+    restricted = {"PATH": str(bin_dir)}
+    validate = ("handoff", project, component, "--validate")
+    require_success(pact(*validate, env_overrides=restricted))
+    (bin_dir / "ruby").unlink()
+    missing_tool = pact(*validate, env_overrides=restricted)
+    assert missing_tool.returncode != 0, missing_tool.stdout
+    assert "ruby" in missing_tool.stdout.casefold(), missing_tool.stdout
+    require_success(pact(*validate))
+    require_success(pact("certify", project))
+
+    # Certification previously succeeded. Replace the only implementation file
+    # with a working calculation in a different language; stale success is unsafe.
+    implementation.unlink()
+    implementation.with_suffix(".py").write_text("def twice(n):\n    return n * 2\n", encoding="utf-8")
+    wrong_language = pact("certify", project)
+    assert wrong_language.returncode != 0, wrong_language.stdout
