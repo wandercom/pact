@@ -348,9 +348,7 @@ async def certify(project: ProjectManager) -> CertificationArtifact:
     except (ValueError, OSError) as exc:
         issues.append(str(exc))
 
-    visible_failed = any(
-        not _suite_passed(r) for r in cert.visible_results.values() if not r.get("skipped")
-    )
+    visible_failed = any(not _suite_passed(r) for r in cert.visible_results.values())
     emission_failed = any(not _suite_passed(r) for r in cert.emission_results.values())
     issue_summary = "; ".join(dict.fromkeys(issues))[:4000]
     if emission_failed:
