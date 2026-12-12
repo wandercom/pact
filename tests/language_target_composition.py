@@ -28,32 +28,18 @@ INPUTS = (-3, 0, 7)
 CASE_IDS = ("negative", "zero", "positive")
 
 
-def decomposition(schema):
-    """Encode the same two-node tree in the representation the public schema requests."""
-    def node(component):
-        return {"id": component.id, "name": component.name, "description": component.description,
-                "children": [], "dependencies": []}
-
-    def resolve(field):
-        if "$ref" in field:
-            return schema["$defs"][field["$ref"].rsplit("/", 1)[-1]]
-        return field
-
-    component_fields = resolve(schema["properties"]["components"]["items"])["properties"]
-    child_type = resolve(component_fields["children"]["items"])["type"]
-    parent, child = node(PARENT), node(CHILD)
-    parent["dependencies"] = [CHILD.id]
-    if "parent_id" in component_fields:
-        child["parent_id"] = PARENT.id
-    if child_type == "string":
-        parent["children"] = [CHILD.id]
-        components = [parent, child]
-    elif child_type == "object":
-        parent["children"] = [child]
-        components = [parent]
-    else:
-        raise ValueError(f"Unrecognized decomposition child schema: {component_fields['children']}")
-    return {"components": components, "decisions": [], "is_trivial": False}
+def decomposition():
+    """Public decomposition responses use flat records with child and dependency IDs."""
+    return {
+        "components": [
+            {"id": PARENT.id, "name": PARENT.name, "description": PARENT.description,
+             "dependencies": [CHILD.id], "children": [CHILD.id]},
+            {"id": CHILD.id, "name": CHILD.name, "description": CHILD.description,
+             "dependencies": [], "children": []},
+        ],
+        "decisions": [],
+        "is_trivial": False,
+    }
 
 
 def requested_component(prompt):
@@ -61,8 +47,19 @@ def requested_component(prompt):
     labels = {label.casefold(): component for component in (PARENT, CHILD)
               for label in (component.id, component.name, component.module)}
     names = "|".join(map(re.escape, labels))
-    for prefix in (r"\bcomponent(?:[_ ]id)?[\"'\s:=#`]+", r"\b"):
-        found = {labels[label.casefold()] for label in re.findall(prefix + rf"({names})\b", prompt, re.I)}
+
+    def identify(text, prefix=r"\b"):
+        return {labels[label.casefold()] for label in re.findall(prefix + rf"({names})\b", text, re.I)}
+
+    targets, components = set(), set()
+    for section in re.split(r"(?m)^[ \t]*#{1,6}[ \t]+", prompt)[1:]:
+        heading, _, body = section.partition("\n")
+        if re.match(r"target\s+component\b", heading, re.I):
+            targets.update(identify(heading) or identify(body))
+        elif re.match(r"component\b", heading, re.I):
+            components.update(identify(heading) or identify(body))
+    for found in (targets, components, identify(prompt, r"\bcomponent(?:[_ ]id)?[\"'\s:=#`]+"),
+                  identify(prompt)):
         if len(found) == 1:
             return found.pop()
     raise ValueError("Cannot distinguish the requested parent or child in the provider request")

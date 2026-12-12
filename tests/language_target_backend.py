@@ -24,7 +24,7 @@ CALCULATION_PLAN = "Implement the integer calculation and check negative, zero, 
 def composition_payload(description, request, project):
     fields = description["properties"]
     if "components" in fields and "is_trivial" in fields:
-        return composition.decomposition(description)
+        return composition.decomposition()
     if "questions" in fields and "acceptance_criteria" in fields:
         return {"questions": [], "acceptance_criteria": [
             case["description"] for part in (composition.PARENT, composition.CHILD)
