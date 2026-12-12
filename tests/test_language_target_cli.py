@@ -40,7 +40,7 @@ def pact(tmp_path):
     def run(*args, model_project=None, implementation_response="correct", env_overrides=None):
         backend = Path(__file__).with_name("language_target_backend.py")
         events = tmp_path / "provider-events.jsonl"
-        events.unlink(missing_ok=True)
+        previous_size = events.stat().st_size if events.exists() else 0
         result = subprocess.run(
             [sys.executable, str(backend), str(model_project or ""), str(events),
              implementation_response, *map(str, args)],
@@ -51,8 +51,8 @@ def pact(tmp_path):
             stderr=subprocess.STDOUT,
             timeout=60,
         )
-        if model_project is None:
-            assert not events.exists(), f"Unexpected model work for {args}: {result.stdout}"
+        if model_project is None and events.exists():
+            assert events.stat().st_size == previous_size, f"Unexpected model work for {args}: {result.stdout}"
         return result
 
     return run
@@ -182,6 +182,7 @@ def plan_calculation(pact, tmp_path, target):
     assert suite["test_language"] == target
     assert visible_tests(tests, extension), f"No visible {target} tests for {component}"
     require_success(pact("handoff", project, component))
+    require_success(pact("handoff", project, component, "--validate"))
     return project, component
 
 
@@ -213,16 +214,16 @@ def test_calculation_plan_implementation_and_handoff(pact, tmp_path, target):
     before = visible_tests(directory, extension)
     correct = implementation.read_bytes()
     assert correct.count(b"* 2") == 1, "Cannot apply the declared arithmetic mutation to the fixture"
-    validate = ("handoff", project, component, "--validate")
-    require_success(pact(*validate))
+    run_tests = ("test", project, component)
+    require_success(pact(*run_tests))
     require_success(pact("certify", project))
 
     implementation.write_bytes(correct.replace(b"* 2", b"* 2 + 1"))
-    rejected = pact(*validate)
+    rejected = pact(*run_tests)
     assert rejected.returncode != 0, rejected.stdout
     assert before == visible_tests(directory, extension)
     implementation.write_bytes(correct)
-    require_success(pact(*validate))
+    require_success(pact(*run_tests))
 
 
 def test_missing_ruby_runtime_fails_validation(pact, tmp_path):
@@ -236,10 +237,10 @@ def test_missing_ruby_runtime_fails_validation(pact, tmp_path):
         if path:
             (bin_dir / tool).symlink_to(path)
     restricted = {"PATH": str(bin_dir)}
-    validate = ("handoff", project, component, "--validate")
-    require_success(pact(*validate, env_overrides=restricted))
+    run_tests = ("test", project, component)
+    require_success(pact(*run_tests, env_overrides=restricted))
     (bin_dir / "ruby").unlink()
-    missing_tool = pact(*validate, env_overrides=restricted)
+    missing_tool = pact(*run_tests, env_overrides=restricted)
     assert missing_tool.returncode != 0, missing_tool.stdout
     assert "ruby" in missing_tool.stdout.casefold(), missing_tool.stdout
 
@@ -247,12 +248,12 @@ def test_missing_ruby_runtime_fails_validation(pact, tmp_path):
 def test_successful_ruby_process_without_executed_tests_fails_validation(pact, tmp_path):
     """A successful interpreter exit while loading the module cannot certify any check."""
     project, component, implementation = implement_calculation(pact, tmp_path, "ruby")
-    validate = ("handoff", project, component, "--validate")
-    require_success(pact(*validate))
+    run_tests = ("test", project, component)
+    require_success(pact(*run_tests))
     # Every suite requires this module before running its checks. The real process
     # exits successfully, leaving the same nonempty planned test-case inventory.
     implementation.write_bytes(b"exit(0)\n" + implementation.read_bytes())
-    no_checks = pact(*validate)
+    no_checks = pact(*run_tests)
     assert no_checks.returncode != 0, no_checks.stdout
 
 
