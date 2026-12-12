@@ -3128,6 +3128,11 @@ async def cmd_certify(args: argparse.Namespace) -> None:
             print("No certification found")
             raise SystemExit(1)
 
+        historical = cert.version == "1.0"
+        if historical:
+            print("Historical v1.0 certificate. Its hashes cover the recorded audit artifacts.")
+            print("Run 'pact certify <project>' for fresh certification of the current source and target language.")
+
         valid, issues = verify_certification(cert)
         if not valid:
             print("Certification INVALID:")
@@ -3140,6 +3145,10 @@ async def cmd_certify(args: argparse.Namespace) -> None:
             print("Artifact hash mismatches:")
             for m in mismatches:
                 print(f"  - {m}")
+            raise SystemExit(1)
+
+        if historical:
+            print(f"Historical self-hash and recorded artifact hashes match (recorded verdict: {cert.verdict}).")
             raise SystemExit(1)
 
         if cert.verdict != "pass":

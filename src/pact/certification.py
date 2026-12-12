@@ -85,19 +85,21 @@ def verify_certification(cert: CertificationArtifact) -> tuple[bool, list[str]]:
     return True, []
 
 
-def _artifacts(project: ProjectManager, cid: str) -> dict[str, Path]:
+def _artifacts(project: ProjectManager, cid: str, *, historical: bool = False) -> dict[str, Path]:
     root = project.audit_root
     cid = _component_id(cid)
     directory = root / "tests" / cid
-    return {
-        "interface": confined_path(root, project.interface_path(cid)),
+    paths = {
         "contract": confined_path(root, root / "contracts" / cid / "interface.json"),
         "visible": confined_path(root, directory / "contract_test_suite.json"),
         "goodhart": confined_path(
             root, directory / "goodhart" / "goodhart_test_suite.json"
         ),
-        "emission": confined_path(root, project.emission_test_path(cid)),
     }
+    if not historical:
+        paths["interface"] = confined_path(root, project.interface_path(cid))
+        paths["emission"] = confined_path(root, project.emission_test_path(cid))
+    return paths
 
 
 def _test_file(project: ProjectManager, cid: str, kind: str) -> Path:
@@ -141,9 +143,11 @@ def _check_emission(path: Path, contract: ComponentContract, language: str) -> N
 def verify_artifact_hashes(
     cert: CertificationArtifact, project: ProjectManager
 ) -> list[str]:
+    """Compare recorded evidence. v1.0 hashes cover historical audit artifacts only."""
+    historical = cert.version == "1.0"
     mismatches = []
     try:
-        if cert.verdict == "pass":
+        if not historical and cert.verdict == "pass":
             for suite, outcomes in (
                 ("visible", cert.visible_results),
                 ("goodhart", cert.goodhart_results),
@@ -164,36 +168,41 @@ def verify_artifact_hashes(
                         mismatches.append(
                             f"{cid}: no successful {suite} execution recorded"
                         )
-        if not cert.tree_hash or cert.tree_hash != _hash_file(
-            confined_path(project.audit_root, project.tree_path)
-        ):
-            mismatches.append("tree.json: hash mismatch")
+        if cert.tree_hash:
+            if cert.tree_hash != _hash_file(confined_path(project.audit_root, project.tree_path)):
+                mismatches.append("tree.json: hash mismatch")
+        elif not historical:
+            mismatches.append("tree.json: missing at certification time")
         hashes = {
             "contract": cert.contract_hashes,
             "visible": cert.test_hashes,
             "goodhart": cert.goodhart_hashes,
             "emission": cert.emission_hashes,
         }
-        if cert.version != "1.0":
+        if not historical:
             hashes["interface"] = cert.interface_hashes
-        if not cert.components or any(
-            set(values) != set(cert.components) for values in hashes.values()
-        ):
-            mismatches.append("Incomplete component evidence in certificate")
+            if not cert.components or any(
+                set(values) != set(cert.components) for values in hashes.values()
+            ):
+                mismatches.append("Incomplete component evidence in certificate")
         for kind, recorded in hashes.items():
             for cid, digest in recorded.items():
-                path = _artifacts(project, cid)[kind]
+                if historical and kind == "emission":
+                    # v1.0 recorded the digest but omitted which of its two filenames it used.
+                    name = f"tests/{_component_id(cid)}/emission_test"
+                    root = project.audit_root
+                    candidates = [confined_path(root, root / (name + ext)) for ext in (".py", ".test.ts")]
+                else:
+                    path = _artifacts(project, cid, historical=historical)[kind]
+                    name = str(path.relative_to(project.audit_root))
+                    candidates = [path]
                 if not digest:
-                    name = (
-                        f"tests/{cid}/emission_test" if kind == "emission"
-                        else path.relative_to(project.audit_root)
-                    )
+                    if kind == "emission":
+                        name = f"tests/{cid}/emission_test"
                     mismatches.append(f"{name}: missing at certification time")
-                elif _hash_file(path) != digest:
-                    mismatches.append(
-                        f"{path.relative_to(project.audit_root)}: hash mismatch"
-                    )
-        if cert.version != "1.0":
+                elif not any(_hash_file(candidate) == digest for candidate in candidates):
+                    mismatches.append(f"{name}: hash mismatch")
+        if not historical:
             if cert.language != project.language:
                 mismatches.append(
                     f"Project language changed from {cert.language} to {project.language}"

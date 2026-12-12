@@ -145,7 +145,9 @@ arguments or observe the visible suite exercising constrained and composite inpu
 tests pass. Certification checks every component's visible, hidden and emission
 suites, records the project language and hashes the native source. Use
 `pact certify DIR --verify-only` to compare the recorded evidence to the files
-on disk.
+on disk. For a v1.0 certificate, this command reports the historical hash check
+and exits with status 1. Run `pact certify DIR` to record the current target
+and implementation hashes.
 
 **v1 migration:** `pact run` no longer implements by default. Existing
 automation that expects a full build must add `--implement`.
