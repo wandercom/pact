@@ -17,8 +17,10 @@ def render(kind, target, component):
     # The two Node suites share their three assertions and import the actual native extension.
     template_ext = "js" if kind == "suite" and target == "typescript" else extension
     template = (TEMPLATES / f"{kind}.{template_ext}.in").read_text(encoding="utf-8")
+    module = component.replace("-", "_")
     return (template.replace("COMPONENT_ID", component)
-            .replace("MODULE_NAME", component.replace("-", "_"))
+            .replace("MODULE_NAME", module)
+            .replace("CLASS_NAME", "".join(part.capitalize() for part in module.split("_")))
             .replace("MODULE_EXT", extension))
 
 

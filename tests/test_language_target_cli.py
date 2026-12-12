@@ -179,6 +179,9 @@ def certificate(pact, project, *, expect_success=False):
     assert report["verdict"], report
     if expect_success:
         assert result.returncode == 0, report
+        assert report["verdict"] == "pass", report
+    else:
+        assert report["verdict"] != "pass", report
     return report
 
 
@@ -186,13 +189,9 @@ def certified_calculation(pact, project, component):
     report = certificate(pact, project, expect_success=True)
     visible = report["visible_results"][component]
     assert (visible["passed"], visible["total"]) == (3, 3), report
-    emission = report["emission_results"][component]
-    assert emission["passed"] == emission["total"] > 0, report
-    # A holdout suite, when present, must also agree with the valid calculation.
-    holdout = report["goodhart_results"].get(component)
-    if holdout:
-        assert holdout["passed"] == holdout["total"], report
-    return report
+    for suite in ("goodhart_results", "emission_results"):
+        counts = report[suite][component]
+        assert counts["passed"] == counts["total"] > 0, report
 
 
 def run_bursts(pact, project, mode, *, implementation_response="correct"):
@@ -348,14 +347,13 @@ def test_certification_rejects_replacement_in_another_language(pact, tmp_path):
     """A previously certified project cannot certify changed, wrong-language source."""
     project, component, implementation = implement_calculation(pact, tmp_path, "ruby")
     require_success(pact("handoff", project, component, "--validate"))
-    original = certified_calculation(pact, project, component)
+    certified_calculation(pact, project, component)
 
     # Certification previously succeeded. Replace the only implementation file
     # with a working calculation in a different language; stale success is unsafe.
     implementation.unlink()
     implementation.with_suffix(".py").write_text("def twice(n):\n    return n * 2\n", encoding="utf-8")
     wrong_language = certificate(pact, project)
-    assert wrong_language["verdict"] != original["verdict"], wrong_language
     visible = wrong_language["visible_results"].get(component)
     assert not visible or visible["total"] == 0 or visible["passed"] < visible["total"], wrong_language
 

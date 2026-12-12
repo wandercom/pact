@@ -1,13 +1,13 @@
-from MODULE_NAME import twice
+from MODULE_NAME import CLASS_NAME
 
 
 def test_negative():
-    assert twice(-3) == -6
+    assert CLASS_NAME().twice(-3) == -6
 
 
 def test_zero():
-    assert twice(0) == 0
+    assert CLASS_NAME().twice(0) == 0
 
 
 def test_positive():
-    assert twice(7) == 14
+    assert CLASS_NAME().twice(7) == 14
