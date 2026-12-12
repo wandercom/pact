@@ -1,6 +1,7 @@
 """Conventions shared by project setup, artifact authors and native verification."""
 
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,19 @@ def validate_language(value: str) -> str:
 
 def target_for(language: str) -> LanguageTarget:
     return TARGETS[validate_language(language)]
+
+
+def component_source_files(directory: Path, language: str) -> list[Path]:
+    """Select the component-owned files that can supply native source evidence."""
+    target = target_for(language)
+    if not directory.is_dir():
+        raise FileNotFoundError(f"Missing implementation directory: {directory}")
+    files = sorted(p for p in directory.rglob(f"*{target.extension}") if p.is_file())
+    if any(not p.resolve().is_relative_to(directory.resolve()) for p in files):
+        raise ValueError(f"{target.name} source escapes component directory: {directory}")
+    if not any(p.read_bytes().strip() for p in files):
+        raise FileNotFoundError(f"No {target.name} implementation in {directory}")
+    return files
 
 
 def module_filename(component_id: str, language: str) -> str:

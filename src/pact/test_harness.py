@@ -20,7 +20,7 @@ import re
 import shutil
 import sys
 import tempfile
-from pact.languages import target_for
+from pact.languages import component_source_files, target_for
 
 from enum import StrEnum
 from pathlib import Path
@@ -205,12 +205,12 @@ async def run_contract_tests(
     if test_file.suffix != target.extension:
         return _error_results("setup", f"Expected {target.extension} test for {language}: {test_file}")
     source_dirs = [impl_dir, *(extra_paths or [])]
-    for directory in source_dirs:
-        source_files = [p for p in directory.rglob(f"*{target.extension}") if p.is_file()]
-        if any(not p.resolve().is_relative_to(directory.resolve()) for p in source_files):
-            return _error_results("setup", f"{target.name} source escapes component directory: {directory}")
-        if not any(p.stat().st_size for p in source_files):
-            return _error_results("setup", f"No {target.name} implementation in {directory}")
+    if project_dir is not None or language != "python":
+        try:
+            for directory in source_dirs:
+                component_source_files(directory, language)
+        except (ValueError, OSError) as exc:
+            return _error_results("setup", str(exc))
     if not test_file.is_file():
         return TestResults(
             total=0, passed=0, failed=0, errors=1,
@@ -238,15 +238,23 @@ async def run_contract_tests(
 
     # Older compositions placed their importable modules one level below the
     # component. Keep the selected parent and children ahead of sibling packages.
-    roots = []
-    for directory in source_dirs:
-        roots.append(directory.resolve())
-        if (directory / "src").is_dir():
-            roots.append((directory / "src").resolve())
-    env_path = os.pathsep.join(map(str, [*roots, impl_dir.parent.resolve()]))
+    if project_dir is None:
+        # Standalone callers own module resolution and may provide the entire implementation
+        # through EnvironmentSpec or extra_paths.
+        roots = [impl_dir, impl_dir.parent, *extra_paths]
+    else:
+        roots = []
+        for directory in source_dirs:
+            roots.append(directory)
+            if (directory / "src").is_dir():
+                roots.append(directory / "src")
+        roots.append(impl_dir.parent)
+    env_path = os.pathsep.join(map(str, roots))
 
     if environment:
         env = environment.build_env(env_path)
+        if project_dir is not None and env.get("PYTHONPATH") != env_path:
+            env["PYTHONPATH"] = os.pathsep.join(filter(None, [env_path, env.get("PYTHONPATH")]))
     else:
         # Default: inherit parent PATH (fixes the 0/0 test failure root cause)
         env = {
@@ -256,7 +264,7 @@ async def run_contract_tests(
 
     python = environment.python_path if environment else sys.executable
     cmd = [
-        python, "-P", "-m", "pytest",
+        python, *(["-P"] if project_dir is not None else []), "-m", "pytest",
         str(test_file),
         "-v", "--tb=short", "--no-header",
         f"--rootdir={impl_dir.parent}",
@@ -324,11 +332,11 @@ def parse_pytest_output(stdout: str, stderr: str) -> TestResults:
         "error during collection",
         "= ERRORS =",
         "INTERNALERROR",
-        "no tests ran",
     )
-    if total == 0 and any(m in combined for m in _COLLECTION_ERROR_MARKERS):
+    collection_error = any(m in combined for m in _COLLECTION_ERROR_MARKERS)
+    if total == 0 and (collection_error or "no tests ran" in combined):
         errors = 1
-        total = 1
+        total = int(collection_error)
         failures.append(TestFailure(
             test_id="collection",
             error_message="Failed to collect tests",

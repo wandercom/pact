@@ -431,15 +431,17 @@ pact certify ./my-project       # Tamper-evident certification proof
 
 The coding agent cannot modify the tests that judge its work. The certification artifact includes SHA-256 hashes of all contracts, tests, and implementations with a self-integrity hash.
 Certification also requires an emission compliance test for every contracted
-component. Missing emission tests are reported as `missing_test: true` and make
-the certification verdict fail instead of silently skipping the invariant.
+component. The certificate records `missing_test: true` for a missing suite
+and `missing_implementation: true` for a component without source in the selected
+language. Either condition fails certification. Results for other components
+remain available. Adding a missing file requires a fresh certification.
 An emission is the structured PACT event/log record that a component writes at
 its contract boundary so an auditor can verify what happened without trusting
 the implementation. An emission compliance test is the deterministic test that
 asserts those event names and required keys are emitted for the component's
 contract scenarios. Pact writes these tests next to visible tests as
 `tests/<component>/emission_test.py` for Python projects, or the corresponding
-language extension for TypeScript/JavaScript projects. For existing projects
+test extension for the selected language. For existing projects
 created before v1.2.0, rerun the Pact planning/test-generation flow, run the
 component's test-authoring step again, or add the missing `emission_test` file
 for each contracted component before expecting `pact certify` to pass.
