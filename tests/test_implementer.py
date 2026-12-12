@@ -68,11 +68,9 @@ class TestTestResults:
         r = TestResults(total=1, passed=0, failed=0, errors=1)
         assert r.all_passed is False
 
-    def test_empty_with_no_errors_is_passed(self):
-        # total=0 means all tests skipped — no failures, so treat as passing.
-        # test-file-not-found produces errors>0 and still fails correctly.
+    def test_zero_executed_checks_cannot_pass(self):
         r = TestResults(total=0, passed=0, failed=0, errors=0)
-        assert r.all_passed is True
+        assert r.all_passed is False
 
 
 class TestFindDefinedNames:
