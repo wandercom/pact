@@ -7,6 +7,15 @@ from pathlib import Path
 
 
 _EXCLUDED = {".git", ".kin", ".pact", ".venv", "node_modules", "__pycache__"}
+_CACHE_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+
+
+def _has_cache_tag(directory: Path) -> bool:
+    marker = directory / "CACHEDIR.TAG"
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    with marker.open("rb") as stream:
+        return stream.read(len(_CACHE_TAG_SIGNATURE)) == _CACHE_TAG_SIGNATURE
 
 
 def rust_inputs(root: Path, *, cargo_project: bool = False) -> Iterator[Path]:
@@ -23,7 +32,7 @@ def rust_inputs(root: Path, *, cargo_project: bool = False) -> Iterator[Path]:
                 if cargo_project:
                     raise ValueError(f"Cannot certify Rust inputs through a directory symlink: {child}")
                 children.remove(name)
-            elif (child / "CACHEDIR.TAG").is_file():
+            elif _has_cache_tag(child):
                 children.remove(name)
         for name in names:
             if name.endswith(".rs") or name in ("Cargo.toml", "Cargo.lock"):

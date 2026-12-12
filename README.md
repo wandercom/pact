@@ -135,8 +135,9 @@ through Cargo.
 
 Rust v1.2 certificates for Cargo packages hash project-local `.rs` files,
 `Cargo.toml` manifests, and `Cargo.lock` files, including nested modules and
-local path dependencies. Pact skips Cargo build directories marked with
-`CACHEDIR.TAG` and includes Rust inputs in unmarked `target` directories.
+local path dependencies. Pact skips build directories whose regular
+`CACHEDIR.TAG` file starts with the standard cache tag signature. Rust inputs
+in other `target` directories count toward certification.
 An edit to another crate in the project can require fresh certification. Local path
 dependencies and explicit library or build-script sources must be inside the
 certified tree. Pact reports an error for symlinked inputs it cannot cover.
