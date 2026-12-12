@@ -48,7 +48,7 @@ from pathlib import Path
 
 from pact.config import load_global_config, load_project_config
 from pact.languages import TARGETS
-from pact.lifecycle import format_run_summary
+from pact.lifecycle import format_run_summary, resume_completed_plan
 from pact.project import ProjectManager
 
 logger = logging.getLogger(__name__)
@@ -1168,13 +1168,19 @@ async def cmd_run(args: argparse.Namespace) -> None:
         print(f"Error: {exc}", file=__import__("sys").stderr)
         __import__("sys").exit(2)
 
+    if getattr(args, "implement", False):
+        project.update_state(resume_completed_plan)
+
     if args.once:
         state = await scheduler.run_once()
     else:
         state = await scheduler.run_forever()
 
     print(format_run_summary(state))
-    if state.status in ("failed", "budget_exceeded"):
+    paused_on_failure = state.status == "paused" and (
+        state.phase == "diagnose" or any(task.status == "failed" for task in state.component_tasks)
+    )
+    if state.status in ("failed", "budget_exceeded") or paused_on_failure:
         raise SystemExit(1)
     _kindex_publish_project(args.project_dir)
 
@@ -1210,6 +1216,9 @@ async def cmd_daemon(args: argparse.Namespace) -> None:
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(2)
+
+    if getattr(args, "implement", False):
+        project.update_state(resume_completed_plan)
 
     # Resolve polling config: project > global
     poll_integrations = (

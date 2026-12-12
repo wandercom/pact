@@ -105,6 +105,10 @@ pact certify wordcount
 | `rust` | `counter.rs` | `contract_test.rs` | Rust 2021 with `#[test]` functions, using `cargo test` for Cargo projects or `rustc --test` for standalone modules |
 | `go` | `counter.go` | `contract_test.go` | Go 1.18+, `go test`, package `pactcomponent` |
 
+After a plan-only pause, `pact run DIR --implement` resumes the saved plan
+at preflight and continues through implementation. A pending interview still
+requires approval with `pact approve DIR`.
+
 Interface stubs live under `contracts/<id>/interface.<ext>`. Implementations
 and parent glue live under `src/<id>/`. Module filenames replace hyphens in
 the component ID with underscores. Visible and emission suites live under

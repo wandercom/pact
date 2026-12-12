@@ -51,7 +51,7 @@ from pact.implementer import (
 )
 from pact.test_harness import run_contract_tests
 from pact.integrator import integrate_all, integrate_all_iterative
-from pact.lifecycle import advance_phase, format_run_summary
+from pact.lifecycle import PLAN_ONLY_PAUSE_REASON, advance_phase, format_run_summary
 from pact.project import ProjectManager
 from pact.schemas import ComponentTask, DecompositionTree, RunState, TestResults
 
@@ -355,8 +355,13 @@ class Scheduler:
 
         if state.status in ("completed", "failed", "budget_exceeded"):
             return state
-
         try:
+            if state.status == "paused":
+                if state.phase != "interview" or not state.pause_reason.startswith("Interview questions pending"):
+                    return state
+                interview = self.project.load_interview()
+                if not interview or not interview.approved:
+                    return state
             state = await self._do_burst(state)
         except BudgetExceeded:
             state.status = "budget_exceeded"
@@ -475,6 +480,11 @@ class Scheduler:
         elif phase == "retrospective":
             state = self._phase_retrospective(state)
         elif phase == "complete":
+            self._sync_component_tasks(state)
+            failed = [task.component_id for task in state.component_tasks if task.status == "failed"]
+            if failed:
+                state.fail(f"Components failed: {', '.join(failed)}")
+                return state
             state.complete()
             await self.event_bus.emit(PactEvent(
                 kind="run_complete",
@@ -784,15 +794,9 @@ class Scheduler:
                 pcfg = resolve_parallel_config(self.project_config, self.global_config)
                 if pcfg.plan_only:
                     # Plan-only mode: stop after contracts + tests are generated
-                    state.pause(
-                        "Plan-only mode: decomposition and contracts complete. "
-                        "Use 'pact build <project> <component_id>' to implement "
-                        "specific components, or rerun with '--implement' to "
-                        "let Pact implement all."
-                    )
+                    state.pause(PLAN_ONLY_PAUSE_REASON)
                 else:
-                    advance_phase(state)  # -> contract
-                    advance_phase(state)  # -> implement
+                    advance_phase(state, skip_phases={"contract"})
             else:
                 state.fail(f"Contract validation failed: {gate.reason}")
         finally:

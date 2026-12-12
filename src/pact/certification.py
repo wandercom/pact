@@ -130,6 +130,18 @@ def _suite_matches(
         raise ValueError(f"{path}: executable suite differs from {metadata.name}")
 
 
+def _check_emission(path: Path, contract: ComponentContract, language: str) -> None:
+    if language == "python":
+        return
+    from pact.native_emission import render_emission_suite
+
+    expected = render_emission_suite(
+        contract.component_id, [function.name for function in contract.functions], language
+    )
+    if path.read_text() != expected:
+        raise ValueError(f"{path}: emission suite differs from the contract")
+
+
 def verify_artifact_hashes(
     cert: CertificationArtifact, project: ProjectManager
 ) -> list[str]:
@@ -191,6 +203,7 @@ def verify_artifact_hashes(
                 contract = ComponentContract.model_validate_json(
                     paths["contract"].read_text()
                 )
+                _check_emission(paths["emission"], contract, project.language)
                 for kind in ("visible", "goodhart"):
                     _suite_matches(
                         _test_file(project, cid, kind),
@@ -249,22 +262,9 @@ async def certify(project: ProjectManager) -> CertificationArtifact:
                 try:
                     if not hashes[cid]:
                         raise ValueError(f"Missing {kind} test evidence: {path}")
-                    if kind == "emission" and language not in (
-                        "python",
-                        "typescript",
-                        "javascript",
-                    ):
-                        from pact.agents.test_author import (
-                            generate_emission_compliance_test,
-                        )
-
-                        if path.read_text() != generate_emission_compliance_test(
-                            contract, language
-                        ):
-                            raise ValueError(
-                                f"{path}: emission suite differs from the contract"
-                            )
-                    if kind != "emission":
+                    if kind == "emission":
+                        _check_emission(path, contract, language)
+                    else:
                         path = _test_file(project, cid, kind)
                         _suite_matches(
                             path, paths[kind], cid, language, contract.version

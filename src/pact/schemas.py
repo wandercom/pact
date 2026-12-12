@@ -731,6 +731,7 @@ class RunState(BaseModel):
 
     def complete(self) -> None:
         self.status = "completed"
+        self.pause_reason = ""
         self.completed_at = datetime.now().isoformat()
 
 
