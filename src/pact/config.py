@@ -10,8 +10,6 @@ import logging
 import os
 import sys
 from dataclasses import dataclass, field
-from pact.languages import validate_language
-
 from enum import StrEnum
 from pathlib import Path
 
@@ -19,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 import yaml
 
+from pact.languages import target_for, validate_language
 from pact.readiness import ReadinessProfile
 
 
@@ -172,9 +171,12 @@ class ProjectConfig:
     processing_register: str = ""   # e.g. "rigorous-analytical", "exploratory-generative"
     register_check_rate: float = 0.1  # Probability of drift-checking each component (0.0-1.0)
 
+    def __post_init__(self) -> None:
+        validate_language(self.language)
+
     # Language support
     language: str = "python"
-    test_framework: str = ""        # Auto-detect: "pytest" for python, "vitest" for typescript/javascript
+    test_framework: str = ""
 
     # Package namespace — when set, generated test imports use this prefix.
     # e.g. package_namespace: "chronicler" → from chronicler.schemas import *
@@ -343,7 +345,7 @@ def load_project_config(project_dir: str | Path) -> ProjectConfig:
         build_mode=raw.get("build_mode"),
         processing_register=raw.get("processing_register", ""),
         register_check_rate=raw.get("register_check_rate", 0.1),
-        language=validate_language(raw.get("language", "python")),
+        language=raw.get("language", "python"),
         test_framework=raw.get("test_framework", ""),
         health_thresholds=raw.get("health_thresholds", {}),
         audit_repo=raw.get("audit_repo", ""),
@@ -577,13 +579,12 @@ def resolve_all(project: ProjectConfig, global_cfg: GlobalConfig) -> ResolvedCon
 def resolve_environment(project: ProjectConfig, global_cfg: GlobalConfig) -> EnvironmentSpec:
     """Resolve environment spec from project or global config."""
     raw = project.environment if project.environment else global_cfg.environment
-    if not raw:
-        return EnvironmentSpec()
+    raw = raw or {}
     return EnvironmentSpec(
         python_path=raw.get("python_path", sys.executable),
         inherit_path=raw.get("inherit_path", True),
         extra_path_dirs=raw.get("extra_path_dirs", []),
-        required_tools=raw.get("required_tools", ["pytest"]),
+        required_tools=raw.get("required_tools", [target_for(project.language).executable]),
         env_vars=raw.get("env_vars", {}),
     )
 

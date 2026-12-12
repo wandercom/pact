@@ -116,7 +116,7 @@ async def _run_test_subprocess(
 ) -> tuple[int, str, str]:
     """Run a test subprocess with timeout and error handling.
 
-    Returns (stdout, stderr) as decoded strings.
+    Returns the exit status and decoded stdout and stderr.
     Raises TestSubprocessError on timeout or execution failure.
     """
     try:
@@ -167,12 +167,12 @@ async def run_contract_tests(
     """Run tests on a contract test file against an implementation.
 
     Args:
-        test_file: Path to the contract test file (.py or .ts).
+        test_file: The selected visible, hidden, or emission suite.
         impl_dir: Path to the implementation source directory.
         timeout: Max seconds to wait for tests.
         extra_paths: Additional directories to add to the module path
             (PYTHONPATH for Python, NODE_PATH for TypeScript).
-        language: Test language — "python" (default) or "typescript".
+        language: Configured project target.
         project_dir: Project root directory (where package.json / vitest.config.ts
             live). Used as cwd for TypeScript tests. If None, discovered by
             walking up from impl_dir looking for pact.yaml.
@@ -192,7 +192,7 @@ async def run_contract_tests(
         return _error_results("setup", f"Expected {target.extension} test for {language}: {test_file}")
     if not impl_dir.is_dir() or not any(p.is_file() for p in impl_dir.rglob(f"*{target.extension}")):
         return _error_results("setup", f"No {target.name} implementation in {impl_dir}")
-    if not test_file.exists():
+    if not test_file.is_file():
         return TestResults(
             total=0, passed=0, failed=0, errors=1,
             failure_details=[TestFailure(
@@ -353,7 +353,7 @@ async def run_typescript_tests(
     Returns:
         TestResults with pass/fail counts and failure details.
     """
-    if not test_file.exists():
+    if not test_file.is_file():
         return TestResults(
             total=0, passed=0, failed=0, errors=1,
             failure_details=[TestFailure(

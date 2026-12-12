@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 import yaml
 from pact.languages import TARGETS, target_for, validate_language
-from pydantic import field_validator, BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from pact.schemas import InterviewQuestion, QuestionType, validate_answer
 from pact.readiness import ReadinessProfile
@@ -181,7 +181,7 @@ def answers_to_config(answers: dict[str, str]) -> WizardConfig:
     return WizardConfig(
         project_name=answers.get("project_name", ""),
         description=answers.get("description", ""),
-        language=answers.get("language", "python"),
+        language=answers.get("language", "python").lower(),
         test_framework=test_fw,
         build_mode=answers.get("build_mode", "auto"),
         shaping=to_bool(answers.get("shaping", "no")),

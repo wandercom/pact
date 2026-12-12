@@ -13,7 +13,7 @@ Two independent levers:
 
 from __future__ import annotations
 
-from pact.languages import module_filename, target_for
+from pact.languages import module_filename
 
 import asyncio
 import logging
@@ -193,9 +193,11 @@ def _sanitize_filename(filename: str) -> str:
     already written under impl_src_dir (which IS the src/ directory).
     Writing src/module.py under src/ creates src/src/module.py.
     """
-    if filename.startswith("src/"):
-        return filename[4:]
-    return filename
+    name = filename.removeprefix("src/")
+    path = Path(name)
+    if not path.name or path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"Invalid implementation filename: {filename!r}")
+    return name
 
 
 def _find_defined_names(source: str) -> set[str]:
@@ -645,6 +647,8 @@ async def implement_component(
         last_source = dict(result.files)  # Save for patch mode on next attempt
         for filename, content in result.files.items():
             filepath = src_dir / _sanitize_filename(filename)
+            if not filepath.resolve().is_relative_to(src_dir.resolve()):
+                raise ValueError(f"Implementation file outside component directory: {filename}")
             filepath.parent.mkdir(parents=True, exist_ok=True)
             filepath.write_text(content)
 
@@ -1134,6 +1138,8 @@ async def _run_one_competitor(
         src_dir = project.attempt_src_dir(component_id, attempt_id)
         for filename, content in result.files.items():
             filepath = src_dir / _sanitize_filename(filename)
+            if not filepath.resolve().is_relative_to(src_dir.resolve()):
+                raise ValueError(f"Implementation file outside component directory: {filename}")
             filepath.parent.mkdir(parents=True, exist_ok=True)
             filepath.write_text(content)
 

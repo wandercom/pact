@@ -150,7 +150,7 @@ The glue code should:
 
         # Save glue code
         comp_dir = project.composition_dir(parent_id)
-        glue_path = comp_dir / (module_filename(parent_id, language) if language != "python" else "glue.py")
+        glue_path = comp_dir / module_filename(parent_id, language)
         glue_path.write_text(response.glue_code)
 
         if response.composition_test:
@@ -405,9 +405,9 @@ Child contracts:
 
 The test file imports: `from {module_name} import ...`
 
-You MUST write your glue module at: {comp_dir_rel}/src/{module_name}.py
+You MUST write your glue module at: {comp_dir_rel}/{module_name}.py
 
-Create the directory if needed: mkdir -p {comp_dir_rel}/src/
+Create the directory if needed: mkdir -p {comp_dir_rel}/
 
 Children are importable directly by name (they're on PYTHONPATH). For example:
 {chr(10).join(f'  import {cid.replace("-", "_")}' for cid in child_contracts)}
@@ -419,8 +419,8 @@ Do NOT use sys.path manipulation. Just import children by their module name.
 1. Read each child implementation to understand their actual APIs:
 {chr(10).join(f'   - {path}/{cid.replace("-", "_")}.py' for cid, path in child_src_dirs_rel.items())}
 2. Read the parent test file: {test_file_rel}
-3. Write your glue module at: {comp_dir_rel}/src/{module_name}.py
-   - Create {comp_dir_rel}/src/__init__.py if needed
+3. Write your glue module at: {comp_dir_rel}/{module_name}.py
+   - Create {comp_dir_rel}/__init__.py if needed
    - Import from each child module by name (e.g. `import <child_module_name>`)
    - Re-export ALL types and functions that the test file imports
    - Implement each parent function by delegating to appropriate children

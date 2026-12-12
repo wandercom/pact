@@ -16,6 +16,7 @@ from pact.schemas import TestResults
 # Discover only test functions declared by the supplied PHP suite.
 _PHP_RUNNER = """
 $file = realpath($argv[1]);
+foreach (array_slice($argv, 2) as $module) require_once $module;
 require $file;
 $count = 0;
 foreach (get_defined_functions()['user'] as $name) {
@@ -68,11 +69,11 @@ async def _execute_suite(language, suite, work, modules, env, timeout):
         env.update(GO111MODULE="off", GOPROXY="off", GOTOOLCHAIN="local")
         cmd = ["go", "test", "-count=1", "-json", *[p.name for p in modules], suite.name]
     elif language == "ruby":
-        cmd = ["ruby", suite.name]
+        cmd = ["ruby", *[f"-r{p}" for p in modules], suite.name]
     elif language == "php":
-        cmd = ["php", "-d", "zend.assertions=1", "-d", "assert.exception=1", "-r", _PHP_RUNNER, suite.name]
+        cmd = ["php", "-d", "zend.assertions=1", "-d", "assert.exception=1", "-r", _PHP_RUNNER, suite.name, *[str(p) for p in modules]]
     else:
-        cmd = ["node", "--test-reporter=tap", suite.name]
+        cmd = ["node", "--test-reporter=tap", *[f"--import={p.as_uri()}" for p in modules], suite.name]
 
     rc, stdout, stderr = await _run_test_subprocess(cmd, env, str(work), timeout)
     passed = failed = 0
@@ -141,6 +142,8 @@ async def run_native_suite(test_file, impl_dir, language, extra_paths, environme
                 if not result.all_passed:
                     return result
                 del env["PACT_EVENT_LOG"]
+                if trace.is_symlink():
+                    raise ValueError("Emission trace must be a regular file in the suite directory")
                 env["PACT_OBSERVED_KEYS"] = observed_keys(trace.read_text() if trace.is_file() else "")
             return await run(test_file)
     except (OSError, ValueError, TestSubprocessError) as exc:

@@ -47,6 +47,7 @@ import sys
 from pathlib import Path
 
 from pact.config import load_global_config, load_project_config
+from pact.languages import TARGETS
 from pact.lifecycle import format_run_summary
 from pact.project import ProjectManager
 
@@ -101,7 +102,6 @@ def main() -> None:
     p_init = subparsers.add_parser("init", help="Initialize a new project")
     p_init.add_argument("project_dir", help="Project directory path")
     p_init.add_argument("--budget", type=float, default=10.00, help="Budget cap in dollars")
-    from pact.languages import TARGETS
     p_init.add_argument("--language", choices=list(TARGETS), help="Project implementation and test language")
     p_init.add_argument("--spec", default=None, metavar="FILE", help="AI-authored .json/.yaml/.yml build spec")
 
@@ -3114,26 +3114,28 @@ async def cmd_certify(args: argparse.Namespace) -> None:
         cert = project.load_certification()
         if cert is None:
             print("No certification found")
-            return
+            raise SystemExit(1)
 
         valid, issues = verify_certification(cert)
         if not valid:
             print("Certification INVALID:")
             for issue in issues:
                 print(f"  - {issue}")
-            return
+            raise SystemExit(1)
 
         mismatches = verify_artifact_hashes(cert, project)
         if mismatches:
             print("Artifact hash mismatches:")
             for m in mismatches:
                 print(f"  - {m}")
-            return
+            raise SystemExit(1)
 
         print(f"Certification VALID (verdict: {cert.verdict})")
         print(f"  Timestamp: {cert.timestamp}")
         print(f"  Components: {len(cert.components)}")
         print(f"  Summary: {cert.summary}")
+        if cert.verdict != "pass":
+            raise SystemExit(1)
         return
 
     # Full certification run
@@ -3170,6 +3172,8 @@ async def cmd_certify(args: argparse.Namespace) -> None:
             print(f"  Emission tests: {total_e}/{total_et} passed")
 
         print(f"  Saved to: {path}")
+    if cert.verdict != "pass":
+        raise SystemExit(1)
 
 
 def cmd_sentinel(args: argparse.Namespace) -> None:

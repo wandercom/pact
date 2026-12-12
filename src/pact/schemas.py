@@ -816,6 +816,8 @@ class CertificationArtifact(BaseModel):
 
     # Artifact hashes (SHA-256 of file contents)
     tree_hash: str = ""
+    language: str = ""
+    source_hashes: dict[str, str] = {}
     contract_hashes: dict[str, str] = {}       # cid -> sha256
     test_hashes: dict[str, str] = {}           # cid -> sha256 of contract_test_suite.json
     goodhart_hashes: dict[str, str] = {}       # cid -> sha256 of goodhart_test_suite.json

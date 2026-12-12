@@ -9,16 +9,17 @@ class LanguageTarget:
     extension: str
     test_extension: str
     framework: str
+    executable: str
 
 
 TARGETS = {
-    "python": LanguageTarget("Python", ".py", ".py", "pytest"),
-    "typescript": LanguageTarget("TypeScript", ".ts", ".test.ts", "node:test"),
-    "javascript": LanguageTarget("JavaScript", ".js", ".test.js", "node:test"),
-    "php": LanguageTarget("PHP", ".php", ".php", "PHP CLI"),
-    "ruby": LanguageTarget("Ruby", ".rb", ".rb", "Minitest"),
-    "rust": LanguageTarget("Rust", ".rs", ".rs", "rustc --test"),
-    "go": LanguageTarget("Go", ".go", ".go", "go test"),
+    "python": LanguageTarget("Python", ".py", ".py", "pytest", "pytest"),
+    "typescript": LanguageTarget("TypeScript", ".ts", ".test.ts", "node:test", "node"),
+    "javascript": LanguageTarget("JavaScript", ".js", ".test.js", "node:test", "node"),
+    "php": LanguageTarget("PHP", ".php", ".php", "PHP CLI", "php"),
+    "ruby": LanguageTarget("Ruby", ".rb", ".rb", "Minitest", "ruby"),
+    "rust": LanguageTarget("Rust", ".rs", ".rs", "rustc --test", "rustc"),
+    "go": LanguageTarget("Go", ".go", ".go", "go test", "go"),
 }
 
 

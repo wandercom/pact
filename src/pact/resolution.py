@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
 
+from pact.languages import TARGETS
 from pact.schemas import TestResults
 
 logger = logging.getLogger(__name__)
@@ -50,8 +51,9 @@ def _read_source(attempt: ScoredAttempt) -> str:
     if not src.exists():
         return ""
     parts = []
+    extensions = {target.extension for target in TARGETS.values()}
     for f in sorted(src.rglob("*")):
-        if f.is_file() and f.suffix in (".py", ".ts", ".js"):
+        if f.is_file() and f.suffix in extensions:
             try:
                 parts.append(f.read_text())
             except Exception:

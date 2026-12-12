@@ -67,6 +67,7 @@ import yaml
 if TYPE_CHECKING:
     from pact.schemas import ArtifactMetadata
 
+from pact.languages import target_for
 from pact.config import (
     EnvironmentSpec,
     ProjectConfig,
@@ -123,7 +124,33 @@ checklist.json linguist-generated=true
 """
 
 
-from pact.languages import target_for
+def default_sops(language: str) -> str:
+    target = target_for(language)
+    label = "Python 3.12+" if language == "python" else target.name
+    standard = "Type annotations on all public functions" if language == "python" else "Match the public interface contract"
+    return (
+        "# Operating Procedures\n\n"
+        "## Tech Stack\n"
+        f"- Language: {label}\n"
+        f"- Testing: {target.framework}\n\n"
+        "## Standards\n"
+        f"- {standard}\n"
+        "- Prefer composition over inheritance\n\n"
+        "## Verification\n"
+        "- All functions must have at least one test\n"
+        "- Tests must be runnable without external services\n"
+        "- No task is done until its contract tests pass\n\n"
+        "## Preferences\n"
+        "- Prefer stdlib over third-party libraries\n"
+        "- Keep files under 300 lines\n"
+    )
+
+
+def confined_path(root: Path, path: Path) -> Path:
+    """Keep a generated or recorded artifact under its owning project or audit root."""
+    if ".." in path.parts or not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"Artifact path outside {root}: {path}")
+    return path
 
 
 class ProjectManager:
@@ -190,17 +217,17 @@ class ProjectManager:
 
     @property
     def certification_dir(self) -> Path:
-        d = self.audit_root / "certification"
+        d = confined_path(self.audit_root, self.audit_root / "certification")
         d.mkdir(parents=True, exist_ok=True)
         return d
 
     def save_certification(self, cert: CertificationArtifact) -> Path:
-        path = self.certification_dir / "certification.json"
+        path = confined_path(self.audit_root, self.certification_dir / "certification.json")
         path.write_text(cert.model_dump_json(indent=2))
         return path
 
     def load_certification(self) -> CertificationArtifact | None:
-        path = self.certification_dir / "certification.json"
+        path = confined_path(self.audit_root, self.certification_dir / "certification.json")
         if not path.exists():
             return None
         return CertificationArtifact.model_validate_json(path.read_text())
@@ -312,7 +339,7 @@ class ProjectManager:
         If artifacts from a previous session exist, they are archived
         into ``.pact/archive/<slug>/`` before fresh templates are written.
         """
-        target = target_for(language)
+        target_for(language)
         self.project_dir.mkdir(parents=True, exist_ok=True)
 
         # Archive existing artifacts before scaffolding fresh templates
@@ -349,22 +376,7 @@ class ProjectManager:
             "Any relevant context, constraints, or requirements.\n"
         )
 
-        self.sops_path.write_text(
-            "# Operating Procedures\n\n"
-            "## Tech Stack\n"
-            f"- Language: {target.name}\n"
-            f"- Testing: {target.framework}\n\n"
-            "## Standards\n"
-            "- Type annotations on all public functions\n"
-            "- Prefer composition over inheritance\n\n"
-            "## Verification\n"
-            "- All functions must have at least one test\n"
-            "- Tests must be runnable without external services\n"
-            "- No task is done until its contract tests pass\n\n"
-            "## Preferences\n"
-            "- Prefer stdlib over third-party libraries\n"
-            "- Keep files under 300 lines\n"
-        )
+        self.sops_path.write_text(default_sops(language))
 
         config = {
             "budget": budget,
@@ -626,7 +638,7 @@ class ProjectManager:
 
     def contract_dir(self, component_id: str) -> Path:
         """Visible contract directory: contracts/<component_id>/."""
-        d = self._visible_contracts_dir / component_id
+        d = confined_path(self._visible_contracts_dir, self._visible_contracts_dir / component_id)
         d.mkdir(parents=True, exist_ok=True)
         return d
 
@@ -636,19 +648,23 @@ class ProjectManager:
         d.mkdir(parents=True, exist_ok=True)
         return d
 
+    def interface_path(self, component_id: str) -> Path:
+        ext = target_for(self.language).extension
+        return confined_path(self.audit_root, self._visible_contracts_dir / component_id / f"interface{ext}")
+
     def save_contract(self, contract: ComponentContract) -> Path:
         d = self.contract_dir(contract.component_id)
-        path = d / "interface.json"
+        path = confined_path(self.audit_root, d / "interface.json")
         path.write_text(contract.model_dump_json(indent=2))
         from pact.interface_stub import render_target_stub
         language = self.language
-        stub_path = d / f"interface{target_for(language).extension}"
+        stub_path = self.interface_path(contract.component_id)
         stub_path.write_text(render_target_stub(contract, language))
         # History alongside contract
-        history = d / "history"
+        history = confined_path(self.audit_root, d / "history")
         history.mkdir(exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        (history / f"{ts}.json").write_text(contract.model_dump_json(indent=2))
+        confined_path(history, history / f"{ts}.json").write_text(contract.model_dump_json(indent=2))
         return path
 
     def load_contract(self, component_id: str) -> ComponentContract | None:
@@ -674,17 +690,22 @@ class ProjectManager:
 
     # ── Test Suites ────────────────────────────────────────────────
 
+    def _check_suite_target(self, suite: ContractTestSuite) -> None:
+        if suite.test_language != self.language:
+            raise ValueError(f"{suite.component_id}: expected {self.language} suite, found {suite.test_language}")
+
     def save_test_suite(self, suite: ContractTestSuite) -> Path:
-        visible_test_dir = self._visible_tests_dir / suite.component_id
+        self._check_suite_target(suite)
+        visible_test_dir = confined_path(self.audit_root, self._visible_tests_dir / suite.component_id)
         visible_test_dir.mkdir(parents=True, exist_ok=True)
         # JSON metadata alongside test code
-        json_path = visible_test_dir / "contract_test_suite.json"
+        json_path = confined_path(self.audit_root, visible_test_dir / "contract_test_suite.json")
         json_path.write_text(suite.model_dump_json(indent=2))
         # Test code
         if suite.generated_code:
             test_ext = target_for(self.language).test_extension
             test_filename = f"contract_test{test_ext}"
-            code_path = visible_test_dir / test_filename
+            code_path = confined_path(self.audit_root, visible_test_dir / test_filename)
             code_path.write_text(suite.generated_code)
         return json_path
 
@@ -716,13 +737,14 @@ class ProjectManager:
     # ── Goodhart (Hidden) Test Suites ─────────────────────────────
 
     def save_goodhart_suite(self, suite: ContractTestSuite) -> Path:
-        d = self._visible_tests_dir / suite.component_id / "goodhart"
+        self._check_suite_target(suite)
+        d = confined_path(self.audit_root, self._visible_tests_dir / suite.component_id / "goodhart")
         d.mkdir(parents=True, exist_ok=True)
-        json_path = d / "goodhart_test_suite.json"
+        json_path = confined_path(self.audit_root, d / "goodhart_test_suite.json")
         json_path.write_text(suite.model_dump_json(indent=2))
         if suite.generated_code:
             test_ext = target_for(self.language).test_extension
-            code_path = d / f"goodhart_test{test_ext}"
+            code_path = confined_path(self.audit_root, d / f"goodhart_test{test_ext}")
             code_path.write_text(suite.generated_code)
         return json_path
 
@@ -751,10 +773,10 @@ class ProjectManager:
 
     def save_emission_test(self, component_id: str, code: str) -> Path:
         """Save a generated emission compliance test for a component."""
-        d = self._visible_tests_dir / component_id
+        d = confined_path(self.audit_root, self._visible_tests_dir / component_id)
         d.mkdir(parents=True, exist_ok=True)
         test_ext = target_for(self.language).test_extension
-        path = d / f"emission_test{test_ext}"
+        path = confined_path(self.audit_root, d / f"emission_test{test_ext}")
         path.write_text(code)
         return path
 
@@ -786,7 +808,7 @@ class ProjectManager:
 
     def impl_src_dir(self, component_id: str) -> Path:
         """Visible implementation source: src/<component_id>/."""
-        d = self._visible_src_dir / component_id
+        d = confined_path(self.project_dir, self._visible_src_dir / component_id)
         d.mkdir(parents=True, exist_ok=True)
         return d
 
@@ -940,7 +962,7 @@ class ProjectManager:
 
     def composition_dir(self, parent_id: str) -> Path:
         """Visible composition source: src/<parent_id>/."""
-        d = self._visible_src_dir / parent_id
+        d = confined_path(self.project_dir, self._visible_src_dir / parent_id)
         d.mkdir(parents=True, exist_ok=True)
         return d
 

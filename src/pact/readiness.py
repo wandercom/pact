@@ -25,6 +25,9 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 
+from pact.languages import validate_language
+
+
 class ReadinessLevel(StrEnum):
     """Degree of rigor required for a readiness dimension."""
 
@@ -33,9 +36,6 @@ class ReadinessLevel(StrEnum):
     STANDARD = "standard"
     STRICT = "strict"
     REGULATED = "regulated"
-
-
-from pact.languages import validate_language
 
 
 class BuildSpecError(ValueError):
@@ -354,6 +354,7 @@ def apply_build_spec(
         raw_config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
         if not isinstance(raw_config, dict):
             raise BuildSpecError(f"Unable to prepare build spec application for {project_dir}: pact.yaml must be a mapping.")
+        old_language = raw_config.get("language", "python")
         raw_config.update(spec.config)
         raw_config["readiness"] = spec.readiness.model_dump(mode="json")
         destination_content = (
@@ -372,6 +373,11 @@ def apply_build_spec(
         updates[project_dir / "task.md"] = spec.task
     if spec.sops:
         updates[project_dir / "sops.md"] = spec.sops
+    elif "language" in spec.config and old_language != spec.config["language"]:
+        from pact.project import default_sops
+        sops_path = project_dir / "sops.md"
+        if not sops_path.exists() or sops_path.read_text() == default_sops(old_language):
+            updates[sops_path] = default_sops(spec.config["language"])
 
     previous_contents: dict[Path, str | None] = {}
     written: list[Path] = []

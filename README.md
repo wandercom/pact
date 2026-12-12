@@ -73,6 +73,61 @@ tests, then pauses for the active Claude or Codex agent to implement. Use
 `pact run my-project --implement` when Pact should also own implementation and
 integration.
 
+### Project language
+
+Select a target when creating the project. Python is the default. A build spec
+can set `config.language` through `pact init --spec` or `pact spec apply`.
+The interactive `pact wizard` language question and the top-level `language` in
+`pact wizard DIR --config FILE` accept the same names.
+
+```bash
+pact init wordcount --language go
+# Describe the calculation in wordcount/task.md.
+pact run wordcount
+# After planning, use the component ID reported by pact components.
+pact components wordcount
+pact handoff wordcount root
+# Implement the handoff, or let Pact implement with pact run wordcount --implement.
+pact test wordcount root
+pact certify wordcount
+```
+
+| Target | Component module for ID `counter` | Visible suite | Toolchain for generated suites |
+| --- | --- | --- | --- |
+| `python` | `counter.py` | `contract_test.py` | Python 3.12+ with pytest in Pact's configured interpreter |
+| `typescript` | `counter.ts` | `contract_test.test.ts` | Node with built-in TypeScript stripping (22.18+), `node:test` and named ESM exports |
+| `javascript` | `counter.js` | `contract_test.test.js` | Node 22.18+, `node:test` and named ESM exports |
+| `php` | `counter.php` | `contract_test.php` | PHP CLI 8+, `test_*` functions with assertions enabled |
+| `ruby` | `counter.rb` | `contract_test.rb` | Ruby with Minitest, `Minitest::Test` and `test_*` methods |
+| `rust` | `counter.rs` | `contract_test.rs` | Rust 2021 toolchain, `rustc --test` and `#[test]` functions |
+| `go` | `counter.go` | `contract_test.go` | Go 1.18+, `go test`, package `pactcomponent` |
+
+Interface stubs live under `contracts/<id>/interface.<ext>`. Implementations
+and parent glue live under `src/<id>/`. Module filenames replace hyphens in
+the component ID with underscores. Visible and emission suites live under
+`tests/<id>/`. Hidden suites live under `tests/<id>/goodhart/`.
+
+For new non-Python suites, Pact stages the selected component's top-level
+native source files and its child modules beside one selected test file in a
+temporary directory. Use distinct module filenames across composed components.
+Node and Ruby tests import sibling modules. PHP suites use `require_once`.
+Rust tests import `crate::counter`. Go tests call functions in the same
+package. These runners use the standard toolchain and standard library. An
+existing Vitest suite needs its dependencies installed in its project.
+
+For native emission checks, Pact reruns the visible suite with a fresh
+`PACT_EVENT_LOG`. When this variable is set, each public function appends
+JSON lines with a literal `pact_key` of the form `PACT:counter:add` and an
+`event` of `invoked` followed by `completed` or `error`. Pact runs the
+generated emission suite against those observations. Python retains its
+event-handler interface.
+
+`pact test` exits unsuccessfully if the executable is missing or no native
+tests pass. Certification checks every component's visible, hidden and emission
+suites, records the project language and hashes the native source. Use
+`pact certify DIR --verify-only` to compare the recorded evidence to the files
+on disk.
+
 **v1 migration:** `pact run` no longer implements by default. Existing
 automation that expects a full build must add `--implement`.
 

@@ -717,6 +717,7 @@ class Scheduler:
                 agent, self.project, sops=sops,
                 max_plan_revisions=self.global_config.max_plan_revisions,
                 build_mode=self.build_mode.value,
+                language=self.project_config.language,
                 processing_register=state.processing_register,
                 package_namespace=self.project_config.package_namespace,
             )
@@ -1431,11 +1432,9 @@ class Scheduler:
                 continue
 
             test_suite = test_suites.get(cid)
-            if not test_suite or not test_suite.generated_code:
-                continue
-
             test_file = self.project.test_code_path(cid)
-            if not test_file.exists():
+            if not test_suite or test_suite.test_language != language or not test_file.is_file():
+                regression_failures.append(f"{cid}: missing or mismatched {language} contract suite")
                 continue
 
             # Determine src_dir: leaf -> impl_src_dir, non-leaf -> composition_dir
@@ -1497,7 +1496,7 @@ class Scheduler:
                 src_dir = self.project.composition_dir(cid)
             else:
                 src_dir = self.project.impl_src_dir(cid)
-            missing = validate_and_fix_exports(src_dir, contract)
+            missing = validate_and_fix_exports(src_dir, contract, language=language)
             for name in missing:
                 warnings.append(f"[export] {cid}: missing export '{name}'")
 
@@ -1626,11 +1625,9 @@ class Scheduler:
                 continue
 
             goodhart_suite = self.project.load_goodhart_suite(cid)
-            if not goodhart_suite or not goodhart_suite.generated_code:
-                continue
-
             test_file = self.project.goodhart_test_code_path(cid)
-            if not test_file.exists():
+            if not goodhart_suite or goodhart_suite.test_language != language or not test_file.is_file():
+                goodhart_failures[cid] = TestResults(errors=1)
                 continue
 
             # Determine src_dir
@@ -1658,6 +1655,7 @@ class Scheduler:
                     )
             except Exception as e:
                 logger.warning("Goodhart test error for %s: %s", cid, e)
+                goodhart_failures[cid] = TestResults(errors=1)
 
         return goodhart_failures
 

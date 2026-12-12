@@ -554,6 +554,7 @@ async def decompose_and_contract(
     build_mode: str = "auto",
     processing_register: str = "",
     package_namespace: str = "",
+    language: str | None = None,
 ) -> GateResult:
     """Run the full decomposition -> contract -> test -> validate pipeline.
 
@@ -562,6 +563,8 @@ async def decompose_and_contract(
     Returns:
         GateResult from contract validation.
     """
+    if language is not None and language != project.language:
+        raise ValueError(f"Expected project language {project.language}, received {language}")
     language = project.language
     task = project.load_task()
     sops = f"Project target: {language}. Use native {language} public APIs.\n{sops}"
@@ -634,11 +637,6 @@ async def decompose_and_contract(
     test_suites: dict[str, ContractTestSuite] = project.load_all_test_suites()
 
     for component_id in order:
-        # Skip if contract and tests already exist
-        if component_id in contracts and component_id in test_suites:
-            logger.info("Skipping %s — contract and tests already exist", component_id)
-            continue
-
         node = decomp_tree.nodes[component_id]
 
         # Gather dependency contracts
@@ -707,10 +705,13 @@ async def decompose_and_contract(
             node.contract = contract
         else:
             contract = contracts[component_id]
+            if not project.interface_path(component_id).is_file():
+                project.save_contract(contract)
             logger.info("Skipping contract for %s — already exists", component_id)
 
         # Author tests (skip if already exist)
-        if component_id not in test_suites:
+        suite = test_suites.get(component_id)
+        if suite is None or suite.test_language != language or suite.contract_version != contract.version:
             suite, test_research, test_plan = await author_tests(
                 agent, contract,
                 dependency_contracts=dep_contracts,
@@ -726,31 +727,24 @@ async def decompose_and_contract(
                 f"{component_id}: {len(suite.test_cases)} cases",
             )
 
-            # Generate Goodhart (hidden) tests — skip if already exist
-            if not project.load_goodhart_suite(component_id):
-                goodhart_suite = await author_goodhart_tests(
-                    agent, contract, suite,
-                    dependency_contracts=dep_contracts,
-                    language=language,
-                    package_namespace=package_namespace,
-                )
-                project.save_goodhart_suite(goodhart_suite)
-                project.append_audit(
-                    "goodhart_tests",
-                    f"{component_id}: {len(goodhart_suite.test_cases)} hidden cases",
-                )
+        elif not project.test_code_path(component_id).is_file():
+            project.save_test_suite(suite)
 
-            # Generate emission compliance test (mechanical, no LLM)
-            emission_code = generate_emission_compliance_test(
-                contract, language=language,
+        hidden = project.load_goodhart_suite(component_id)
+        if hidden is None or hidden.test_language != language or hidden.contract_version != contract.version:
+            hidden = await author_goodhart_tests(
+                agent, contract, suite, dependency_contracts=dep_contracts,
+                language=language, package_namespace=package_namespace,
             )
+            project.save_goodhart_suite(hidden)
+            project.append_audit("goodhart_tests", f"{component_id}: {len(hidden.test_cases)} hidden cases")
+        elif not project.goodhart_test_code_path(component_id).is_file():
+            project.save_goodhart_suite(hidden)
+
+        if not project.emission_test_path(component_id).is_file():
+            emission_code = generate_emission_compliance_test(contract, language=language)
             project.save_emission_test(component_id, emission_code)
-            project.append_audit(
-                "emission_tests",
-                f"{component_id}: emission compliance test generated",
-            )
-        else:
-            logger.info("Skipping tests for %s — already exist", component_id)
+            project.append_audit("emission_tests", f"{component_id}: emission compliance test generated")
 
         # Save tree incrementally after each component — prevents state loss
         # if the phase is interrupted (timeout, crash, rate limit).
