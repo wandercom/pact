@@ -492,7 +492,10 @@ class TestRenderStubTsAsync:
                 ),
                 FunctionContract(
                     name="fetch_number", description="Fetch a number",
-                    inputs=[FieldSpec(name="key", type_ref="str")],
+                    inputs=[
+                        FieldSpec(name="offset", type_ref="int", required=False),
+                        FieldSpec(name="key", type_ref="str", required=True),
+                    ],
                     output_type="int", is_async=True,
                 ),
             ],
@@ -501,11 +504,14 @@ class TestRenderStubTsAsync:
         (tmp_path / "consumer.ts").write_text(
             'import { fetch_number, parse } from "./interface";\n'
             'const immediate: number = parse("7");\n'
-            'const pending: Promise<number> = fetch_number("seven");\n'
+            'const pending: Promise<number> = fetch_number(undefined, "seven");\n'
             '// @ts-expect-error A synchronous result cannot be used as a promise.\n'
             'const wrongPromise: Promise<number> = parse("7");\n'
             '// @ts-expect-error An asynchronous result must be awaited first.\n'
-            'const wrongNumber: number = fetch_number("seven");\n'
+            'const wrongNumber: number = fetch_number(undefined, "seven");\n'
+            'fetch_number(2, "seven");\n'
+            '// @ts-expect-error The key is required even when an offset is supplied.\n'
+            'fetch_number(2);\n'
             '// @ts-expect-error The parser accepts text.\n'
             'parse(7);\n'
         )
