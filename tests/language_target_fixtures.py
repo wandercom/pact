@@ -14,10 +14,12 @@ TEMPLATES = Path(__file__).with_name("fixtures") / "pact_language_targets"
 
 def render(kind, target, component):
     extension = EXTENSIONS[target]
-    if kind == "suite" and target == "typescript":
-        extension = "js"  # Both Vitest suites use the same valid module syntax.
-    template = (TEMPLATES / f"{kind}.{extension}.in").read_text(encoding="utf-8")
-    return template.replace("COMPONENT_ID", component).replace("MODULE_NAME", component.replace("-", "_"))
+    # The two Node suites share their three assertions and import the actual native extension.
+    template_ext = "js" if kind == "suite" and target == "typescript" else extension
+    template = (TEMPLATES / f"{kind}.{template_ext}.in").read_text(encoding="utf-8")
+    return (template.replace("COMPONENT_ID", component)
+            .replace("MODULE_NAME", component.replace("-", "_"))
+            .replace("MODULE_EXT", extension))
 
 
 def requested_target(request):

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -152,6 +153,43 @@ def require_success(result):
     assert result.returncode == 0, result.stdout
 
 
+def visible_counts(result):
+    # The component CLI reports the passed/total pair. Tie that pair to its
+    # passed label so that an unrelated fraction cannot stand in for native work.
+    for line in result.stdout.splitlines():
+        if "pass" in line.lower():
+            match = re.search(r"\b(\d+)\s*/\s*(\d+)\b", line)
+            if match:
+                return tuple(map(int, match.groups()))
+    pytest.fail(f"No passed/total result for the selected component:\n{result.stdout}")
+
+
+def run_visible_control(pact, project, component):
+    result = pact("test", project, component)
+    require_success(result)
+    assert visible_counts(result) == (3, 3), result.stdout
+
+
+def run_bursts(pact, project, mode, ready, *, implementation_response="correct"):
+    """Advance the scheduler synchronously and keep the sequence for failure diagnostics."""
+    history = []
+    approved_interview = False
+    for _ in range(32):
+        result = pact("run", project, "--once", mode, model_project=project,
+                      implementation_response=implementation_response)
+        history.append(result.stdout)
+        if result.returncode != 0 or ready():
+            return result
+        progress = result.stdout.casefold()
+        if "paused" in progress and "interview" in progress and "pact approve" in progress:
+            assert not approved_interview, f"Interview remained paused after approval:\n{result.stdout}"
+            require_success(pact("approve", project))
+            approved_interview = True
+        elif len(history) > 1 and history[-1] == history[-2] and "paused" in progress:
+            pytest.fail(f"{mode} remained paused before reaching its public output:\n{result.stdout}")
+    pytest.fail(f"{mode} exhausted 32 scheduler bursts:\n" + "\n".join(history))
+
+
 def plan_calculation(pact, tmp_path, target):
     project = tmp_path / "calculation"
     spec = tmp_path / "build.yaml"
@@ -159,13 +197,13 @@ def plan_calculation(pact, tmp_path, target):
     require_success(pact("init", project, "--spec", spec))
     target = target or "python"
     assert effective_language(project) == target
-    plan = pact("run", project, "--once", "--plan-only", model_project=project)
-    require_success(plan)
     contracts = project / "contracts"
-    if not list(contracts.glob("*/interface.json")):
-        require_success(pact("approve", project))
-        plan = pact("run", project, "--once", "--plan-only", model_project=project)
-        require_success(plan)
+    def has_planned_suite():
+        return any((project / "tests" / artifact.parent.name / "contract_test_suite.json").is_file()
+                   for artifact in contracts.glob("*/interface.json"))
+
+    plan = run_bursts(pact, project, "--plan-only", has_planned_suite)
+    require_success(plan)
 
     interfaces = list(contracts.glob("*/interface.json"))
     assert len(interfaces) == 1, f"Expected a contract for the single calculation. {plan.stdout}"
@@ -197,10 +235,10 @@ def implement_calculation(pact, tmp_path, target):
                   "typescript": "node", "javascript": "node"}.get(target)
     if executable and not shutil.which(executable):
         pytest.skip(f"{executable} unavailable for {target} execution; planning completed")
-    result = pact("run", project, "--once", "--implement", model_project=project)
-    require_success(result)
     module = component.replace("-", "_")
     implementation = project / "src" / component / f"{module}.{EXTENSIONS[target]}"
+    result = run_bursts(pact, project, "--implement", implementation.is_file)
+    require_success(result)
     assert implementation.is_file(), result.stdout
     return project, component, implementation
 
@@ -215,15 +253,17 @@ def test_calculation_plan_implementation_and_handoff(pact, tmp_path, target):
     correct = implementation.read_bytes()
     assert correct.count(b"* 2") == 1, "Cannot apply the declared arithmetic mutation to the fixture"
     run_tests = ("test", project, component)
-    require_success(pact(*run_tests))
-    require_success(pact("certify", project))
+    run_visible_control(pact, project, component)
 
     implementation.write_bytes(correct.replace(b"* 2", b"* 2 + 1"))
     rejected = pact(*run_tests)
     assert rejected.returncode != 0, rejected.stdout
+    passed, total = visible_counts(rejected)
+    assert 0 <= passed < total, rejected.stdout
     assert before == visible_tests(directory, extension)
     implementation.write_bytes(correct)
-    require_success(pact(*run_tests))
+    run_visible_control(pact, project, component)
+    require_success(pact("certify", project, "--json"))
 
 
 def test_missing_ruby_runtime_fails_validation(pact, tmp_path):
@@ -277,8 +317,7 @@ def test_implementation_rejects_a_bad_model_delivery(pact, tmp_path, response):
     project, _ = plan_calculation(pact, tmp_path, "go")
     if not shutil.which("go"):
         pytest.skip("Go unavailable for native integration check")
-    run = pact("run", project, "--once", "--implement", model_project=project,
-               implementation_response=response)
+    run = run_bursts(pact, project, "--implement", lambda: False, implementation_response=response)
     requests = (tmp_path / "provider-events.jsonl").read_text(encoding="utf-8").splitlines()
     assert any(json.loads(item).get("delivery") == response for item in requests), run.stdout
     assert run.returncode != 0, run.stdout

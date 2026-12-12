@@ -1,6 +1,7 @@
-import { expect, test } from "vitest";
-import { twice } from "./MODULE_NAME";
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { twice } from "./MODULE_NAME.MODULE_EXT";
 
-test("negative", () => expect(twice(-3)).toBe(-6));
-test("zero", () => expect(twice(0)).toBe(0));
-test("positive", () => expect(twice(7)).toBe(14));
+test("negative", () => assert.equal(twice(-3), -6));
+test("zero", () => assert.equal(twice(0), 0));
+test("positive", () => assert.equal(twice(7), 14));
