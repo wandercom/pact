@@ -42,7 +42,7 @@ def decomposition():
     }
 
 
-def requested_component(prompt):
+def requested_component(prompt, *, suite=False):
     """Identify the requested component at the model boundary, including JSON contracts."""
     labels = {label.casefold(): component for component in (PARENT, CHILD)
               for label in (component.id, component.name, component.module)}
@@ -50,6 +50,17 @@ def requested_component(prompt):
 
     def identify(text, prefix=r"\b"):
         return {labels[label.casefold()] for label in re.findall(prefix + rf"({names})\b", text, re.I)}
+
+    if suite:
+        subject = re.search(r"""\bContractTestSuite\s+for\s+[`'"]?([\w-]+)""", prompt, re.I)
+        if subject:
+            name = subject.group(1).casefold()
+            if name not in labels:
+                raise ValueError(f"Unknown requested suite subject: {name}")
+            return labels[name]
+        imports = identify(prompt, r"""\brequire_relative\s+['"](?:\./)?""")
+        if len(imports) == 1:
+            return imports.pop()
 
     targets, components = set(), set()
     for section in re.split(r"(?m)^[ \t]*#{1,6}[ \t]+", prompt)[1:]:

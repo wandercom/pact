@@ -45,7 +45,7 @@ def composition_payload(description, request, project):
                            "inputs": [{"name": "n", "type_ref": "int"}], "output_type": "int"}],
         }
     if "generated_code" in fields and "test_cases" in fields:
-        part = composition.requested_component(request)
+        part = composition.requested_component(request, suite=True)
         interface = project / "contracts" / part.id / "interface.json"
         contract = json.loads(interface.read_text(encoding="utf-8"))
         target = requested_target(request)
