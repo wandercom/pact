@@ -559,7 +559,9 @@ def main() -> None:
     elif args.command == "components":
         cmd_components(args)
     elif args.command == "build":
-        asyncio.run(cmd_build(args))
+        status = asyncio.run(cmd_build(args))
+        if status:
+            raise SystemExit(status)
     elif args.command == "tree":
         cmd_tree(args)
     elif args.command == "cost":
@@ -1775,7 +1777,7 @@ def cmd_components(args: argparse.Namespace) -> None:
                 print(f"  {c['id']}: {c['attempts']} attempt(s) on record")
 
 
-async def cmd_build(args: argparse.Namespace) -> None:
+async def cmd_build(args: argparse.Namespace) -> int:
     """Rebuild a specific component."""
     from pact.budget import BudgetTracker
     from pact.scheduler import Scheduler
@@ -1786,12 +1788,12 @@ async def cmd_build(args: argparse.Namespace) -> None:
 
     if not project.has_state():
         print("No active run. Use 'pact run' or 'pact daemon' first.")
-        raise SystemExit(1)
+        return 1
 
     tree = project.load_tree()
     if not tree:
         print("No decomposition tree found.")
-        raise SystemExit(1)
+        return 1
 
     node = tree.nodes.get(args.component_id)
     if not node:
@@ -1799,7 +1801,7 @@ async def cmd_build(args: argparse.Namespace) -> None:
         print("Available components:")
         for n in tree.nodes.values():
             print(f"  {n.component_id}: {n.name}")
-        raise SystemExit(1)
+        return 1
 
     if getattr(args, "plan_only", False):
         contracts = project.load_all_contracts()
@@ -1818,7 +1820,7 @@ async def cmd_build(args: argparse.Namespace) -> None:
         else:
             print("  Mode: sequential")
         print("\nRun without --plan-only to build.")
-        return
+        return 0
 
     budget = BudgetTracker(
         per_project_cap=project_config.budget or global_config.default_budget,
@@ -1843,12 +1845,14 @@ async def cmd_build(args: argparse.Namespace) -> None:
     updated_node = updated_tree.nodes.get(args.component_id) if updated_tree else None
     result = updated_node.test_results if updated_node else None
     if result is None:
-        raise SystemExit(f"Build failed: {state.pause_reason or 'no component test results'}")
+        print(f"Build failed: {state.pause_reason or 'no component test results'}", file=sys.stderr)
+        return 1
     if not result.all_passed:
         print(f"FAILED: {result.passed}/{result.total} tests passed, "
               f"{result.failed} failed, {result.errors} errors")
-        raise SystemExit(1)
+        return 1
     print(f"SUCCESS: {result.passed}/{result.total} tests passed")
+    return 0
 
 
 def cmd_tree(args: argparse.Namespace) -> None:
