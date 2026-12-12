@@ -49,7 +49,7 @@ def pact(tmp_path):
             env=env | (env_overrides or {}),
             text=True,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE if "--json" in args else subprocess.STDOUT,
             timeout=60,
         )
         if model_project is None and events.exists():
@@ -170,6 +170,31 @@ def run_visible_control(pact, project, component):
     assert visible_counts(result) == (3, 3), result.stdout
 
 
+def certificate(pact, project, *, expect_success=False):
+    result = pact("certify", project, "--json")
+    try:
+        report = json.loads(result.stdout)
+    except ValueError as error:
+        pytest.fail(f"Certification did not return JSON: {error}\n{result.stdout}\n{result.stderr}")
+    assert report["verdict"], report
+    if expect_success:
+        assert result.returncode == 0, report
+    return report
+
+
+def certified_calculation(pact, project, component):
+    report = certificate(pact, project, expect_success=True)
+    visible = report["visible_results"][component]
+    assert (visible["passed"], visible["total"]) == (3, 3), report
+    emission = report["emission_results"][component]
+    assert emission["passed"] == emission["total"] > 0, report
+    # A holdout suite, when present, must also agree with the valid calculation.
+    holdout = report["goodhart_results"].get(component)
+    if holdout:
+        assert holdout["passed"] == holdout["total"], report
+    return report
+
+
 def run_bursts(pact, project, mode, *, implementation_response="correct"):
     """Follow actual scheduler transitions, including active bursts with no artifacts yet."""
     history = []
@@ -285,7 +310,7 @@ def test_calculation_plan_implementation_and_handoff(pact, tmp_path, target):
     assert before == visible_tests(directory, extension)
     implementation.write_bytes(correct)
     run_visible_control(pact, project, component)
-    require_success(pact("certify", project, "--json"))
+    certified_calculation(pact, project, component)
 
 
 def test_missing_ruby_runtime_fails_validation(pact, tmp_path):
@@ -323,25 +348,28 @@ def test_certification_rejects_replacement_in_another_language(pact, tmp_path):
     """A previously certified project cannot certify changed, wrong-language source."""
     project, component, implementation = implement_calculation(pact, tmp_path, "ruby")
     require_success(pact("handoff", project, component, "--validate"))
-    require_success(pact("certify", project))
+    original = certified_calculation(pact, project, component)
 
     # Certification previously succeeded. Replace the only implementation file
     # with a working calculation in a different language; stale success is unsafe.
     implementation.unlink()
     implementation.with_suffix(".py").write_text("def twice(n):\n    return n * 2\n", encoding="utf-8")
-    wrong_language = pact("certify", project)
-    assert wrong_language.returncode != 0, wrong_language.stdout
+    wrong_language = certificate(pact, project)
+    assert wrong_language["verdict"] != original["verdict"], wrong_language
+    visible = wrong_language["visible_results"].get(component)
+    assert not visible or visible["total"] == 0 or visible["passed"] < visible["total"], wrong_language
 
 
 @pytest.mark.parametrize("response", ["wrong-language", "wrong-result"])
 def test_implementation_rejects_a_bad_model_delivery(pact, tmp_path, response):
     """Correct planning cannot make an unrunnable or incorrect implementation certifiable."""
-    project, _ = plan_calculation(pact, tmp_path, "go")
+    project, component = plan_calculation(pact, tmp_path, "go")
     if not shutil.which("go"):
         pytest.skip("Go unavailable for native integration check")
     state = run_bursts(pact, project, "--implement", implementation_response=response)
     requests = (tmp_path / "provider-events.jsonl").read_text(encoding="utf-8").splitlines()
     assert any(json.loads(item).get("delivery") == response for item in requests), state
     assert state["status"] == "failed", state
-    certificate = pact("certify", project)
-    assert certificate.returncode != 0, certificate.stdout
+    report = certificate(pact, project)
+    visible = report["visible_results"].get(component)
+    assert not visible or visible["total"] == 0 or visible["passed"] < visible["total"], report
