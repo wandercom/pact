@@ -77,6 +77,9 @@ async def author_contract(
     Returns:
         Tuple of (contract, research_report, plan_evaluation).
     """
+    from pact.languages import validate_language
+    validate_language(language)
+    sops = f"Project target: {language}.\n{sops}"
     # Build context
     dep_summary = ""
     if dependency_contracts:

@@ -638,7 +638,7 @@ class ProjectManager:
 
     def contract_dir(self, component_id: str) -> Path:
         """Visible contract directory: contracts/<component_id>/."""
-        d = confined_path(self._visible_contracts_dir, self._visible_contracts_dir / component_id)
+        d = confined_path(self.audit_root, self._visible_contracts_dir / component_id)
         d.mkdir(parents=True, exist_ok=True)
         return d
 
@@ -841,13 +841,13 @@ class ProjectManager:
 
     def attempt_dir(self, component_id: str, attempt_id: str) -> Path:
         """Directory for a competitive attempt."""
-        d = self._impl_dir / component_id / "attempts" / attempt_id
+        d = confined_path(self.project_dir, self._impl_dir / component_id / "attempts" / attempt_id)
         d.mkdir(parents=True, exist_ok=True)
         return d
 
     def attempt_src_dir(self, component_id: str, attempt_id: str) -> Path:
         """Source directory within a competitive attempt."""
-        d = self.attempt_dir(component_id, attempt_id) / "src"
+        d = confined_path(self.project_dir, self.attempt_dir(component_id, attempt_id) / "src")
         d.mkdir(exist_ok=True)
         return d
 

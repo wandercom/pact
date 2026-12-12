@@ -661,7 +661,10 @@ def cmd_wizard(args: argparse.Namespace) -> None:
     project_dir = args.project_dir
 
     if args.config:
-        config = load_wizard_config_from_file(Path(args.config))
+        try:
+            config = load_wizard_config_from_file(Path(args.config))
+        except ValueError as exc:
+            raise SystemExit(f"Invalid wizard config {args.config}: {exc}") from exc
     else:
         questions = build_wizard_questions()
         print("Pact Project Wizard")
@@ -3141,7 +3144,8 @@ async def cmd_certify(args: argparse.Namespace) -> None:
     # Full certification run
     from pact.certification import certify
 
-    print("Running certification...")
+    if not getattr(args, "json_output", False):
+        print("Running certification...")
     cert = await certify(project)
 
     # Save

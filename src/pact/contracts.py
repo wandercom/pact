@@ -352,8 +352,10 @@ def validate_test_suite(suite: ContractTestSuite) -> list[str]:
         errors.append("Test suite missing component_id")
     if not suite.test_cases:
         errors.append(f"Test suite for '{suite.component_id}' has no test cases")
-    if suite.generated_code:
-        # Only validate Python syntax; TypeScript is validated by the TS compiler
+    if not suite.generated_code.strip():
+        errors.append(f"Test suite for '{suite.component_id}' has no executable code")
+    else:
+        # Native toolchains validate other targets when running their suites.
         if getattr(suite, "test_language", "python") == "python":
             try:
                 ast.parse(suite.generated_code)

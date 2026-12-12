@@ -13,7 +13,7 @@ Two independent levers:
 
 from __future__ import annotations
 
-from pact.languages import module_filename
+from pact.languages import module_filename, target_for
 
 import asyncio
 import logging
@@ -29,13 +29,14 @@ from pact.agents.code_author import author_code
 from pact.backends.agent_runtime import provider_for_backend, session_id_for_project
 from pact.boundary_register import load_register_entries
 from pact.interface_stub import get_required_exports
-from pact.project import ProjectManager
+from pact.project import ProjectManager, confined_path
 from pact.resolution import ScoredAttempt, format_resolution_summary, select_winner
 from pact.schemas import (
     ComponentContract,
     ContractTestSuite,
     DecompositionTree,
     TestResults,
+    TestFailure,
 )
 from pact.test_harness import run_contract_tests
 
@@ -198,6 +199,19 @@ def _sanitize_filename(filename: str) -> str:
     if not path.name or path.is_absolute() or ".." in path.parts:
         raise ValueError(f"Invalid implementation filename: {filename!r}")
     return name
+
+
+def _write_implementation(src_dir: Path, files: dict[str, str], language: str) -> None:
+    target = target_for(language)
+    paths = {
+        confined_path(src_dir, src_dir / _sanitize_filename(name)): content
+        for name, content in files.items()
+    }
+    if not any(path.suffix == target.extension and content.strip() for path, content in paths.items()):
+        raise ValueError(f"Author returned no {target.extension} implementation for {target.name}")
+    for path, content in paths.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
 
 
 def _find_defined_names(source: str) -> set[str]:
@@ -645,12 +659,14 @@ async def implement_component(
         # Save implementation files
         src_dir = project.impl_src_dir(component_id)
         last_source = dict(result.files)  # Save for patch mode on next attempt
-        for filename, content in result.files.items():
-            filepath = src_dir / _sanitize_filename(filename)
-            if not filepath.resolve().is_relative_to(src_dir.resolve()):
-                raise ValueError(f"Implementation file outside component directory: {filename}")
-            filepath.parent.mkdir(parents=True, exist_ok=True)
-            filepath.write_text(content)
+        try:
+            _write_implementation(src_dir, result.files, language)
+        except ValueError as exc:
+            prior_failures.append(str(exc))
+            last_test_results = TestResults(errors=1, failure_details=[
+                TestFailure(test_id="implementation", error_message=str(exc)),
+            ])
+            continue
 
         # Pydantic v1→v2 mechanical fixes (Python only, before running tests)
         if language == "python":
@@ -743,7 +759,7 @@ async def implement_component(
     logger.error(
         "Component %s failed after %d attempts", component_id, max_attempts,
     )
-    return test_results
+    return last_test_results or TestResults(errors=1)
 
 
 async def implement_component_iterative(
@@ -1136,12 +1152,14 @@ async def _run_one_competitor(
 
         # Save to attempt directory (not main src)
         src_dir = project.attempt_src_dir(component_id, attempt_id)
-        for filename, content in result.files.items():
-            filepath = src_dir / _sanitize_filename(filename)
-            if not filepath.resolve().is_relative_to(src_dir.resolve()):
-                raise ValueError(f"Implementation file outside component directory: {filename}")
-            filepath.parent.mkdir(parents=True, exist_ok=True)
-            filepath.write_text(content)
+        try:
+            _write_implementation(src_dir, result.files, language)
+        except ValueError as exc:
+            prior_failures.append(str(exc))
+            last_test_results = TestResults(errors=1, failure_details=[
+                TestFailure(test_id="implementation", error_message=str(exc)),
+            ])
+            continue
 
         project.save_attempt_metadata(component_id, attempt_id, {
             "attempt": attempt,

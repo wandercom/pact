@@ -379,10 +379,10 @@ Example response format:
                 }
             return data
 
-    system_prompt = CODE_SYSTEM if language == "python" else (
+    system_prompt = {"python": CODE_SYSTEM, "typescript": CODE_SYSTEM_TS, "javascript": CODE_SYSTEM_JS}.get(language, (
         "You are starting fresh on this implementation with no prior context.\n"
         f"Implement the component in {target.name}, following the interface and native test conventions."
-    )
+    ))
     response, in_tok, out_tok = await agent.assess_cached(
         CodeResponse, prompt, system_prompt, cache_prefix=cache_prefix,
     )

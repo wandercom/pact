@@ -367,7 +367,7 @@ def generate_sops_md(config: WizardConfig) -> str:
         tech_stack = f"""\
 ## Tech Stack
 - Language: Rust (latest stable)
-- Build: cargo
+- Compiler: rustc (2021 edition)
 - Testing: {framework}
 - Linting: clippy
 - Formatting: rustfmt"""

@@ -190,7 +190,10 @@ async def run_contract_tests(
             return _error_results("setup", f"Test file outside evidence root: {test_file}")
     if test_file.suffix != target.extension:
         return _error_results("setup", f"Expected {target.extension} test for {language}: {test_file}")
-    if not impl_dir.is_dir() or not any(p.is_file() for p in impl_dir.rglob(f"*{target.extension}")):
+    source_files = [p for p in impl_dir.rglob(f"*{target.extension}") if p.is_file()]
+    if any(not p.resolve().is_relative_to(impl_dir.resolve()) for p in source_files):
+        return _error_results("setup", f"{target.name} source escapes component directory: {impl_dir}")
+    if not any(p.stat().st_size for p in source_files):
         return _error_results("setup", f"No {target.name} implementation in {impl_dir}")
     if not test_file.is_file():
         return TestResults(
@@ -202,7 +205,7 @@ async def run_contract_tests(
         )
 
     if language != "python":
-        # Existing project-local Vitest/Jest suites retain their configured module resolution.
+        # Keep the configured project runner for previously generated JS-family suites.
         if language in ("typescript", "javascript") and re.search(
             r"""(?:from\s+|require\(\s*)['"](?:vitest|@jest/globals)['"]""", test_file.read_text(),
         ):

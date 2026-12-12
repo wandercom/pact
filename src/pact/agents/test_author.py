@@ -352,6 +352,8 @@ ready to be saved as contract_test.py and run with pytest."""
     if "test_language" in suite.model_fields_set and suite.test_language != language:
         raise ValueError(f"{contract.component_id}: requested {language} suite, received {suite.test_language}")
     suite.test_language = language
+    if not suite.generated_code.strip():
+        raise ValueError(f"{contract.component_id}: author returned an empty {language} suite")
 
     logger.info(
         "Tests authored for %s: %d cases (%d tokens)",
@@ -533,6 +535,8 @@ Requirements:
     if "test_language" in suite.model_fields_set and suite.test_language != language:
         raise ValueError(f"{contract.component_id}: requested {language} suite, received {suite.test_language}")
     suite.test_language = language
+    if not suite.generated_code.strip():
+        raise ValueError(f"{contract.component_id}: author returned an empty {language} suite")
 
     logger.info(
         "Goodhart tests authored for %s: %d cases (%d tokens)",

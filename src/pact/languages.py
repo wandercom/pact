@@ -25,7 +25,9 @@ TARGETS = {
 
 def validate_language(value: str) -> str:
     if not isinstance(value, str) or value not in TARGETS:
-        raise ValueError(f"Unsupported language {value!r}. Choose from {', '.join(TARGETS)}.")
+        raise ValueError(
+            f"Unsupported language {value!r}. Choose from {', '.join(TARGETS)}."
+        )
     return value
 
 

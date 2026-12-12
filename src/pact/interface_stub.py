@@ -1584,12 +1584,12 @@ def render_handoff_brief(
     # Dispatch to language-specific stub renderer
     code_fence_lang = language
 
-    tier1_lines.append(source_instructions(component_id, language))
-    tier1_lines.append(f"Verify the visible suite with pact test . {component_id}.")
     tier1_lines.append("Here is the interface contract you need to implement:")
     tier1_lines.append(f"```{code_fence_lang}")
     tier1_lines.append(render_target_stub(contract, language))
     tier1_lines.append("```")
+    tier1_lines.append(source_instructions(component_id, language))
+    tier1_lines.append(f"Verify the visible suite with pact test . {component_id}.")
     tier1_lines.append("")
 
     # Log key preamble (production traceability — part of the contract)

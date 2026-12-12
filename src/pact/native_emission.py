@@ -11,8 +11,12 @@ def observed_keys(records: str) -> str:
     completed = set()
     for line in records.splitlines():
         record = json.loads(line)
-        if not isinstance(record, dict) or not isinstance(key := record.get("pact_key"), str):
-            raise ValueError("PACT_EVENT_LOG contains an event without a string pact_key")
+        if not isinstance(record, dict) or not isinstance(
+            key := record.get("pact_key"), str
+        ):
+            raise ValueError(
+                "PACT_EVENT_LOG contains an event without a string pact_key"
+            )
         if record.get("event") in ("started", "invoked"):
             invoked.add(key)
         elif record.get("event") in ("completed", "error") and key in invoked:
@@ -22,7 +26,9 @@ def observed_keys(records: str) -> str:
 
 def render_emission_suite(cid: str, methods: list[str], language: str) -> str:
     validate_language(language)
-    keys = ", ".join(json.dumps(f"PACT:{cid}:{method}", ensure_ascii=False) for method in methods)
+    keys = ", ".join(
+        json.dumps(f"PACT:{cid}:{method}", ensure_ascii=False) for method in methods
+    )
     if language in ("typescript", "javascript"):
         return f"""import test from 'node:test';
 import assert from 'node:assert/strict';
