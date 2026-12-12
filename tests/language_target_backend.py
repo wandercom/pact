@@ -35,6 +35,8 @@ def composition_payload(description, request, project):
         if "recommended_approach" in fields:
             payload["recommended_approach"] = composition.PARENT.description
         return payload
+    if description.get("title") == "PlanEvaluation":
+        return {"plan_summary": composition.TASK, "decision": "proceed"}
     if "functions" in fields and "component_id" in fields:
         part = composition.requested_component(request)
         return {
@@ -51,6 +53,13 @@ def composition_payload(description, request, project):
         return {"component_id": part.id, "contract_version": contract.get("version", 1),
                 "test_language": target, "generated_code": composition.ruby_suite(part),
                 "test_cases": composition.cases(part)}
+    if "files" in fields or "glue_code" in fields:
+        target = requested_target(request)
+        assert target == "ruby", f"Composed Ruby implementation requested as {target}"
+        if "glue_code" in fields:
+            return {"glue_code": composition.ruby_source(composition.PARENT)}
+        child = composition.CHILD
+        return {"files": {f"{child.module}.rb": composition.ruby_source(child)}}
     return None
 
 

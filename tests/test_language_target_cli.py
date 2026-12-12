@@ -315,29 +315,28 @@ def test_ruby_parent_uses_its_declared_child(pact, tmp_path):
     if not shutil.which("ruby"):
         pytest.skip("Ruby unavailable for the composed calculation")
 
-    sources = {}
     for part in (parent, child):
         require_success(pact("handoff", project, part.id, "--validate"))
-        source = project / "src" / part.id / f"{part.module}.rb"
-        source.parent.mkdir(parents=True, exist_ok=True)
-        source.write_text(composition.ruby_source(part), encoding="utf-8")
-        sources[part.id] = source
+    state = run_bursts(pact, project, "--implement", scenario="composition")
+    parent_source = project / "src" / parent.id / f"{parent.module}.rb"
+    child_source = project / "src" / child.id / f"{child.module}.rb"
+    assert parent_source.is_file() and child_source.is_file(), state
 
     run_visible_control(pact, project, parent.id)
-    parent_code = sources[parent.id].read_bytes()
+    parent_code = parent_source.read_bytes()
     tests = project / "tests" / parent.id
     parent_suite = visible_tests(tests, "rb")
-    correct_child = sources[child.id].read_bytes()
+    correct_child = child_source.read_bytes()
     assert correct_child.count(b"n * 2") == 1
     try:
-        sources[child.id].write_bytes(correct_child.replace(b"n * 2", b"n * 2 + 1"))
+        child_source.write_bytes(correct_child.replace(b"n * 2", b"n * 2 + 1"))
         wrong = pact("test", project, parent.id)
         assert wrong.returncode != 0, wrong.stdout
         assert visible_counts(wrong) == (0, 3), wrong.stdout
     finally:
-        sources[child.id].write_bytes(correct_child)
+        child_source.write_bytes(correct_child)
 
-    assert sources[parent.id].read_bytes() == parent_code
+    assert parent_source.read_bytes() == parent_code
     assert visible_tests(tests, "rb") == parent_suite
     run_visible_control(pact, project, parent.id)
     report = certificate(pact, project, expect_success=True)
