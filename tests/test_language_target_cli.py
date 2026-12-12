@@ -12,7 +12,10 @@ from pathlib import Path
 import pytest
 import yaml
 
-from language_target_fixtures import EXTENSIONS, render
+if __package__:
+    from .language_target_fixtures import EXTENSIONS, render
+else:
+    from language_target_fixtures import EXTENSIONS, render
 
 
 TARGETS = ("python", "typescript", "php", "ruby", "rust", "go", "javascript")
@@ -181,6 +184,7 @@ def certificate(pact, project, *, expect_success=False):
         assert result.returncode == 0, report
         assert report["verdict"] == "pass", report
     else:
+        assert result.returncode != 0, report
         assert report["verdict"] != "pass", report
     return report
 
