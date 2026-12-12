@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+import pact
 from pact.project import ProjectManager
 from pact.schemas import (
     ComponentContract,
@@ -314,17 +316,18 @@ class TestGenerateTaskList:
         env = {
             "HOME": str(home),
             "PATH": os.environ["PATH"],
+            "PYTHONPATH": str(Path(pact.__file__).resolve().parent.parent),
             "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
 
-        def pact(*args):
+        def run_pact(*args):
             return subprocess.run(
-                ["pact", *args], cwd=tmp_path, env=env,
+                [sys.executable, "-m", "pact.cli", *args], cwd=tmp_path, env=env,
                 capture_output=True, text=True, timeout=60,
             )
 
-        initialized = pact("init", project_dir)
+        initialized = run_pact("init", project_dir)
         assert initialized.returncode == 0, initialized.stdout + initialized.stderr
         project = ProjectManager(project_dir)
         tree = _single_leaf_tree()
@@ -370,7 +373,7 @@ class TestGenerateTaskList:
         source = directory / "pact_task_fixture_arithmetic.py"
         source.write_text("def twice(n):\n    return n * 2\n")
 
-        passed = pact("test", project_dir, "root")
+        passed = run_pact("test", project_dir, "root")
         assert passed.returncode == 0, passed.stdout + passed.stderr
         assert observed.is_file(), passed.stdout + passed.stderr
         assert observed.read_text().splitlines().count("test_twice") > 0
@@ -379,7 +382,7 @@ class TestGenerateTaskList:
         legacy = project_dir / "implementations" / "root" / "src"
         legacy.mkdir(parents=True, exist_ok=True)
         source.rename(legacy / source.name)
-        missing = pact("test", project_dir, "root")
+        missing = run_pact("test", project_dir, "root")
         assert missing.returncode != 0, missing.stdout + missing.stderr
         assert not observed.exists()
 
