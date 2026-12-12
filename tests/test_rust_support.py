@@ -372,6 +372,25 @@ class TestRustTestHelpers:
 # ── File Discovery for Rust ───────────────────────────────────────────
 
 
+def test_rust_inputs_distinguishes_cargo_cache_marker_from_plain_text(tmp_path):
+    from pact.cargo import rust_inputs
+
+    source = tmp_path / "src" / "first" / "target"
+    cache = tmp_path / "src" / "second" / "target"
+    for directory in (source, cache):
+        directory.mkdir(parents=True)
+        (directory / "value.rs").write_text("pub const VALUE: u8 = 7;\n")
+    (source / "CACHEDIR.TAG").write_text("Notes about this source directory.\n")
+    (cache / "CACHEDIR.TAG").write_bytes(
+        b"Signature: 8a477f597d28d172789f06886806bc55\n"
+        b"# This file is a cache directory tag created by cargo.\n"
+        b"# For information about cache directory tags see https://bford.info/cachedir/\n"
+    )
+
+    names = [(tmp_path / entry).relative_to(tmp_path) for entry in rust_inputs(tmp_path)]
+    assert {name for name in names if name.suffix == ".rs"} == {Path("src/first/target/value.rs")}
+
+
 class TestRustFileDiscovery:
     """Tests for discover_source_files and discover_tests with language='rust'."""
 
