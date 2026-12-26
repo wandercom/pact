@@ -4,6 +4,7 @@ Commands:
   pact init <project-dir>              Scaffold a new project
   pact spec apply <project-dir> <file> Apply an AI-authored build spec
   pact status <project-dir> [comp]     Show project or component status
+  pact constrain inspect <bundle-dir>   Inspect local Constrain artifact shapes
   pact run <project-dir>               Run the pipeline (single burst or poll loop)
   pact daemon <project-dir>            Run event-driven daemon (FIFO-based, zero-delay)
   pact stop <project-dir>              Gracefully stop a running daemon
@@ -107,6 +108,13 @@ def main() -> None:
     p_status = subparsers.add_parser("status", help="Show project or component status")
     p_status.add_argument("project_dir", help="Project directory path")
     p_status.add_argument("component_id", nargs="?", default=None, help="Optional component ID for detailed view")
+
+    # constrain (offline diagnostic only)
+    p_constrain = subparsers.add_parser("constrain", help="Inspect local Constrain artifacts")
+    constrain_sub = p_constrain.add_subparsers(dest="constrain_command", required=True)
+    p_inspect = constrain_sub.add_parser("inspect", help="Report artifact shapes without running Pact")
+    p_inspect.add_argument("bundle_dir", help="Local Constrain output directory")
+    p_inspect.add_argument("--json", action="store_true", dest="json_output", help="Output JSON")
 
     # run (legacy poll-based)
     p_run = subparsers.add_parser("run", help="Run the pipeline (poll-based)")
@@ -524,6 +532,8 @@ def main() -> None:
         cmd_init(args)
     elif args.command == "status":
         cmd_status(args)
+    elif args.command == "constrain":
+        sys.exit(cmd_constrain(args))
     elif args.command == "run":
         asyncio.run(cmd_run(args))
     elif args.command == "daemon":
@@ -612,6 +622,29 @@ def main() -> None:
         sys.exit(cmd_agent(args))
     elif args.command == "sentinel":
         cmd_sentinel(args)
+
+
+def cmd_constrain(args: argparse.Namespace) -> int:
+    """Inspect explicitly supplied artifacts; never start a Pact run."""
+    from pact.constrain import inspect_constrain_artifacts
+
+    report = inspect_constrain_artifacts(args.bundle_dir)
+    if args.json_output:
+        print(json.dumps(report, indent=2))
+    else:
+        print("Constrain artifact shape inspection (not a readiness or trust gate)")
+        for name, item in report["files"].items():
+            status = item["status"]
+            suffix = " (optional)" if status == "missing" else ""
+            if "reason" in item:
+                suffix += ": " + item["reason"]
+            if "component_count" in item:
+                suffix += f" ({item['component_count']} components)"
+            print(f"  {name}: {status}{suffix}")
+        for error in report["errors"]:
+            print(f"  Error: {error}")
+        print("Shape check: " + ("passed" if report["shape_valid"] else "failed"))
+    return 0 if report["shape_valid"] else 1
 
 
 def cmd_agent(args: argparse.Namespace) -> int:

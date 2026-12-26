@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.4.0 - 2026-12-26
+
+- Add `pact constrain inspect <bundle-dir> [--json]` for an offline shape check of
+  the known Constrain inputs before a Pact run. Missing optional files, malformed
+  YAML and component IDs are reported without exposing artifact content. This is
+  an advisory local diagnostic, not a contract, trust, or production gate.
+
 ## v1.3.0 - 2026-10-14
 
 ### Added
