@@ -423,6 +423,7 @@ Either, neither, or both. Defaults: both off (sequential, single-attempt).
 | `pact run <project> --implement` | Run the full Pact-managed pipeline |
 | `pact daemon <project>` | Event-driven mode (recommended) |
 | `pact status <project>` | Show project or component status |
+| `pact constrain inspect <bundle-dir> [--json]` | Inspect local Constrain artifact shapes before a run (no agents or project writes) |
 | `pact components <project>` | List components with status |
 | `pact build <project> <id>` | Build/rebuild a specific component |
 | `pact validate <project>` | Re-run contract validation |
@@ -451,6 +452,12 @@ Either, neither, or both. Defaults: both off (sequential, single-attempt).
 | `pact adopt <project>` | Adopt existing codebase under pact governance |
 | `pact assess <directory>` | Architectural assessment — shallow modules, hub dependencies, coupling |
 | `pact mcp-server` | Run MCP server (stdio transport) |
+
+Before using `--constrain-dir`, run `pact constrain inspect ./constrain-output --json`
+for a local shape-only report of prompt.md, constraints.yaml, component_map.yaml
+and trust_policy.yaml. Missing files are optional; invalid shapes, non-regular
+files, files over 1 MiB, and empty/missing bundles exit 1. The report does not
+print artifact values, call a model, modify inputs or certify policy/readiness.
 
 Run flags: `--constrain-dir`, `--ledger-dir`, `--skip-arbiter`, `--plan-only`,
 `--implement`. Use `--plan-only` to override a project configured for
