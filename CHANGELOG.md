@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.4.1 - 2026-12-27
+
+- Add read-only `pact status <project-dir> --json` for recorded local status,
+  with omitted observations represented as unknown and malformed artifact
+  diagnostics sanitized. PID metadata is validated without process probes.
+  Test observation presence and failure diagnostics survive tree save and
+  reload. No new runtime, provider or approval behavior is introduced.
+
 ## v1.4.0 - 2026-12-26
 
 - Add `pact constrain inspect <bundle-dir> [--json]` for an offline shape check of
