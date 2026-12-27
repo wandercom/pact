@@ -114,7 +114,8 @@ def test_real_tree_save_round_trip_distinguishes_legacy_default_from_observation
 
     results = {
         "placeholder": TestResults(),
-        "observed-zero": TestResults(total=0, passed=0, failed=0, errors=0, timestamp="2026-12-26T12:04:00Z"),
+        "timestamp-only": TestResults(timestamp="2026-12-26T12:04:00Z"),
+        "observed-zero": TestResults(total=0, passed=0, failed=0, errors=0, failure_details=[], timestamp="2026-12-26T12:04:00Z"),
         "observed-error": TestResults(total=0, passed=0, failed=0, errors=1),
         "partial": TestResults(passed=2),
     }
@@ -128,9 +129,43 @@ def test_real_tree_save_round_trip_distinguishes_legacy_default_from_observation
     assert result.returncode == 0, result.stderr
     components = {row["id"]: row["test_results"] for row in json.loads(result.stdout)["decomposition"]["components"]}
     assert components["placeholder"] is None
+    assert components["timestamp-only"] == {"total": None, "passed": None, "failed": None, "errors": None, "timestamp": "2026-12-26T12:04:00Z"}
     assert components["observed-zero"] == {
         "total": 0, "passed": 0, "failed": 0, "errors": 0, "timestamp": "2026-12-26T12:04:00Z",
     }
-    assert components["observed-error"] == {"total": None, "passed": None, "failed": None, "errors": 1, "timestamp": None}
+    assert components["observed-error"] == {"total": 0, "passed": 0, "failed": 0, "errors": 1, "timestamp": None}
     assert components["partial"] == {"total": None, "passed": 2, "failed": None, "errors": None, "timestamp": None}
     assert snapshot(tmp_path) == before
+    saved = json.loads((tmp_path / "decomposition/tree.json").read_text())["nodes"]
+    assert saved["timestamp-only"]["test_results"] == {
+        "timestamp": "2026-12-26T12:04:00Z", "_pact_observation_fields_preserved": True,
+    }
+    assert saved["observed-zero"]["test_results"]["total"] == 0
+    project = ProjectManager(tmp_path)
+    project.save_tree(project.load_tree())
+    after = status(tmp_path)
+    assert after.returncode == 0, after.stderr
+    assert json.loads(after.stdout) == json.loads(result.stdout)
+
+
+def test_legacy_expanded_timestamped_zeros_remain_unknown_after_resave(tmp_path):
+    from pact.project import ProjectManager
+
+    write_json(tmp_path / "decomposition/tree.json", {"root_id": "legacy", "nodes": {
+        "legacy": {
+            "component_id": "legacy", "name": "legacy", "description": "synthetic",
+            "test_results": {"total": 0, "passed": 0, "failed": 0, "errors": 0,
+                             "failure_details": [], "timestamp": "2026-12-26T12:04:00Z"},
+        },
+    }})
+    def reported():
+        result = status(tmp_path)
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)["decomposition"]["components"][0]["test_results"]
+    expected = {"total": None, "passed": None, "failed": None, "errors": None, "timestamp": "2026-12-26T12:04:00Z"}
+    assert reported() == expected
+    project = ProjectManager(tmp_path)
+    loaded = project.load_tree()
+    assert loaded.nodes["legacy"].test_results.total == 0  # runtime values unchanged
+    project.save_tree(loaded)
+    assert reported() == expected
