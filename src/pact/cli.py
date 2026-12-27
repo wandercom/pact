@@ -901,6 +901,8 @@ def cmd_spec(args: argparse.Namespace) -> None:
     if subcommand == "show":
         try:
             spec = load_build_spec(args.spec_file)
+        except UnicodeDecodeError:
+            raise SystemExit(f"Unable to read build spec {args.spec_file}: expected UTF-8 text.") from None
         except BuildSpecError as exc:
             raise SystemExit(str(exc)) from exc
         if getattr(args, "json_output", False):
