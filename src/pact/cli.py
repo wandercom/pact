@@ -50,6 +50,7 @@ from pathlib import Path
 from pact.config import load_global_config, load_project_config
 from pact.lifecycle import format_run_summary
 from pact.project import ProjectManager
+from pact.schemas import TestResults
 
 logger = logging.getLogger(__name__)
 
@@ -984,6 +985,20 @@ def cmd_status(args: argparse.Namespace) -> None:
             print(f"  {entry.get('timestamp', '')[:19]} {entry.get('action', '')} — {entry.get('detail', '')}")
 
 
+def _recorded_test_results(results: TestResults | None) -> dict | None:
+    """Only serialized observation fields count as recorded evidence."""
+    if results is None:
+        return None
+    fields = ("total", "passed", "failed", "errors", "timestamp")
+    present = results.model_fields_set.intersection(fields)
+    if not present:
+        return None
+    return {
+        **{field: getattr(results, field) if field in present else None for field in fields[:-1]},
+        "timestamp": (results.timestamp or None) if "timestamp" in present else None,
+    }
+
+
 def _project_status_snapshot(project: ProjectManager, health: dict) -> dict:
     """Read persisted project status, not certification or worker identity."""
     state = project.load_state() if project.has_state() else None
@@ -1021,13 +1036,7 @@ def _project_status_snapshot(project: ProjectManager, health: dict) -> dict:
                 {
                     "id": node.component_id,
                     "status": node.implementation_status,
-                    "test_results": None if node.test_results is None else {
-                        "total": node.test_results.total,
-                        "passed": node.test_results.passed,
-                        "failed": node.test_results.failed,
-                        "errors": node.test_results.errors,
-                        "timestamp": node.test_results.timestamp or None,
-                    },
+                    "test_results": _recorded_test_results(node.test_results),
                 }
                 for node in tree.nodes.values()
             ],

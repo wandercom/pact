@@ -80,3 +80,29 @@ def test_json_component_detail_is_explicitly_unsupported(tmp_path):
     assert result.returncode != 0
     assert not result.stdout
     assert "pact components --json" in result.stderr
+
+
+def test_unrecorded_counters_do_not_become_measured_zero(tmp_path):
+    results = [None, {}, {"passed": 0}, {"total": 0, "failed": 0}, {"timestamp": "fixture-time"},
+               {"total": 0, "passed": 0, "failed": 0, "errors": 0}]
+    nodes = {}
+    for index, recorded in enumerate(results):
+        component_id = f"component-{index}"
+        nodes[component_id] = {
+            "component_id": component_id, "name": component_id, "description": "synthetic",
+            "test_results": recorded,
+        }
+    write_json(tmp_path / "decomposition/tree.json", {"root_id": "component-0", "nodes": nodes})
+    before = snapshot(tmp_path)
+    result = status(tmp_path)
+    assert result.returncode == 0, result.stderr
+    observed = [node["test_results"] for node in json.loads(result.stdout)["decomposition"]["components"]]
+    assert observed == [
+        None,
+        None,
+        {"total": None, "passed": 0, "failed": None, "errors": None, "timestamp": None},
+        {"total": 0, "passed": None, "failed": 0, "errors": None, "timestamp": None},
+        {"total": None, "passed": None, "failed": None, "errors": None, "timestamp": "fixture-time"},
+        {"total": 0, "passed": 0, "failed": 0, "errors": 0, "timestamp": None},
+    ]
+    assert snapshot(tmp_path) == before

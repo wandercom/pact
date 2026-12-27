@@ -11,7 +11,8 @@ decomposition artifacts (`null`) from recorded entries. Run fields include the
 recorded phase, status and timestamps, along with per-component task state and
 attempt count. The decomposition lists recorded implementation status and,
 when available, test result counts and timestamps. A missing test result is
-`null`; an observed zero-total result is distinct from it.
+`null`, including an empty persisted results object. Individually omitted counters are
+`null`; an explicitly recorded zero remains zero.
 
 The recorded PID existence check is not proof of worker identity or current
 progress. State may be stale or updated between reads. No certification,
