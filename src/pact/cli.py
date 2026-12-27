@@ -50,6 +50,7 @@ from pathlib import Path
 from pact.config import load_global_config, load_project_config
 from pact.lifecycle import format_run_summary
 from pact.project import ProjectManager
+from pact.schemas import TestResults
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +109,7 @@ def main() -> None:
     p_status = subparsers.add_parser("status", help="Show project or component status")
     p_status.add_argument("project_dir", help="Project directory path")
     p_status.add_argument("component_id", nargs="?", default=None, help="Optional component ID for detailed view")
+    p_status.add_argument("--json", action="store_true", dest="json_output", help="Output project-level recorded status as JSON")
 
     # constrain (offline diagnostic only)
     p_constrain = subparsers.add_parser("constrain", help="Inspect local Constrain artifacts")
@@ -912,9 +914,15 @@ def cmd_spec(args: argparse.Namespace) -> None:
 
 def cmd_status(args: argparse.Namespace) -> None:
     """Show project status, or detailed component status if component_id given."""
-    from pact.daemon import check_daemon_health
-
     project = ProjectManager(args.project_dir)
+
+    if getattr(args, "json_output", False):
+        if args.component_id:
+            raise SystemExit("--json is project-level; use pact components --json for component rows.")
+        print(json.dumps(_project_status_snapshot(project, _recorded_daemon_metadata(args.project_dir)), indent=2))
+        return
+
+    from pact.daemon import check_daemon_health
 
     # If component_id given, show detailed component view
     if args.component_id:
@@ -975,6 +983,115 @@ def cmd_status(args: argparse.Namespace) -> None:
         print(f"\nAudit trail: {len(audit)} entries")
         for entry in audit[-5:]:
             print(f"  {entry.get('timestamp', '')[:19]} {entry.get('action', '')} — {entry.get('detail', '')}")
+
+
+def _recorded_test_results(results: TestResults | None) -> dict | None:
+    """Only serialized observation fields count as recorded evidence."""
+    if results is None:
+        return None
+    fields = ("total", "passed", "failed", "errors", "timestamp")
+    present = results.model_fields_set.intersection(fields)
+    # ProjectManager.load_tree removes ambiguous legacy zero counter presence;
+    # a timestamp is never evidence of how many tests were observed.
+    if not results.timestamp.strip():
+        present.discard("timestamp")
+    if not present:
+        return None
+    return {
+        **{field: getattr(results, field) if field in present else None for field in fields[:-1]},
+        "timestamp": (results.timestamp or None) if "timestamp" in present else None,
+    }
+
+
+def _recorded_daemon_metadata(project_dir: str | Path) -> dict:
+    """Check only recorded PID and FIFO metadata, never a process or process group."""
+    import stat
+
+    pact_dir = Path(project_dir) / ".pact"
+    pid_path = pact_dir / "daemon.pid"
+    fifo_path = pact_dir / "dispatch"
+    valid = None
+    try:
+        if pid_path.is_symlink():
+            valid = False
+        elif pid_path.exists():
+            valid = False
+            if pid_path.is_file():
+                with pid_path.open("rb") as stream:
+                    raw = stream.read(65)
+                digits = raw.strip()
+                if len(raw) <= 64 and digits.isdigit():
+                    valid = 0 < int(digits) <= 2**31 - 1
+    except OSError:
+        valid = False
+    try:
+        fifo_exists = stat.S_ISFIFO(fifo_path.stat().st_mode)
+    except FileNotFoundError:
+        fifo_exists = False
+    except OSError:
+        fifo_exists = None
+    return {
+        "alive": False if valid is None else None,
+        "pid_valid": valid,
+        "fifo_exists": fifo_exists,
+    }
+
+
+def _project_status_snapshot(project: ProjectManager, health: dict) -> dict:
+    """Read persisted project status, not certification or worker identity."""
+    try:
+        state = project.load_state() if project.has_state() else None
+    except (OSError, ValueError, TypeError, KeyError):
+        raise SystemExit("pact status: run state artifact unavailable") from None
+    try:
+        interview = project.load_interview()
+    except (OSError, ValueError, TypeError, KeyError):
+        raise SystemExit("pact status: interview artifact unavailable") from None
+    try:
+        tree = project.load_tree()
+    except (OSError, ValueError, TypeError, KeyError):
+        raise SystemExit("pact status: decomposition artifact unavailable") from None
+    return {
+        "schema": "pact-status/1",
+        "basis": "local-recorded-state",
+        "daemon": {
+            "recorded_pid_alive": health["alive"],
+            "recorded_pid_valid": health["pid_valid"],
+            "fifo_exists": health["fifo_exists"],
+            "worker_identity_verified": False,
+        },
+        "run": None if state is None else {
+            "id": state.id,
+            "status": state.status if "status" in state.model_fields_set else None,
+            "phase": state.phase if "phase" in state.model_fields_set else None,
+            "created_at": state.created_at or None,
+            "last_check_in": state.last_check_in or None,
+            "completed_at": state.completed_at or None,
+            "pause_reason_recorded": bool(state.pause_reason),
+            "component_tasks": [
+                {"id": task.component_id,
+                 "status": task.status if "status" in task.model_fields_set else None,
+                 "attempts": task.attempts if "attempts" in task.model_fields_set else None,
+                 "last_error_recorded": bool(task.last_error)}
+                for task in state.component_tasks
+            ],
+        },
+        "interview": None if interview is None else {
+            "questions": len(interview.questions),
+            "answered": sum(question in interview.user_answers for question in interview.questions),
+            "approved": interview.approved if "approved" in interview.model_fields_set else None,
+        },
+        "decomposition": None if tree is None else {
+            "components": [
+                {
+                    "id": node.component_id,
+                    "status": node.implementation_status if "implementation_status" in node.model_fields_set else None,
+                    "test_results": _recorded_test_results(node.test_results),
+                }
+                for node in tree.nodes.values()
+            ],
+        },
+    }
 
 
 def _show_component_detail(project: ProjectManager, component_id: str) -> None:
