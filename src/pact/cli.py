@@ -108,6 +108,7 @@ def main() -> None:
     p_status = subparsers.add_parser("status", help="Show project or component status")
     p_status.add_argument("project_dir", help="Project directory path")
     p_status.add_argument("component_id", nargs="?", default=None, help="Optional component ID for detailed view")
+    p_status.add_argument("--json", action="store_true", dest="json_output", help="Output project-level recorded status as JSON")
 
     # constrain (offline diagnostic only)
     p_constrain = subparsers.add_parser("constrain", help="Inspect local Constrain artifacts")
@@ -916,6 +917,12 @@ def cmd_status(args: argparse.Namespace) -> None:
 
     project = ProjectManager(args.project_dir)
 
+    if getattr(args, "json_output", False):
+        if args.component_id:
+            raise SystemExit("--json is project-level; use pact components --json for component rows.")
+        print(json.dumps(_project_status_snapshot(project, check_daemon_health(args.project_dir)), indent=2))
+        return
+
     # If component_id given, show detailed component view
     if args.component_id:
         _show_component_detail(project, args.component_id)
@@ -975,6 +982,57 @@ def cmd_status(args: argparse.Namespace) -> None:
         print(f"\nAudit trail: {len(audit)} entries")
         for entry in audit[-5:]:
             print(f"  {entry.get('timestamp', '')[:19]} {entry.get('action', '')} — {entry.get('detail', '')}")
+
+
+def _project_status_snapshot(project: ProjectManager, health: dict) -> dict:
+    """Read persisted project status, not certification or worker identity."""
+    state = project.load_state() if project.has_state() else None
+    interview = project.load_interview()
+    tree = project.load_tree()
+    return {
+        "schema": "pact-status/1",
+        "basis": "local-recorded-state",
+        "daemon": {
+            "recorded_pid_alive": health["alive"],
+            "fifo_exists": health["fifo_exists"],
+            "worker_identity_verified": False,
+        },
+        "run": None if state is None else {
+            "id": state.id,
+            "status": state.status,
+            "phase": state.phase,
+            "created_at": state.created_at or None,
+            "last_check_in": state.last_check_in or None,
+            "completed_at": state.completed_at or None,
+            "pause_reason_recorded": bool(state.pause_reason),
+            "component_tasks": [
+                {"id": task.component_id, "status": task.status, "attempts": task.attempts,
+                 "last_error_recorded": bool(task.last_error)}
+                for task in state.component_tasks
+            ],
+        },
+        "interview": None if interview is None else {
+            "questions": len(interview.questions),
+            "answered": sum(question in interview.user_answers for question in interview.questions),
+            "approved": interview.approved,
+        },
+        "decomposition": None if tree is None else {
+            "components": [
+                {
+                    "id": node.component_id,
+                    "status": node.implementation_status,
+                    "test_results": None if node.test_results is None else {
+                        "total": node.test_results.total,
+                        "passed": node.test_results.passed,
+                        "failed": node.test_results.failed,
+                        "errors": node.test_results.errors,
+                        "timestamp": node.test_results.timestamp or None,
+                    },
+                }
+                for node in tree.nodes.values()
+            ],
+        },
+    }
 
 
 def _show_component_detail(project: ProjectManager, component_id: str) -> None:
