@@ -28,7 +28,8 @@ def test_absent_artifacts_are_null_and_project_is_unchanged(tmp_path):
     assert json.loads(result.stdout) == {
         "schema": "pact-status/1",
         "basis": "local-recorded-state",
-        "daemon": {"recorded_pid_alive": False, "fifo_exists": False, "worker_identity_verified": False},
+        "daemon": {"recorded_pid_alive": False, "recorded_pid_valid": None,
+                   "fifo_exists": False, "worker_identity_verified": False},
         "run": None, "interview": None, "decomposition": None,
     }
     assert list(tmp_path.iterdir()) == []
@@ -138,7 +139,8 @@ def test_real_tree_save_round_trip_distinguishes_legacy_default_from_observation
     assert snapshot(tmp_path) == before
     saved = json.loads((tmp_path / "decomposition/tree.json").read_text())["nodes"]
     assert saved["timestamp-only"]["test_results"] == {
-        "timestamp": "2026-12-26T12:04:00Z", "_pact_observation_fields_preserved": True,
+        "timestamp": "2026-12-26T12:04:00Z", "failure_details": [],
+        "_pact_observation_fields_preserved": True,
     }
     assert saved["observed-zero"]["test_results"]["total"] == 0
     project = ProjectManager(tmp_path)
@@ -169,3 +171,91 @@ def test_legacy_expanded_timestamped_zeros_remain_unknown_after_resave(tmp_path)
     assert loaded.nodes["legacy"].test_results.total == 0  # runtime values unchanged
     project.save_tree(loaded)
     assert reported() == expected
+
+
+def test_appended_default_failure_details_survive_save_reload(tmp_path):
+    from pact.project import ProjectManager
+    from pact.schemas import DecompositionNode, DecompositionTree, TestFailure, TestResults
+
+    results = TestResults()
+    results.failure_details.append(TestFailure(test_id="synthetic-case", error_message="synthetic-detail"))
+    project = ProjectManager(tmp_path)
+    project.save_tree(DecompositionTree(root_id="one", nodes={
+        "one": DecompositionNode(component_id="one", name="One", description="synthetic",
+                                 test_results=results),
+    }))
+    loaded = project.load_tree().nodes["one"].test_results
+    assert len(loaded.failure_details) == 1
+    assert loaded.failure_details[0].test_id == "synthetic-case"
+    response = status(tmp_path)
+    assert response.returncode == 0
+    assert "synthetic-detail" not in response.stdout + response.stderr
+    assert json.loads(response.stdout)["decomposition"]["components"][0]["test_results"] is None
+
+
+def test_malformed_artifacts_have_fixed_diagnostics(tmp_path):
+    cases = {
+        "run state": (".pact/state.json", {"id": "synthetic", "project_dir": "fixture",
+                                         "status": "synthetic-private-marker"}),
+        "interview": ("decomposition/interview.json", {"questions": "synthetic-private-marker"}),
+        "decomposition": ("decomposition/tree.json", {"root_id": "one", "nodes": {
+            "one": {"component_id": "one", "name": "One", "description": "synthetic",
+                    "test_results": {"failed": "synthetic-private-marker"}},
+        }}),
+    }
+    for name, (filename, raw) in cases.items():
+        artifact = tmp_path / filename
+        write_json(artifact, raw)
+        before = snapshot(tmp_path)
+        response = status(tmp_path)
+        assert response.returncode != 0
+        assert not response.stdout
+        assert response.stderr == f"pact status: {name} artifact unavailable\n"
+        assert snapshot(tmp_path) == before
+        artifact.unlink()
+
+
+def test_recorded_pid_metadata_is_validated_without_probe(tmp_path, monkeypatch, capsys):
+    import argparse
+    import os
+    from pact.cli import cmd_status
+
+    def forbidden(*args):
+        raise AssertionError("no process probe in recorded status")
+
+    monkeypatch.setattr(os, "kill", forbidden)
+    pid_file = tmp_path / ".pact/daemon.pid"
+    pid_file.parent.mkdir()
+    for raw, expected in [("0", False), ("-1", False), ("2147483648", False),
+                          ("synthetic-invalid", False), ("123", True)]:
+        pid_file.write_text(raw)
+        before = snapshot(tmp_path)
+        cmd_status(argparse.Namespace(project_dir=str(tmp_path), json_output=True, component_id=None))
+        data = json.loads(capsys.readouterr().out)["daemon"]
+        assert data["recorded_pid_valid"] is expected
+        assert data["recorded_pid_alive"] is None
+        assert data["worker_identity_verified"] is False
+        assert snapshot(tmp_path) == before
+
+
+def test_sparse_run_status_and_attempts_remain_unknown(tmp_path):
+    write_json(tmp_path / ".pact/state.json", {
+        "id": "fixture-run", "project_dir": str(tmp_path), "component_tasks": [
+            {"component_id": "one"},
+            {"component_id": "two", "status": "pending", "attempts": 0},
+        ],
+    })
+    write_json(tmp_path / "decomposition/interview.json", {"questions": []})
+    write_json(tmp_path / "decomposition/tree.json", {"root_id": "one", "nodes": {
+        "one": {"component_id": "one", "name": "One", "description": "synthetic"},
+    }})
+    response = status(tmp_path)
+    assert response.returncode == 0
+    snapshot_data = json.loads(response.stdout)
+    assert snapshot_data["interview"]["approved"] is None
+    assert snapshot_data["decomposition"]["components"][0]["status"] is None
+    run = snapshot_data["run"]
+    assert run["status"] is None and run["phase"] is None
+    assert [(v["status"], v["attempts"]) for v in run["component_tasks"]] == [
+        (None, None), ("pending", 0),
+    ]

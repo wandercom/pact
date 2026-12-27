@@ -590,7 +590,9 @@ class ProjectManager:
                 # serializing model defaults as measurements. The marker also
                 # distinguishes a complete explicit observation from the old
                 # fully expanded shape, even when every counter is zero.
-                recorded = results.model_dump(mode="json", include=results.model_fields_set)
+                observation_fields = {"total", "passed", "failed", "errors", "timestamp"}
+                absent = observation_fields - results.model_fields_set
+                recorded = results.model_dump(mode="json", exclude=absent)
                 recorded["_pact_observation_fields_preserved"] = True
                 document["nodes"][component_id]["test_results"] = recorded
         self.tree_path.write_text(json.dumps(document, indent=2, ensure_ascii=False))

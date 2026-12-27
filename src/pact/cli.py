@@ -914,15 +914,15 @@ def cmd_spec(args: argparse.Namespace) -> None:
 
 def cmd_status(args: argparse.Namespace) -> None:
     """Show project status, or detailed component status if component_id given."""
-    from pact.daemon import check_daemon_health
-
     project = ProjectManager(args.project_dir)
 
     if getattr(args, "json_output", False):
         if args.component_id:
             raise SystemExit("--json is project-level; use pact components --json for component rows.")
-        print(json.dumps(_project_status_snapshot(project, check_daemon_health(args.project_dir)), indent=2))
+        print(json.dumps(_project_status_snapshot(project, _recorded_daemon_metadata(args.project_dir)), indent=2))
         return
+
+    from pact.daemon import check_daemon_health
 
     # If component_id given, show detailed component view
     if args.component_id:
@@ -1003,29 +1003,75 @@ def _recorded_test_results(results: TestResults | None) -> dict | None:
     }
 
 
+def _recorded_daemon_metadata(project_dir: str | Path) -> dict:
+    """Check only recorded PID and FIFO metadata, never a process or process group."""
+    import stat
+
+    pact_dir = Path(project_dir) / ".pact"
+    pid_path = pact_dir / "daemon.pid"
+    fifo_path = pact_dir / "dispatch"
+    valid = None
+    try:
+        if pid_path.is_symlink():
+            valid = False
+        elif pid_path.exists():
+            valid = False
+            if pid_path.is_file():
+                with pid_path.open("rb") as stream:
+                    raw = stream.read(65)
+                digits = raw.strip()
+                if len(raw) <= 64 and digits.isdigit():
+                    valid = 0 < int(digits) <= 2**31 - 1
+    except OSError:
+        valid = False
+    try:
+        fifo_exists = stat.S_ISFIFO(fifo_path.stat().st_mode)
+    except FileNotFoundError:
+        fifo_exists = False
+    except OSError:
+        fifo_exists = None
+    return {
+        "alive": False if valid is None else None,
+        "pid_valid": valid,
+        "fifo_exists": fifo_exists,
+    }
+
+
 def _project_status_snapshot(project: ProjectManager, health: dict) -> dict:
     """Read persisted project status, not certification or worker identity."""
-    state = project.load_state() if project.has_state() else None
-    interview = project.load_interview()
-    tree = project.load_tree()
+    try:
+        state = project.load_state() if project.has_state() else None
+    except (OSError, ValueError, TypeError, KeyError):
+        raise SystemExit("pact status: run state artifact unavailable") from None
+    try:
+        interview = project.load_interview()
+    except (OSError, ValueError, TypeError, KeyError):
+        raise SystemExit("pact status: interview artifact unavailable") from None
+    try:
+        tree = project.load_tree()
+    except (OSError, ValueError, TypeError, KeyError):
+        raise SystemExit("pact status: decomposition artifact unavailable") from None
     return {
         "schema": "pact-status/1",
         "basis": "local-recorded-state",
         "daemon": {
             "recorded_pid_alive": health["alive"],
+            "recorded_pid_valid": health["pid_valid"],
             "fifo_exists": health["fifo_exists"],
             "worker_identity_verified": False,
         },
         "run": None if state is None else {
             "id": state.id,
-            "status": state.status,
-            "phase": state.phase,
+            "status": state.status if "status" in state.model_fields_set else None,
+            "phase": state.phase if "phase" in state.model_fields_set else None,
             "created_at": state.created_at or None,
             "last_check_in": state.last_check_in or None,
             "completed_at": state.completed_at or None,
             "pause_reason_recorded": bool(state.pause_reason),
             "component_tasks": [
-                {"id": task.component_id, "status": task.status, "attempts": task.attempts,
+                {"id": task.component_id,
+                 "status": task.status if "status" in task.model_fields_set else None,
+                 "attempts": task.attempts if "attempts" in task.model_fields_set else None,
                  "last_error_recorded": bool(task.last_error)}
                 for task in state.component_tasks
             ],
@@ -1033,13 +1079,13 @@ def _project_status_snapshot(project: ProjectManager, health: dict) -> dict:
         "interview": None if interview is None else {
             "questions": len(interview.questions),
             "answered": sum(question in interview.user_answers for question in interview.questions),
-            "approved": interview.approved,
+            "approved": interview.approved if "approved" in interview.model_fields_set else None,
         },
         "decomposition": None if tree is None else {
             "components": [
                 {
                     "id": node.component_id,
-                    "status": node.implementation_status,
+                    "status": node.implementation_status if "implementation_status" in node.model_fields_set else None,
                     "test_results": _recorded_test_results(node.test_results),
                 }
                 for node in tree.nodes.values()
