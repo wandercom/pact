@@ -106,3 +106,31 @@ def test_unrecorded_counters_do_not_become_measured_zero(tmp_path):
         {"total": 0, "passed": 0, "failed": 0, "errors": 0, "timestamp": None},
     ]
     assert snapshot(tmp_path) == before
+
+
+def test_real_tree_save_round_trip_distinguishes_legacy_default_from_observation(tmp_path):
+    from pact.project import ProjectManager
+    from pact.schemas import DecompositionNode, DecompositionTree, TestResults
+
+    results = {
+        "placeholder": TestResults(),
+        "observed-zero": TestResults(total=0, passed=0, failed=0, errors=0, timestamp="2026-12-26T12:04:00Z"),
+        "observed-error": TestResults(total=0, passed=0, failed=0, errors=1),
+        "partial": TestResults(passed=2),
+    }
+    tree = DecompositionTree(root_id="placeholder", nodes={
+        key: DecompositionNode(component_id=key, name=key, description="synthetic", test_results=value)
+        for key, value in results.items()
+    })
+    ProjectManager(tmp_path).save_tree(tree)
+    before = snapshot(tmp_path)
+    result = status(tmp_path)
+    assert result.returncode == 0, result.stderr
+    components = {row["id"]: row["test_results"] for row in json.loads(result.stdout)["decomposition"]["components"]}
+    assert components["placeholder"] is None
+    assert components["observed-zero"] == {
+        "total": 0, "passed": 0, "failed": 0, "errors": 0, "timestamp": "2026-12-26T12:04:00Z",
+    }
+    assert components["observed-error"] == {"total": None, "passed": None, "failed": None, "errors": 1, "timestamp": None}
+    assert components["partial"] == {"total": None, "passed": 2, "failed": None, "errors": None, "timestamp": None}
+    assert snapshot(tmp_path) == before

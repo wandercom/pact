@@ -991,6 +991,12 @@ def _recorded_test_results(results: TestResults | None) -> dict | None:
         return None
     fields = ("total", "passed", "failed", "errors", "timestamp")
     present = results.model_fields_set.intersection(fields)
+    # save_tree historically serializes every TestResults default. A complete,
+    # untimestamped object is indistinguishable from a default/partial model
+    # expanded by that writer. Zero counters in that legacy shape are unknown;
+    # a real timestamp or a sparse explicitly recorded zero preserves evidence.
+    if results.model_fields_set == set(TestResults.model_fields) and not results.timestamp.strip():
+        present = {field for field in present if field != "timestamp" and getattr(results, field) != 0}
     if not present:
         return None
     return {
