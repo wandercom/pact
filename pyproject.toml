@@ -1,6 +1,6 @@
 [project]
 name = "pact-agents"
-version = "1.4.1"
+version = "1.4.2"
 description = "Contract-first multi-agent software engineering. Contracts before code. Tests as law. Agents that can't cheat."
 readme = "README.md"
 license = {text = "MIT"}

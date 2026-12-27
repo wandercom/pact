@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4.2 - 2026-12-27
+
+- Read-only `pact spec show` now reports invalid UTF-8 as a concise input
+  diagnostic rather than an unhandled traceback. Valid JSON/YAML output and
+  the shared build-spec loader, apply path and runtime behavior are unchanged.
+
 ## v1.4.1 - 2026-12-27
 
 - Add read-only `pact status <project-dir> --json` for recorded local status,
