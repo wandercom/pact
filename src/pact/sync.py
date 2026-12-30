@@ -35,7 +35,7 @@ def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
     results: dict[str, str] = {}
 
     for cid_dir in sorted(audit_tests.iterdir()):
-        if not cid_dir.is_dir():
+        if cid_dir.name == "goodhart" or not cid_dir.is_dir():
             continue
         cid = cid_dir.name
         dest = synced_tests / cid
