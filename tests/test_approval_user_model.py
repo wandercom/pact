@@ -1,0 +1,249 @@
+"""Offline interview approval traces against persisted temporary projects."""
+
+import argparse
+import json
+import random
+import time
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
+
+import pytest
+
+from pact.cli import cmd_approve, cmd_status
+from pact.project import ProjectManager
+from pact.schemas import AnswerSource, AuditedAnswer, InterviewResult, RunState
+
+ODDS = {
+    "partial": 15, "missing": 5, "fresh": 10, "save": 8, "audited": 8,
+    "duplicate": 6, "revise": 4, "approve": 12, "accept": 8, "type": 7,
+    "interrupt": 6, "overlap": 6, "repeat": 5,
+}
+INK = "Ink?"
+DEFAULTS = {
+    INK: "blue",
+    "Ink color?": "blue",
+    "Page size?": "large page size",
+    "Binding? [default: sewn]": "sewn",
+    "Finish?": "Accepted as stated",
+}
+
+
+@pytest.fixture(autouse=True)
+def offline():
+    with patch("pact.daemon.send_signal", return_value=False), patch(
+        "pact.daemon.check_daemon_health", return_value={"alive": False, "fifo_exists": False},
+    ):
+        yield
+
+
+def start(path, kind):
+    project = ProjectManager(path)
+    project.save_state(RunState(id="sample", project_dir=str(path)))
+    if kind == "missing":
+        return project
+    draft = InterviewResult(questions=[INK], assumptions=["blue"])
+    if kind == "partial":
+        draft.questions += ["Page size?", "Binding? [default: sewn]", "Finish?"]
+        draft.assumptions.append("large page size")
+        draft.user_answers[INK] = "dark green"
+    if kind == "duplicate":
+        draft.questions.append(INK)
+    if kind == "audited":
+        draft.user_answers[INK] = "blue"
+        draft.audited_answers.append(AuditedAnswer(
+            question_id="q_000", answer="blue", source=AnswerSource.CLI_APPROVE,
+            confidence=0.5, timestamp="2026-01-01T00:00:00Z",
+        ))
+    project.save_interview(draft)
+    assert project.load_interview() == draft
+    return project
+
+
+def contents(project):
+    path = project.interview_path
+    return path.read_bytes() if path.exists() else None
+
+
+def check_status(project):
+    before = contents(project), project.state_path.read_bytes()
+    draft = project.load_interview()
+    args = argparse.Namespace(project_dir=str(project.project_dir), component_id=None)
+    with redirect_stdout(StringIO()) as output:
+        cmd_status(args)
+    lines = output.getvalue().splitlines()
+    args.json_output = True
+    with redirect_stdout(StringIO()) as output:
+        cmd_status(args)
+    raw = output.getvalue()
+    summary = json.loads(raw)["interview"]
+    assert before == (contents(project), project.state_path.read_bytes())
+    if draft is None:
+        assert summary is None and not any(line.startswith("Interview:") for line in lines)
+        return
+
+    questions = draft.questions
+    answers = draft.user_answers
+    n = sum(q in answers for q in questions)
+    assert summary == {"questions": len(questions), "answered": n, "approved": draft.approved}
+    assert all(value not in raw for value in [*questions, *answers, *answers.values()])
+    rows = [
+        f'  [answered] "{q}" -> "{answers[q]}"' if q in answers else f'  [pending]  "{q}"'
+        for q in questions
+    ]
+    assert [line for line in lines if line.startswith(("  [answered]", "  [pending]"))] == rows
+    flag = "approved" if draft.approved else "not approved"
+    expected = f"Interview: {len(rows)} questions, {n} answered ({len(rows) - n} pending) — {flag}"
+    assert [line for line in lines if line.startswith("Interview:")] == [expected]
+
+
+def approve(project, mode):
+    draft = project.load_interview()
+    before = contents(project)
+    args = argparse.Namespace(
+        project_dir=str(project.project_dir), interactive=mode not in ("approve", "missing"),
+    )
+    gaps = [] if not draft else list(dict.fromkeys(
+        q for q in draft.questions if q not in draft.user_answers
+    ))
+    prompts = []
+    committed = {}
+
+    def reply(prompt):
+        q = gaps[len(prompts)]
+        assert f"Q: {q}\n" in prompt
+        prompts.append(q)
+        if mode == "interrupt" and len(prompts) == min(2, len(gaps)):
+            raise EOFError
+        if mode == "overlap" and len(prompts) == 1:
+            # Finish a second real approval while the first command waits for input.
+            approve(project, "type")
+            committed.update(project.load_interview().user_answers)
+        return "  amber  " if mode in ("type", "interrupt") else ""
+
+    with patch("builtins.input", reply), redirect_stdout(StringIO()) as output:
+        if mode == "interrupt" and gaps and not draft.approved:
+            with pytest.raises(EOFError):
+                cmd_approve(args)
+            assert prompts == gaps[:2]
+            assert contents(project) == before
+            return
+        cmd_approve(args)
+
+    if not draft or draft.approved:
+        assert not prompts and contents(project) == before
+        return
+    saved = project.load_interview()
+    assert saved.approved and saved.questions == draft.questions
+    assert saved.user_answers.items() >= draft.user_answers.items()
+    if committed:
+        assert saved.user_answers == committed
+        return
+
+    assert prompts == (gaps if args.interactive else [])
+    expected = dict(draft.user_answers)
+    for q in gaps:
+        expected[q] = "amber" if mode == "type" else DEFAULTS[q]
+    assert saved.user_answers == expected
+    rows = [line for line in output.getvalue().splitlines() if line.startswith("  Q:")]
+    assert len(rows) == len(saved.audited_answers) == len(draft.questions)
+    for q, audit, row in zip(draft.questions, saved.audited_answers, rows, strict=True):
+        assert audit.answer == expected[q] and row.endswith(f'"{audit.answer}"')
+        if draft.audited_answers or (q in gaps and mode != "type"):
+            assert audit.source == AnswerSource.CLI_APPROVE
+            assert "[auto," in row
+            if q == INK:
+                assert audit.confidence == 0.5
+        else:
+            assert audit.source == AnswerSource.USER_INTERACTIVE
+            assert "[user]" in row
+
+
+def edit(project, action):
+    draft = project.load_interview()
+    if not draft or draft.approved:
+        return
+    if action == "save":
+        for q in draft.questions:
+            if q not in draft.user_answers:
+                draft.user_answers[q] = "violet"
+                break
+    elif INK in draft.user_answers and draft.questions.count(INK) == 1 and not draft.audited_answers:
+        draft.questions[0] = "Ink color?"
+    project.save_interview(draft)
+    assert project.load_interview() == draft
+
+
+def test_overlap_preserves_answer_committed_during_prompt(tmp_path):
+    project = start(tmp_path, "fresh")
+    approve(project, "overlap")
+    assert project.load_interview().user_answers == {INK: "amber"}
+
+
+def test_recorded_default_stays_automatic(tmp_path):
+    approve(start(tmp_path, "audited"), "approve")
+
+
+def test_repeated_default_stays_automatic(tmp_path):
+    approve(start(tmp_path, "duplicate"), "approve")
+
+
+def test_status_counts_repeated_rows(tmp_path):
+    project = start(tmp_path, "duplicate")
+    edit(project, "save")
+    check_status(project)
+
+
+def test_status_ignores_retired_answer(tmp_path):
+    project = start(tmp_path, "fresh")
+    edit(project, "save")
+    edit(project, "revise")
+    check_status(project)
+
+
+@pytest.mark.parametrize("kind", ["fresh", "partial"])
+def test_interrupted_approval_leaves_draft_unchanged(tmp_path, kind):
+    approve(start(tmp_path, kind), "interrupt")
+
+
+def test_repeated_approval_preserves_saved_answers(tmp_path):
+    project = start(tmp_path, "partial")
+    approve(project, "type")
+    approve(project, "approve")
+
+
+def test_missing_interview_stays_missing(tmp_path):
+    project = start(tmp_path, "missing")
+    approve(project, "missing")
+    check_status(project)
+
+
+def test_seeded_approval_sessions(tmp_path):
+    started = time.monotonic()
+    failures = []
+    for seed in range(1, 11):
+        root = tmp_path / str(seed)
+        project = start(root / "0", "fresh")
+        rng = random.Random(seed)
+        actions = rng.choices(list(ODDS), weights=list(ODDS.values()), k=50)
+        for step, action in enumerate(actions, 1):
+            try:
+                if action in ("fresh", "partial", "audited", "duplicate", "missing"):
+                    project = start(root / str(step), action)
+                    if action == "missing":
+                        approve(project, action)
+                elif action in ("save", "revise"):
+                    edit(project, action)
+                elif action == "repeat":
+                    approve(project, "approve")
+                    approve(project, "approve")
+                else:
+                    approve(project, action)
+            except AssertionError as error:
+                failures.append(f"seed {seed}, step {step}, {action}: {error}")
+            try:
+                check_status(project)
+            except AssertionError as error:
+                failures.append(f"seed {seed}, step {step}, status after {action}: {error}")
+    assert time.monotonic() - started < 30
+    assert not failures, "\n".join(failures)

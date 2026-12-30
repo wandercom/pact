@@ -951,7 +951,7 @@ def cmd_status(args: argparse.Namespace) -> None:
     interview = project.load_interview()
     if interview:
         total_q = len(interview.questions)
-        answered = len(interview.user_answers)
+        answered = sum(q in interview.user_answers for q in interview.questions)
         pending = total_q - answered
         approved_str = "approved" if interview.approved else "not approved"
         print(f"\nInterview: {total_q} questions, {answered} answered ({pending} pending) — {approved_str}")
@@ -1693,7 +1693,12 @@ def cmd_approve(args: argparse.Namespace) -> None:
     from pact.daemon import send_signal
 
     project = ProjectManager(args.project_dir)
-    interview = project.load_interview()
+    if not project.interview_path.exists():
+        print("No interview found.")
+        return
+
+    with project._file_lock("interview"):
+        interview = project.load_interview()
 
     if not interview:
         print("No interview found.")
@@ -1702,62 +1707,73 @@ def cmd_approve(args: argparse.Namespace) -> None:
     if interview.approved:
         print("Already approved.")
     else:
-        interactive = getattr(args, "interactive", False)
-        answer_sources: list[tuple[str, str, str, float]] = []  # (question, answer, source, confidence)
+        from datetime import datetime, timezone
+        from pact.schemas import AuditedAnswer, AnswerSource
 
+        interactive = getattr(args, "interactive", False)
+        original = interview
+        interview = original.model_copy(deep=True)
+        recorded = {audit.question_id: audit for audit in interview.audited_answers}
+        by_question: dict[str, AuditedAnswer] = {}
         for i, q in enumerate(interview.questions):
-            if q in interview.user_answers:
-                # Already answered by user (via pact answer)
-                answer_sources.append((q, interview.user_answers[q], "user", 1.0))
+            audit = recorded.get(f"q_{i:03d}")
+            if audit and audit.answer == interview.user_answers.get(q):
+                by_question[q] = audit
+
+        interview.audited_answers = []
+        for i, q in enumerate(interview.questions):
+            question_id = f"q_{i:03d}"
+            if q in by_question:
+                interview.audited_answers.append(
+                    by_question[q].model_copy(update={"question_id": question_id})
+                )
                 continue
 
-            if interactive:
-                auto_answer, confidence = match_answer_to_question(
-                    q, interview.assumptions, question_index=i,
-                )
-                user_input = input(
-                    f"\nQ: {q}\n  [auto: {auto_answer} (confidence: {confidence:.1f})]\n  A: "
-                ).strip()
-                if user_input:
-                    interview.user_answers[q] = user_input
-                    answer_sources.append((q, user_input, "user", 1.0))
-                else:
-                    interview.user_answers[q] = auto_answer
-                    answer_sources.append((q, auto_answer, "auto", confidence))
-            else:
+            source = AnswerSource.USER_INTERACTIVE
+            confidence = 1.0
+            if q not in interview.user_answers:
                 answer, confidence = match_answer_to_question(
                     q, interview.assumptions, question_index=i,
                 )
+                source = AnswerSource.CLI_APPROVE
+                if interactive:
+                    user_input = input(
+                        f"\nQ: {q}\n  [auto: {answer} (confidence: {confidence:.1f})]\n  A: "
+                    ).strip()
+                    if user_input:
+                        answer = user_input
+                        source = AnswerSource.USER_INTERACTIVE
+                        confidence = 1.0
                 interview.user_answers[q] = answer
-                answer_sources.append((q, answer, "auto", confidence))
 
-        interview.approved = True
-
-        # Build audited answers with provenance
-        from datetime import datetime, timezone
-        from pact.schemas import AuditedAnswer, AnswerSource
-        interview.audited_answers = [
-            AuditedAnswer(
-                question_id=f"q_{i:03d}",
-                answer=ans,
-                source=AnswerSource.USER_INTERACTIVE if src == "user" else AnswerSource.CLI_APPROVE,
-                confidence=conf,
+            audit = AuditedAnswer(
+                question_id=question_id,
+                answer=interview.user_answers[q],
+                source=source,
+                confidence=confidence,
                 timestamp=datetime.now(timezone.utc).isoformat(),
             )
-            for i, (_, ans, src, conf) in enumerate(answer_sources)
-        ]
+            by_question[q] = audit
+            interview.audited_answers.append(audit)
 
-        project.save_interview(interview)
+        # Never hold the lock across a prompt or replace a newer draft.
+        with project._file_lock("interview"):
+            if project.load_interview() != original:
+                print("Interview changed during approval. Check status before retrying.")
+                return
+            interview.approved = True
+            project.save_interview(interview)
 
         # Print answer summary
         print("Interview approved. Answer summary:")
-        for q, answer, source, confidence in answer_sources:
+        for q, audit in zip(interview.questions, interview.audited_answers):
+            answer = audit.answer
             truncated_q = q[:60] + "..." if len(q) > 60 else q
             truncated_a = answer[:50] + "..." if len(answer) > 50 else answer
-            if source == "user":
+            if audit.source not in (AnswerSource.CLI_APPROVE, AnswerSource.AUTO_ASSUMPTION):
                 print(f'  Q: "{truncated_q}" -> [user] "{truncated_a}"')
             else:
-                print(f'  Q: "{truncated_q}" -> [auto, {confidence:.1f}] "{truncated_a}"')
+                print(f'  Q: "{truncated_q}" -> [auto, {audit.confidence:.1f}] "{truncated_a}"')
 
     # Signal daemon if running
     sent = send_signal(args.project_dir, "approved")
