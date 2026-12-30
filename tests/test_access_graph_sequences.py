@@ -1,0 +1,152 @@
+"""Access graph regressions across saved contract and suite edits."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import random
+from pathlib import Path
+
+import pytest
+
+from pact.access_graph import generate_access_graph, save_access_graph
+from pact.contracts import validate_all_contracts
+from pact.project import ProjectManager
+from pact.schemas import (
+    ComponentContract,
+    ContractTestSuite,
+    DecompositionNode,
+    DecompositionTree,
+    FunctionContract,
+    TestCase,
+)
+
+SCENES = ("rise", "fall")
+CHILDREN = [*SCENES, "paper_moon"]
+EXPECTED_EDGES = {
+    ("show", "rise"),
+    ("show", "fall"),
+    ("show", "paper_moon"),
+    ("rise", "paper_moon"),
+    ("fall", "paper_moon"),
+}
+
+
+def _suite(cid: str) -> ContractTestSuite:
+    return ContractTestSuite(
+        component_id=cid,
+        contract_version=1,
+        test_cases=[TestCase(
+            id=f"cue_{cid}", description="Check the stage cue",
+            function="cue", category="happy_path",
+            assertions=[f"cue() == '{cid}'"],
+        )],
+        generated_code=f"def test_cue():\n    assert cue() == '{cid}'\n",
+    )
+
+
+@pytest.fixture
+def show(tmp_path: Path) -> ProjectManager:
+    pm = ProjectManager(tmp_path / "show")
+    pm.init()
+    tree = DecompositionTree(root_id="show")
+    for cid in ["show", *CHILDREN]:
+        node = DecompositionNode(
+            component_id=cid, name=cid.title(), description=f"Stage cue for {cid}",
+            children=CHILDREN if cid == "show" else [],
+            parent_id="" if cid == "show" else "show",
+            depth=0 if cid == "show" else 1,
+        )
+        tree.nodes[cid] = node
+        pm.save_contract(ComponentContract(
+            component_id=cid, name=node.name, description=node.description,
+            functions=[FunctionContract(
+                name="cue", description="Return the stage cue", inputs=[], output_type="str",
+            )],
+            dependencies=["paper_moon"] if cid in SCENES else node.children,
+        ))
+        pm.save_test_suite(_suite(cid))
+    pm.save_tree(tree)
+    return pm
+
+
+def _edit(pm: ProjectManager, scene: str, spelling: str):
+    contract = pm.load_contract(scene)
+    assert contract is not None
+    contract.dependencies = [spelling]
+    pm.save_contract(contract)
+
+
+def _interrupt(pm: ProjectManager, scene: str):
+    path = pm.project_dir / "tests" / scene / "contract_test_suite.json"
+    path.write_text('{"component_id":')
+
+
+def _check(pm: ProjectManager, interrupted: set[str]):
+    tree = pm.load_tree()
+    assert tree is not None
+    suites = pm.load_all_test_suites()
+    assert set(suites) == set(tree.nodes) - interrupted
+    result = validate_all_contracts(tree, pm.load_all_contracts(), suites, pm.project_dir)
+    assert result.passed == (not interrupted), result.details
+    errors = [detail for detail in result.details if not detail.startswith("[warning]")]
+    assert sorted(errors) == sorted(f"Component '{cid}' missing test suite" for cid in interrupted)
+
+    graph = generate_access_graph(pm)
+    save_access_graph(pm, graph)
+    saved = json.loads((pm.project_dir / "access_graph.json").read_text())
+    assert saved["project"] == "show"
+    assert sorted(entry["id"] for entry in saved["components"]) == sorted(["show", *CHILDREN])
+    for entry in saved["components"]:
+        cid = entry["id"]
+        contract = pm.project_dir / "contracts" / cid / "interface.json"
+        suite = pm.project_dir / "tests" / cid / "contract_test_suite.json"
+        assert entry["contract_hash"] == hashlib.sha256(contract.read_bytes()).hexdigest()
+        assert entry["test_hash"] == hashlib.sha256(suite.read_bytes()).hexdigest()
+
+    for summary in (graph, saved):
+        edges = summary["edges"]
+        assert {(edge["from"], edge["to"]) for edge in edges} == EXPECTED_EDGES
+        assert len(edges) == 5
+
+
+@pytest.mark.parametrize("spelling", ["PAPER_MOON", "moon_paper"])
+def test_rise_dependency_alias(show: ProjectManager, spelling: str):
+    _check(show, set())
+    _edit(show, "rise", spelling)
+    _check(show, set())
+
+
+def test_interrupted_suite_replacement(show: ProjectManager):
+    _edit(show, "rise", "PAPER_MOON")
+    _interrupt(show, "rise")
+    _check(show, {"rise"})
+    show.save_test_suite(_suite("rise"))
+    _check(show, set())
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_access_graph_sequence(show: ProjectManager, seed: int):
+    rng = random.Random(seed)
+    interrupted: set[str] = set()
+    _check(show, interrupted)
+    for _ in range(50):
+        action = rng.choices(
+            ["edit", "retry", "interrupt", "replace", "regenerate"],
+            weights=[40, 15, 10, 20, 15],
+        )[0]
+        scene = rng.choice(SCENES)
+        if action == "edit":
+            _edit(show, scene, rng.choice(["paper_moon", "PAPER_MOON", "moon_paper"]))
+        elif action == "retry":
+            contract = show.load_contract(scene)
+            assert contract is not None
+            show.save_contract(contract)
+        elif action == "interrupt":
+            _interrupt(show, scene)
+            interrupted.add(scene)
+        elif action == "replace":
+            show.save_test_suite(_suite(scene))
+            interrupted.discard(scene)
+        # Regeneration alone also exercises retries without any new writes.
+        _check(show, interrupted)
