@@ -7,6 +7,7 @@ same standards brief so implementations stay consistent.
 
 from __future__ import annotations
 
+import ast
 import re
 from collections import Counter
 from dataclasses import dataclass, field
@@ -48,6 +49,18 @@ class GlobalStandards:
         )
 
 
+def _summary_type(type_ref: str) -> str:
+    """Normalize generic annotation spacing without editing the contract."""
+    ref = type_ref.strip()
+    if "[" in ref:
+        try:
+            return ast.unparse(ast.parse(ref, mode="eval"))
+        except (SyntaxError, ValueError, RecursionError):
+            # Contracts can also contain non-Python type references.
+            pass
+    return ref
+
+
 def collect_standards(
     contracts: dict[str, ComponentContract],
     sops: str = "",
@@ -76,7 +89,7 @@ def collect_standards(
                     # Keep repeated names distinguishable by their original spelling.
                     counts = Counter(field.name for field in t.fields)
                     fields_str = ", ".join(
-                        f"{f.name}: {f.type_ref if counts[f.name] > 1 else f.type_ref.strip()}"
+                        f"{f.name}: {f.type_ref if counts[f.name] > 1 else _summary_type(f.type_ref)}"
                         for f in sorted(
                             t.fields, key=lambda field: (field.name, field.type_ref)
                         )
