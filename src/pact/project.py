@@ -522,12 +522,22 @@ class ProjectManager:
                 standards.json, tasks.json, analysis.json, checklist.json,
                 design.json). Default False.
         """
-        if self._pact_dir.exists():
-            shutil.rmtree(self._pact_dir)
-        self._pact_dir.mkdir(exist_ok=True)
-        self._contracts_dir.mkdir(exist_ok=True)
-        self._impl_dir.mkdir(exist_ok=True)
-        self._comp_dir.mkdir(exist_ok=True)
+        if self._pact_dir.is_symlink():
+            raise OSError(f"Cannot clear state through a symlink: {self._pact_dir}")
+        with self._file_lock("state"), self._file_lock("audit"):
+            # Keep the lock files in place so waiting and new callers lock
+            # the same inodes across a restart.
+            locks = {self._lock_file("state"), self._lock_file("audit")}
+            for path in self._pact_dir.iterdir():
+                if path in locks:
+                    continue
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
+            self._contracts_dir.mkdir(exist_ok=True)
+            self._impl_dir.mkdir(exist_ok=True)
+            self._comp_dir.mkdir(exist_ok=True)
 
         if include_deliverables:
             for d in (
