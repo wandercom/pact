@@ -1,5 +1,6 @@
 """Replay phase completions within a revised timetable contract."""
 import random
+import sys
 
 import pytest
 
@@ -91,6 +92,35 @@ def test_duplicate_contract_after_paired_tests():
     _record(ws, events, ("times", "contract"))
     assert ws.compute_ready_set() == [("times", "implement")]
     _record(ws, events, ("times", "implement"))
+    assert ws.compute_ready_set() == [("display", "implement")]
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_retry_leaf_implementation(interrupted):
+    events = INITIAL + [("times", "test"), ("display", "test")]
+    ws = _load(events)
+    action = ("times", "implement")
+
+    def interrupt_after_assignment(frame, event, arg):
+        if frame.f_code is not WavefrontScheduler.advance.__code__:
+            return None
+        if event == "line" and ws.states["times"].current_phase == "implement":
+            raise KeyboardInterrupt
+        return interrupt_after_assignment
+
+    if interrupted:
+        previous = sys.gettrace()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                sys.settrace(interrupt_after_assignment)
+                ws.advance(*action)
+        finally:
+            sys.settrace(previous)
+    else:
+        ws.advance(*action)
+
+    _record(ws, events, action)
+    assert ws.states["times"].current_phase == "complete"
     assert ws.compute_ready_set() == [("display", "implement")]
 
 
