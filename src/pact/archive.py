@@ -103,16 +103,16 @@ def extract_slug(path: Path) -> str:
 
 
 def _unique_dir(parent: Path, slug: str) -> Path:
-    """Find a unique subdirectory: parent/slug, parent/slug-2, ..."""
+    """Claim a session directory atomically so writers never share a destination."""
     candidate = parent / slug
-    if not candidate.exists():
-        return candidate
-    for i in range(2, 10000):
-        candidate = parent / f"{slug}-{i}"
-        if not candidate.exists():
+    suffix = 2
+    while True:
+        try:
+            candidate.mkdir()
             return candidate
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    return parent / f"{slug}-{ts}"
+        except FileExistsError:
+            candidate = parent / f"{slug}-{suffix}"
+            suffix += 1
 
 
 def archive_artifacts(
@@ -159,7 +159,6 @@ def archive_artifacts(
 
     archive_base.mkdir(parents=True, exist_ok=True)
     subdir = _unique_dir(archive_base, slug)
-    subdir.mkdir(parents=True, exist_ok=True)
 
     archived: list[tuple[Path, Path]] = []
     for path in existing:

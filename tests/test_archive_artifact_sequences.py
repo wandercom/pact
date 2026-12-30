@@ -131,13 +131,13 @@ def test_artifact_sequence(tmp_path, seed):
         }, (seed, step, action, mode)
 
 
-def test_concurrent_same_heading(tmp_path):
+def _archive_pair(tmp_path, second_heading):
     base = tmp_path / "archive"
     originals = {}
-    for name in ("a", "b"):
+    for name, heading in (("a", "Grid"), ("b", second_heading)):
         source = tmp_path / name / "task.md"
         source.parent.mkdir()
-        originals[source] = f"# Grid\nBody {name}\n".encode()
+        originals[source] = f"# {heading}\nBody {name}\n".encode()
         source.write_bytes(originals[source])
 
     barrier = Barrier(2, timeout=5)
@@ -157,6 +157,22 @@ def test_concurrent_same_heading(tmp_path):
             for source in originals
         ]
         results = [future.result() for future in futures]
+    return base, originals, results
+
+
+def test_concurrent_distinct_slugs(tmp_path):
+    base, originals, results = _archive_pair(tmp_path, "Cloud")
+    assert [session for session, _ in results] == [base / "grid", base / "cloud"]
+    assert [moves[0][1].read_bytes() for _, moves in results] == list(originals.values())
+
+
+def test_concurrent_slug_suffix(tmp_path):
+    base, _, results = _archive_pair(tmp_path, "Grid")
+    assert {session for session, _ in results} == {base / "grid", base / "grid-2"}
+
+
+def test_concurrent_same_heading(tmp_path):
+    base, originals, results = _archive_pair(tmp_path, "Grid")
 
     destinations = []
     for source, (session, moves) in zip(originals, results, strict=True):
