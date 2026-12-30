@@ -1312,6 +1312,8 @@ async def cmd_run(args: argparse.Namespace) -> None:
 
     print(format_run_summary(state))
     _kindex_publish_project(args.project_dir)
+    if state.status == "failed":
+        sys.exit(1)
 
 
 async def cmd_daemon(args: argparse.Namespace) -> None:
