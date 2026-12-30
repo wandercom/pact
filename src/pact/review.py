@@ -132,6 +132,8 @@ def _advocate_report_error(artifact: Path) -> str:
         return f"advocate wrote an unreadable JSON report: {exc}"
     if not isinstance(data, dict):
         return "advocate JSON report must be an object"
+    if "persona_reports" not in data and "findings" not in data:
+        return "advocate JSON report must contain persona_reports or findings"
 
     persona_reports = data.get("persona_reports", [])
     if not isinstance(persona_reports, list):
