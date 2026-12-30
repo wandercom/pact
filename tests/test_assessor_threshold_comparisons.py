@@ -104,6 +104,35 @@ def test_lower_threshold_adds_one_package_hub_warning(tmp_path):
     assert hubs(after) == [("core.py", 6, FindingSeverity.warning)]
 
 
+@pytest.mark.parametrize(("initializer", "target"), [
+    (
+        'import sys\nif sys.platform == "win32":\n    core = "windows"\nelse:\n    core = "unix"\n',
+        "__init__.py",
+    ),
+    ('from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    core = "unused"\n', "core.py"),
+])
+def test_conditional_package_binding(tmp_path, initializer, target):
+    root = tmp_path / "sample"
+    _make_py(root, "__init__.py", initializer)
+    _make_py(root, "core.py", "def item(): return 1\n")
+    for i in range(6):
+        use = "core.upper()" if target == "__init__.py" else "core.item()"
+        _make_py(root, f"read{i}.py", f"from sample import core\nvalue = {use}\n")
+
+    for thresholds in (None, {"hub_fan_in_warning": 5}):
+        report = assess_codebase(root, thresholds=thresholds)
+        metrics = {m.path: m for m in report.module_metrics}
+        for path in ("__init__.py", "core.py"):
+            assert metrics[path].fan_in == (6 if path == target else 0)
+        for i in range(6):
+            assert metrics[f"read{i}.py"].imports == [target]
+        hubs = [
+            (f.module_path, f.severity) for f in report.findings
+            if f.category == AssessmentCategory.hub_dependency
+        ]
+        assert hubs == ([(target, FindingSeverity.warning)] if thresholds else [])
+
+
 @pytest.mark.parametrize("option", ["hub_fan_in_warning", "hub_fan_in_warning=bad"])
 def test_invalid_threshold_allows_retry(tmp_path, capsys, option):
     root = _project(tmp_path, 0)

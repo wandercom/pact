@@ -182,9 +182,16 @@ def _package_bindings(init: Path) -> set[str]:
     except (OSError, SyntaxError):
         return set()
 
+    return _bound_names(tree.body)
+
+
+def _bound_names(body: list[ast.stmt]) -> set[str]:
+    """Collect package bindings common to all branches without executing code."""
     names: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+    for node in body:
+        if isinstance(node, ast.If):
+            names.update(_bound_names(node.body) & _bound_names(node.orelse))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names.add(node.name)
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             names.update(
