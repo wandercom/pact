@@ -78,12 +78,11 @@ def _hash_directory(
 
 
 def capture_baseline(component_id: str, project_dir: Path, test_passed: bool = True) -> ArtifactBaseline:
-    """Capture and save current hashes for a component's artifacts.
-    
-    Saves to .pact/baselines/{component_id}.json
-    """
+    """Capture current hashes, saving only passing runs as baselines."""
     baseline = ArtifactBaseline.from_component(component_id, project_dir)
     baseline.test_passed = test_passed
+    if not test_passed:
+        return baseline
     
     baselines_dir = project_dir / ".pact" / "baselines"
     baselines_dir.mkdir(parents=True, exist_ok=True)
@@ -260,13 +259,19 @@ def detect_changed_components(project_dir: Path) -> list[str]:
     changed = []
     # Check all components that have baselines
     for baseline_path in baselines_dir.glob("*.json"):
-        try:
-            baseline = ArtifactBaseline.model_validate_json(baseline_path.read_text())
-        except Exception:
+        component_id = baseline_path.stem
+        baseline = load_baseline(component_id, project_dir)
+        if baseline is None or not baseline.test_passed or baseline.component_id != component_id:
+            changed.append(component_id)
             continue
-        drifts = detect_drift(baseline, project_dir)
-        if drifts:
-            changed.append(baseline.component_id)
+        # Coordinated changes can require reruns without producing drift warnings.
+        current = ArtifactBaseline.from_component(component_id, project_dir)
+        if (
+            current.contract_hash != baseline.contract_hash
+            or current.test_hash != baseline.test_hash
+            or current.impl_hash != baseline.impl_hash
+        ):
+            changed.append(component_id)
 
     # Also include components WITHOUT baselines (new or never verified)
     contracts_dir = project_dir / "contracts"

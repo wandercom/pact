@@ -96,6 +96,12 @@ class DriftSequences(unittest.TestCase):
     def test_tests_only(self):
         self.check_sequence(["tests", "pass"], "tests only")
 
+    def test_tests_only_failed_rerun(self):
+        self.check_sequence(["tests", "fail", "pass"], "tests only failed rerun")
+
+    def test_unchanged_recapture(self):
+        self.check_sequence(["pass"], "unchanged recapture")
+
     def test_removed_contract(self):
         self.check_sequence(["remove", "pass"], "removed contract")
 
