@@ -78,17 +78,20 @@ def _hash_directory(
 
 
 def capture_baseline(component_id: str, project_dir: Path, test_passed: bool = True) -> ArtifactBaseline:
-    """Capture current hashes, saving only passing runs as baselines."""
+    """Record a first failure for discovery, but only replace a baseline on success."""
     baseline = ArtifactBaseline.from_component(component_id, project_dir)
     baseline.test_passed = test_passed
-    if not test_passed:
-        return baseline
     
     baselines_dir = project_dir / ".pact" / "baselines"
     baselines_dir.mkdir(parents=True, exist_ok=True)
     
     path = baselines_dir / f"{component_id}.json"
-    path.write_text(baseline.model_dump_json(indent=2))
+    try:
+        with path.open("w" if test_passed else "x") as stream:
+            stream.write(baseline.model_dump_json(indent=2))
+    except FileExistsError:
+        if test_passed:
+            raise
     
     return baseline
 
@@ -259,7 +262,7 @@ def detect_changed_components(project_dir: Path) -> list[str]:
     changed = []
     # Check all components that have baselines
     for baseline_path in baselines_dir.glob("*.json"):
-        component_id = baseline_path.stem
+        component_id = baseline_path.name.removesuffix(".json")
         baseline = load_baseline(component_id, project_dir)
         if baseline is None or not baseline.test_passed or baseline.component_id != component_id:
             changed.append(component_id)

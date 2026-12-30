@@ -105,6 +105,36 @@ class DriftSequences(unittest.TestCase):
     def test_removed_contract(self):
         self.check_sequence(["remove", "pass"], "removed contract")
 
+    def test_failed_first_run_then_removed_contract_directory(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            display = artifacts(root, "display")["contract"]
+            display.parent.mkdir(parents=True)
+            display.write_text(json.dumps({"dependencies": ["meter"]}))
+            capture_baseline("display", root)
+
+            files = artifacts(root, "meter")
+            contract = files["contract"]
+            contract.parent.mkdir()
+            contract.write_text(json.dumps({"dependencies": []}))
+            files["implementation"].parent.mkdir(parents=True)
+            files["implementation"].write_text("reading = 0\n")
+            capture_baseline("meter", root, test_passed=False)
+            self.assertEqual(selection(root), (["meter"], ["display", "meter"]))
+
+            contract.unlink()
+            contract.parent.rmdir()
+            files["implementation"].write_text("reading = 1\n")
+            self.assertEqual(selection(root), (["meter"], ["display", "meter"]))
+            capture_baseline("meter", root)
+            self.assertEqual(selection(root), ([], []))
+
+    def test_unchanged_empty_component_id(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            capture_baseline("", root)
+            self.assertEqual(selection(root), ([], []))
+
     def test_truncated_baseline(self):
         self.check_sequence(["truncate", "pass"], "truncated baseline")
 
