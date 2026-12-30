@@ -117,6 +117,19 @@ def test_rise_dependency_alias(show: ProjectManager, spelling: str):
     _check(show, set())
 
 
+@pytest.mark.parametrize("dependencies", [
+    ["paper_moon"],
+    ["paper_moon", "PAPER_MOON"],
+    ["paper_moon", "moon_paper"],
+])
+def test_one_edge_per_resolved_target(show: ProjectManager, dependencies: list[str]):
+    contract = show.load_contract("rise")
+    assert contract is not None
+    contract.dependencies = dependencies
+    show.save_contract(contract)
+    _check(show, set())
+
+
 def test_interrupted_suite_replacement(show: ProjectManager):
     _edit(show, "rise", "PAPER_MOON")
     _interrupt(show, "rise")

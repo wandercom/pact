@@ -68,9 +68,11 @@ def generate_access_graph(
     edges = []
     known_ids = list(contracts)
     for cid, contract in contracts.items():
+        seen_targets: set[str] = set()
         for raw_id in contract.dependencies:
             dep_id = raw_id if raw_id in contracts else normalize_dependency_name(raw_id, known_ids)
-            if dep_id is not None:
+            if dep_id is not None and dep_id not in seen_targets:
+                seen_targets.add(dep_id)
                 # Determine data tiers in flight from dependency's data_access
                 dep_contract = contracts[dep_id]
                 tiers = list(set(contract.data_access.reads) & set(dep_contract.data_access.writes))
