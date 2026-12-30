@@ -83,6 +83,38 @@ def test_parked_suite_is_never_reported_synced(parked_project: ProjectManager):
     assert result.get("goodhart", "skipped") == "skipped"
 
 
+@pytest.mark.parametrize("language, filename, data", [
+    ("python", "contract_test.py", b"def test_one(): pass\n"),
+    ("rust", "contract_test.rs", b"#[test] fn one() {}\n"),
+])
+def test_source_only_rename(tmp_path: Path, language: str, filename: str, data: bytes):
+    project = ProjectManager(tmp_path / "code", audit_dir=tmp_path / "audit")
+    project.init()
+    project.config_path.write_text(f"language: {language}\n")
+    audit = project.audit_root / "tests"
+    (audit / "one").mkdir()
+    (audit / "one" / filename).write_bytes(data)
+    (audit / "one").rename(audit / "two")
+
+    assert sync_visible_tests(project) == {"two": "synced"}
+    assert (project.project_dir / "tests" / "two" / filename).read_bytes() == data
+
+
+@pytest.mark.parametrize("cid", ["one", "goodhart"])
+def test_component_after_visible_suite_deletion(tmp_path: Path, cid: str):
+    project = ProjectManager(tmp_path / "code", audit_dir=tmp_path / "audit")
+    project.init()
+    metadata = project.save_test_suite(_suite(cid, 1, "visible"))
+    project.save_goodhart_suite(_suite(cid, 1, "private"))
+    assert sync_visible_tests(project) == {cid: "synced"}
+    project.test_code_path(cid).unlink()
+    metadata.unlink()
+
+    for _ in range(2):
+        assert sync_visible_tests(project) == {cid: "skipped"}
+        assert not (project.project_dir / "tests" / cid / "goodhart").exists()
+
+
 def test_repeated_sync_after_rename_and_deletions(tmp_path: Path):
     project = _project(tmp_path)
     audit = project.audit_root / "tests"

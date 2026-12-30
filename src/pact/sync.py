@@ -41,10 +41,14 @@ def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
         # A moved hidden suite can have any directory name.
         visible = [
             f for f in cid_dir.iterdir()
-            if f.name in {"contract_test.py", "contract_test.test.ts", "contract_test_suite.json"}
+            if f.name in {
+                "contract_test.py", "contract_test.test.ts", "contract_test.rs",
+                "contract_test_suite.json",
+            }
             and not f.is_symlink() and f.is_file()
         ]
-        if cid == "goodhart" and not visible:
+        if not visible:
+            results[cid] = "skipped"
             continue
         dest = synced_tests / cid
         dest.mkdir(parents=True, exist_ok=True)
@@ -52,7 +56,7 @@ def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
         for f in visible:
             shutil.copy2(f, dest / f.name)
 
-        results[cid] = "synced" if visible else "skipped"
+        results[cid] = "synced"
 
     logger.info("Synced visible tests for %d components", len(results))
     return results
