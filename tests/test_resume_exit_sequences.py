@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import socket
 import sys
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from pact import cli
 from pact.config import GlobalConfig
 from pact.lifecycle import format_run_summary
 from pact.project import ProjectManager
+from pact.scheduler import Scheduler
 
 
 _ORIGINAL = "audit_mode: code\n"
@@ -20,6 +22,18 @@ _REPLACEMENT = "budget: 3\nplan_only: true\n"
 
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch) -> ProjectManager:
+    def reject_outbound(*args, **kwargs):
+        pytest.fail("Resume tests must stay offline")
+
+    # 0xff is valid in some locale encodings. Keep the real file read and
+    # let the scheduler handle the resulting UnicodeDecodeError.
+    def load_sops(self: ProjectManager) -> str:
+        return self.sops_path.read_text(encoding="utf-8")
+
+    monkeypatch.setattr(ProjectManager, "load_sops", load_sops)
+    monkeypatch.setattr(Scheduler, "_make_agent", reject_outbound)
+    monkeypatch.setattr(socket.socket, "connect", reject_outbound)
+    monkeypatch.setattr(socket.socket, "connect_ex", reject_outbound)
     monkeypatch.setattr(cli, "load_global_config", GlobalConfig)
     monkeypatch.setattr(cli, "_kindex_publish_project", lambda project_dir: None)
     monkeypatch.setattr("pact.daemon.send_signal", lambda *args: False)
@@ -48,7 +62,9 @@ def _check_run(project, monkeypatch, capsys, expected, *options):
     code = _invoke(project, monkeypatch, "run", *options)
     state = project.load_state()
     assert state.status == expected
-    assert format_run_summary(state) in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert format_run_summary(state) in output
+    assert f"[{state.id}] {expected} " in output
     if state.status == "failed":
         assert code != 0, (options, state.pause_reason)
     else:
