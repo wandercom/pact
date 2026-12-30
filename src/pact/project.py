@@ -681,13 +681,16 @@ class ProjectManager:
         return d
 
     def _normalize_contract(self, contract: ComponentContract) -> None:
-        contract.component_id = canonical_component_name(contract.component_id, self.project_dir)
+        contract.component_id = canonical_component_name(
+            contract.component_id, self.project_dir, audit_root=self.audit_root,
+        )
         contract.dependencies = [
-            canonical_component_name(dep, self.project_dir) for dep in contract.dependencies
+            canonical_component_name(dep, self.project_dir, audit_root=self.audit_root)
+            for dep in contract.dependencies
         ]
         methods: dict[str, list[str]] = {}
         for dep, functions in contract.dependency_contracts.items():
-            key = canonical_component_name(dep, self.project_dir)
+            key = canonical_component_name(dep, self.project_dir, audit_root=self.audit_root)
             methods.setdefault(key, []).extend(functions)
         contract.dependency_contracts = methods
 
@@ -711,7 +714,7 @@ class ProjectManager:
         return path
 
     def load_contract(self, component_id: str) -> ComponentContract | None:
-        component_id = canonical_component_name(component_id, self.project_dir)
+        component_id = canonical_component_name(component_id, self.project_dir, audit_root=self.audit_root)
         path = self._visible_contracts_dir / component_id / "interface.json"
         if not path.exists():
             return None

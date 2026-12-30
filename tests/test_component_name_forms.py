@@ -22,7 +22,7 @@ from pact.drift import (
 from pact.ledger import load_all_ledger_assertions
 from pact.mcp_server import _create_mcp_app
 from pact.project import ProjectManager
-from pact.schemas import ContractTestSuite
+from pact.schemas import ComponentContract, ContractTestSuite
 from tests.test_mcp_server import _add_contract, _setup_project
 
 
@@ -339,6 +339,30 @@ def test_cli(tmp_path, name, command, monkeypatch, capsys):
         attempts.assert_called_once_with(cid)
     else:
         assert "starting fresh" in output
+
+
+@pytest.mark.parametrize("name", ["meter", "Meter"])
+def test_separate_audit_contract(tmp_path, name):
+    code = tmp_path / "code"
+    code.mkdir()
+    audit = tmp_path / "audit"
+    project = ProjectManager(code, audit_dir=audit)
+    meter = ComponentContract(component_id="meter", name="Meter", description="Read")
+    path = project.save_contract(meter)
+    expected = {"meter": meter}
+    if not (audit / "contracts" / name).exists():
+        assert project.load_contract(name) is None
+        other = ComponentContract(component_id=name, name="Other", description="Read")
+        project.save_contract(other)
+        expected[name] = other
+    else:
+        assert path.parent.samefile(audit / "contracts" / name)
+        assert project.load_contract(name) == meter
+        data = json.loads(path.read_text())
+        data["component_id"] = name
+        path.write_text(json.dumps(data))
+    assert project.load_contract(name) == expected.get(name, meter)
+    assert project.load_all_contracts() == expected
 
 
 def test_misplaced_contract(tmp_path):

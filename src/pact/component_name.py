@@ -21,7 +21,9 @@ def component_name_cache():
         _entries.reset(token)
 
 
-def canonical_component_name(component_id: str, project_dir: Path) -> str:
+def canonical_component_name(
+    component_id: str, project_dir: Path, *, audit_root: Path | None = None,
+) -> str:
     """Return the on-disk spelling of a component relative to its project."""
     if not component_id or not str(component_id).strip():
         raise ValueError("Component name cannot be empty")
@@ -47,12 +49,19 @@ def canonical_component_name(component_id: str, project_dir: Path) -> str:
 
     # A logical component may exist only in an artifact tree. Use directory
     # entries for case-only renames, but never fold distinct directories.
+    audit = audit_root or root
+    bases = (
+        (root / "src", root),
+        (audit / "contracts", audit),
+        (root, root),
+        (audit / "tests", audit),
+    )
     name = Path()
     for part in relative.parts:
         spelling = None
-        for base in (root / "src", root / "contracts", root, root / "tests"):
+        for base, owner in bases:
             candidate = base / name / part
-            if not candidate.resolve().is_relative_to(root):
+            if not candidate.resolve().is_relative_to(owner):
                 raise ValueError(f"Component path outside repository: {component_id}")
             if spelling is None and candidate.is_dir():
                 cache = _entries.get()
