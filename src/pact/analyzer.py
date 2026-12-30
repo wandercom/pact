@@ -6,7 +6,7 @@ No LLM calls required.
 
 from __future__ import annotations
 
-
+from pact.contracts import extract_base_types
 from pact.schemas import (
     ComponentContract,
     ContractTestSuite,
@@ -195,6 +195,11 @@ def _check_consistency(
     """Check consistency between tree structure and contracts."""
     findings: list[AnalysisFinding] = []
 
+    declared_types = {
+        cid: {spec.name for spec in contract.types}
+        for cid, contract in contracts.items()
+    }
+
     for cid, contract in contracts.items():
         node = tree.nodes.get(cid)
         if not node:
@@ -220,26 +225,26 @@ def _check_consistency(
         # Cross-boundary type references should resolve
         for fn in contract.functions:
             for inp in fn.inputs:
-                if "." in inp.type_ref:
-                    ref_component, ref_type = inp.type_ref.split(".", 1)
-                    if ref_component not in contracts:
-                        findings.append(AnalysisFinding(
-                            id=_next_id(counter),
-                            severity=FindingSeverity.warning,
-                            category=FindingCategory.consistency,
-                            component_id=cid,
-                            description=f"Cross-boundary type reference '{inp.type_ref}' in '{fn.name}' references unknown component",
-                            suggestion=f"Ensure component '{ref_component}' exists and has the referenced type",
-                        ))
-                    elif not any(t.name == ref_type for t in contracts[ref_component].types):
-                        findings.append(AnalysisFinding(
-                            id=_next_id(counter),
-                            severity=FindingSeverity.warning,
-                            category=FindingCategory.consistency,
-                            component_id=cid,
-                            description=f"Cross-boundary type reference '{inp.type_ref}' in '{fn.name}' references unknown type",
-                            suggestion=f"Ensure component '{ref_component}' defines type '{ref_type}'",
-                        ))
+                for ref in extract_base_types(inp.type_ref):
+                    ref_component, separator, ref_type = ref.partition(".")
+                    if not separator:
+                        continue
+                    if ref_component not in declared_types:
+                        problem = "unknown component"
+                        suggestion = f"Ensure component '{ref_component}' exists and has the referenced type"
+                    elif ref_type not in declared_types[ref_component]:
+                        problem = "unknown type"
+                        suggestion = f"Ensure component '{ref_component}' defines type '{ref_type}'"
+                    else:
+                        continue
+                    findings.append(AnalysisFinding(
+                        id=_next_id(counter),
+                        severity=FindingSeverity.warning,
+                        category=FindingCategory.consistency,
+                        component_id=cid,
+                        description=f"Cross-boundary type reference '{ref}' in '{fn.name}' references {problem}",
+                        suggestion=suggestion,
+                    ))
 
     return findings
 
