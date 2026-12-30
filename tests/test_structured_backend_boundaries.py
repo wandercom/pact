@@ -68,19 +68,42 @@ def _backend(budget, *responses):
 
 
 class TestStructuredRequests:
-    def _assess_choice(self, arguments):
+    def _assess_choice(self, arguments, model=Choice):
         response = _response(None)
         call = MagicMock()
         call.function.arguments = arguments
         response.choices[0].message.tool_calls = [call]
         backend = _backend(RecordingBudget(), response)
 
-        result = asyncio.run(backend.assess(Choice, "Extract", "System"))
+        result = asyncio.run(backend.assess(model, "Extract", "System"))
 
         request = backend._client.chat.completions.create.await_args.kwargs
         schema = request["tools"][0]["function"]["parameters"]
         assert schema["required"] == ["x"]
         return result, schema["properties"]["x"]
+
+    @pytest.mark.parametrize("branch, needs_null", [({}, True), ({"type": "integer"}, False)])
+    def test_defaulted_nested_one_of_accepts_null_once(self, branch, needs_null):
+        class NestedChoice(BaseModel):
+            x: str | int = Field(
+                "a",
+                json_schema_extra={
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": ["integer", "null"], "oneOf": [branch, {"type": "null"}]},
+                    ],
+                },
+            )
+
+        result, prop = self._assess_choice('{"x":null}', NestedChoice)
+
+        assert result == (NestedChoice(x="a"), 31, 7)
+        expected = NestedChoice.model_json_schema()["properties"]["x"]
+        expected.pop("default")
+        # With {}, both oneOf branches match null, so the outer union needs its own null.
+        if needs_null:
+            expected["anyOf"].append({"type": "null"})
+        assert prop == expected
 
     def test_defaulted_choice_accepts_null(self):
         result, prop = self._assess_choice('{"x":null}')
@@ -197,6 +220,17 @@ class TestStrictSchemaBoundaries:
         assert child["properties"]["value"]["type"] == "integer"
         variants = child["properties"]["label"]["anyOf"]
         assert sorted(v["type"] for v in variants) == ["null", "string"]
+
+    @pytest.mark.parametrize("keyword", ["anyOf", "oneOf"])
+    def test_array_items_inside_union_are_strict(self, keyword):
+        child = Item.model_json_schema()
+        field = {keyword: [{"type": "string"}, {"type": "array", "items": child}]}
+        schema = {"type": "object", "properties": {"entry": field}}
+
+        _prepare_strict_schema(schema)
+
+        assert child["additionalProperties"] is False
+        assert set(child["required"]) == {"value", "label"}
 
     def test_defaulted_union_accepts_null_once(self):
         variants = [{"type": "string"}, {"type": "integer"}]

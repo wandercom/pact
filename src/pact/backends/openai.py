@@ -297,7 +297,10 @@ def _prepare_strict_schema(schema: dict) -> None:
 
 
 def _allows_null(schema: dict) -> bool:
-    """Recognize explicit null types in a union, including nested variants."""
+    """Check whether a union variant accepts null, including nested variants."""
+    if not schema:
+        # An empty schema matches every value, including null in a oneOf.
+        return True
     value_type = schema.get("type")
     if isinstance(value_type, list):
         if "null" not in value_type:
