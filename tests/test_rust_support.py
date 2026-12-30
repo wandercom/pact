@@ -10,11 +10,13 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import subprocess
 import textwrap
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -54,6 +56,29 @@ from pact.schemas_testgen import (
     SecurityAuditReport,
     SourceFile,
 )
+
+
+def test_native_rust_compiler_keeps_rustup_home_under_isolated_home(tmp_path, monkeypatch):
+    from pact.native_runner import run_native_suite
+
+    monkeypatch.setenv("HOME", str(tmp_path / "isolated"))
+    monkeypatch.setenv("RUSTUP_HOME", str(tmp_path / "toolchains"))
+    monkeypatch.setenv("RUSTUP_AUTO_INSTALL", "0")
+    impl = tmp_path / "src"
+    impl.mkdir()
+    (impl / "math.rs").write_text("pub fn twice(n: i32) -> i32 { n * 2 }")
+    suite = tmp_path / "contract_test.rs"
+    suite.write_text("#[test] fn doubles() { assert_eq!(crate::math::twice(2), 4); }")
+    compiler = AsyncMock(return_value=(1, "", "compiler unavailable"))
+    monkeypatch.setattr("pact.native_runner._run_test_subprocess", compiler)
+
+    asyncio.run(run_native_suite(suite, impl, "rust", None, None, 30))
+    compiler.assert_awaited_once()
+    command, env, *_ = compiler.await_args.args
+    assert command[0] == "rustc"
+    assert env["HOME"] == str(tmp_path / "isolated")
+    assert env["RUSTUP_HOME"] == str(tmp_path / "toolchains")
+    assert env["RUSTUP_AUTO_INSTALL"] == "0"
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────

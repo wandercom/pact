@@ -41,6 +41,9 @@ def pact(tmp_path):
         "GOPROXY": "off",
         "GOTOOLCHAIN": "local",
         "CARGO_NET_OFFLINE": "true",
+        # Keep the installed toolchain visible under the isolated HOME.
+        "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
+        "RUSTUP_AUTO_INSTALL": "0",
     }
 
     def run(*args, model_project=None, implementation_response="correct", env_overrides=None,

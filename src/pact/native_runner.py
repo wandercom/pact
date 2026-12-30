@@ -298,7 +298,11 @@ async def run_native_suite(
         if environment
         else {"PATH": os.environ.get("PATH", os.defpath)}
     )
-    for name in ("HOME", "TMPDIR", "GOCACHE", "SDKROOT"):
+    inherited = ("HOME", "TMPDIR", "GOCACHE", "SDKROOT")
+    if language == "rust":
+        # Both rustc and cargo can be rustup proxies with a separate toolchain home.
+        inherited += ("RUSTUP_HOME", "RUSTUP_AUTO_INSTALL")
+    for name in inherited:
         if name in os.environ:
             env.setdefault(name, os.environ[name])
     try:
