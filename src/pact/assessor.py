@@ -215,10 +215,13 @@ def _build_import_graph(
             continue
 
         imports = _extract_imports(tree)
-        for module_name, _names in imports:
-            resolved = _resolve_import(module_name, known_modules)
-            if resolved and resolved != rel:
-                graph.setdefault(rel, set()).add(resolved)
+        for module_name, names in imports:
+            base = _resolve_import(module_name, known_modules)
+            # Prefer known submodules; ordinary symbols belong to the base module.
+            targets = [known_modules.get(f"{module_name}.{name}", base) for name in names]
+            for resolved in targets or [base]:
+                if resolved and resolved != rel:
+                    graph.setdefault(rel, set()).add(resolved)
 
     return graph
 
@@ -647,7 +650,7 @@ def render_assessment_markdown(report: AssessmentReport) -> str:
 
     if not report.findings:
         lines.append("No architectural findings.")
-        return "\n".join(lines)
+        lines.append("")
 
     # Group by severity
     for severity, label in [
