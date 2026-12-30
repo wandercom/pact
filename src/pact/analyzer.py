@@ -229,6 +229,8 @@ def _check_consistency(
                 # Only individual names matter, regardless of union or generic depth.
                 for part in re.split(r"[\[\](),|]", inp.type_ref):
                     ref = part.strip()
+                    if ref == "...":
+                        continue
                     ref_component, separator, ref_type = ref.rpartition(".")
                     if not separator:
                         continue

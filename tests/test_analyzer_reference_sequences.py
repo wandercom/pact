@@ -154,6 +154,8 @@ def test_missing_input_type(tmp_project: ProjectManager, cid: str, index: int):
 
 @pytest.mark.parametrize(("ref", "expected"), [
     ("shell.Outline | list[str]", set()),
+    ("shell.Outline | tuple[str, ...]", set()),
+    ("shell.Outlinex | tuple[str, ...]", {"ridge"}),
     ("list[shell.Outlinex]", {"ridge"}),
     ("list[str] | list[shell.Outlinex]", {"ridge"}),
     ("list[" * 1100 + "str" + "]" * 1100, set()),
