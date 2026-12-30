@@ -242,12 +242,11 @@ def _is_strict_compatible(schema: dict) -> bool:
     """Check if a JSON schema is compatible with OpenAI strict mode.
 
     Strict mode can't handle free-form objects (additionalProperties with
-    a type schema, e.g., dict[str, str]). Detect these and fall back.
+    a type schema or true). Detect these and fall back.
     """
     if isinstance(schema, dict):
-        # Free-form dict: additionalProperties is a type schema, not just true/false
         ap = schema.get("additionalProperties")
-        if isinstance(ap, dict):
+        if ap is True or isinstance(ap, dict):
             return False
         for value in schema.values():
             if isinstance(value, dict):
@@ -286,33 +285,31 @@ def _prepare_strict_schema(schema: dict) -> None:
     for prop in schema.get("properties", {}).values():
         if isinstance(prop, dict):
             _prepare_strict_schema(prop)
-            # Handle array items
-            if "items" in prop and isinstance(prop["items"], dict):
-                _prepare_strict_schema(prop["items"])
-            # Handle anyOf/oneOf variants
-            for variant_key in ("anyOf", "oneOf"):
-                for variant in prop.get(variant_key, []):
-                    if isinstance(variant, dict):
-                        _prepare_strict_schema(variant)
+
+    items = schema.get("items")
+    if isinstance(items, dict):
+        _prepare_strict_schema(items)
+
+    for variant_key in ("anyOf", "oneOf"):
+        for variant in schema.get(variant_key, []):
+            if isinstance(variant, dict):
+                _prepare_strict_schema(variant)
 
 
 def _make_nullable(prop: dict) -> None:
     """Make a property schema accept null values for strict mode compatibility."""
-    if "anyOf" in prop:
-        # Already has anyOf — add null type if not present
-        null_types = [v for v in prop["anyOf"] if v == {"type": "null"}]
-        if not null_types:
-            prop["anyOf"].append({"type": "null"})
-    elif "type" in prop:
-        current_type = prop["type"]
-        if isinstance(current_type, list):
-            if "null" not in current_type:
-                current_type.append("null")
-        elif current_type != "null":
-            # Convert type to anyOf with null
-            prop_copy = {k: v for k, v in prop.items() if k != "default"}
-            prop.clear()
-            prop["anyOf"] = [prop_copy, {"type": "null"}]
-            # Restore default
-            if "default" in prop_copy:
-                prop["default"] = prop_copy.pop("default")
+    for key in ("anyOf", "oneOf"):
+        if key in prop:
+            variants = prop[key]
+            if not any(isinstance(v, dict) and v.get("type") == "null" for v in variants):
+                variants.append({"type": "null"})
+            return
+
+    current_type = prop.get("type")
+    if isinstance(current_type, list):
+        if "null" not in current_type:
+            current_type.append("null")
+    elif current_type != "null" and ("type" in prop or "$ref" in prop):
+        prop_copy = {k: v for k, v in prop.items() if k != "default"}
+        prop.clear()
+        prop["anyOf"] = [prop_copy, {"type": "null"}]
