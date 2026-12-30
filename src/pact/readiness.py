@@ -286,6 +286,13 @@ def load_build_spec(path: str | Path) -> BuildSpec:
     try:
         if suffix == ".json":
             data = json.loads(text)
+        elif text.lstrip().startswith("{"):
+            # build_spec.yaml may contain verbatim JSON. Preserve JSON escapes
+            # and exponent numbers while still accepting YAML flow mappings.
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:
+                data = yaml.safe_load(text) or {}
         else:
             data = yaml.safe_load(text) or {}
     except json.JSONDecodeError as exc:
@@ -314,15 +321,16 @@ def _atomic_write_text(path: Path, content: str) -> None:
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
+            newline="",
             dir=path.parent,
             prefix=f".{path.name}.",
             suffix=".tmp",
             delete=False,
         ) as temp_file:
+            temp_path = Path(temp_file.name)
             temp_file.write(content)
             temp_file.flush()
             os.fsync(temp_file.fileno())
-            temp_path = Path(temp_file.name)
         temp_path.replace(path)
     finally:
         if temp_path is not None and temp_path.exists():
@@ -347,7 +355,7 @@ def apply_build_spec(
         raw_config.update(spec.config)
         raw_config["readiness"] = spec.readiness.model_dump(mode="json")
         destination_content = (
-            Path(source_path).read_text(encoding="utf-8")
+            Path(source_path).read_bytes().decode("utf-8")
             if source_path
             else dump_build_spec(spec)
         )
@@ -367,7 +375,7 @@ def apply_build_spec(
     written: list[Path] = []
     try:
         for path in updates:
-            previous_contents[path] = path.read_text(encoding="utf-8") if path.exists() else None
+            previous_contents[path] = path.read_bytes().decode("utf-8") if path.exists() else None
         for path, content in updates.items():
             _atomic_write_text(path, content)
             written.append(path)
