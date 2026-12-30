@@ -398,6 +398,8 @@ async def sync_tree_to_linear(
             team_id=team_id,
             parent_id=parent_issue_id,
         )
+        if not result["id"]:
+            return
         issue_map[node_id] = result["id"]
 
         for child_id in node.get("children", []):

@@ -104,6 +104,59 @@ def _mock_http(response):
     return http, client.post
 
 
+def _sync_repeated_child(tmp_path, child_errors):
+    tree_path = tmp_path / "tree.json"
+    tree = {
+        "root_id": "r",
+        "nodes": {
+            "r": {
+                "component_id": "r",
+                "name": "R",
+                "description": "Root",
+                "children": ["c", "c"],
+            },
+            "c": {
+                "component_id": "c",
+                "name": "C",
+                "description": "Child",
+                "parent_id": "r",
+                "children": [],
+            },
+        },
+    }
+    tree_path.write_text(json.dumps(tree))
+    client = LinearClient(api_key="test-key")
+    http, post = _mock_http(None)
+    post.return_value.json.side_effect = [
+        {"data": {"issueCreate": {"success": True, "issue": {"id": "R"}}}},
+        *child_errors,
+        {"data": {"issueCreate": {"success": True, "issue": {"id": "C"}}}},
+    ]
+
+    with patch.dict("sys.modules", {"httpx": http}):
+        result = asyncio.run(sync_tree_to_linear(client, tree_path, "T"))
+
+    assert result == {"r": "R", "c": "C"}
+    return [args.kwargs["json"]["variables"]["input"] for args in post.await_args_list]
+
+
+def test_sync_retries_repeated_child_after_creation_error(tmp_path):
+    requests = _sync_repeated_child(tmp_path, [{"errors": [{"message": "Try again"}]}])
+    assert len(requests) == 3
+    assert requests[1] == requests[2] == {
+        "title": "[CF] C",
+        "description": "Child",
+        "teamId": "T",
+        "parentId": "R",
+    }
+
+
+def test_sync_skips_repeated_child_after_success(tmp_path):
+    requests = _sync_repeated_child(tmp_path, [])
+    assert len(requests) == 2
+    assert requests[1]["parentId"] == "R"
+
+
 def test_create_issue_sends_team_and_parent_and_returns_issue_fields():
     client = LinearClient(api_key="test-key")
     issue = {
