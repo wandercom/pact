@@ -258,6 +258,37 @@ def test_preserve_row_sources_with_equal_answers(tmp_path, second):
     assert [a.question_id for a in audits] == ["q_000", "q_001"]
 
 
+@pytest.mark.parametrize("insert_finish", [False, True])
+@pytest.mark.parametrize("automatic_first", [True, False])
+def test_repeated_row_sources_after_revision(tmp_path, insert_finish, automatic_first):
+    project = start(tmp_path, "duplicate")
+    draft = project.load_interview()
+    draft.user_answers[INK] = "blue"
+    expected = [(AnswerSource.CLI_APPROVE, 0.5), (AnswerSource.USER_INTERACTIVE, 1.0)]
+    if not automatic_first:
+        expected.reverse()
+    for i, (source, confidence) in enumerate(expected):
+        draft.audited_answers.append(AuditedAnswer(
+            question_id=f"q_{i:03d}", answer="blue", source=source, confidence=confidence,
+        ))
+    project.save_interview(draft)
+    draft = project.load_interview()
+    if insert_finish:
+        draft.questions.insert(1, "Finish?")
+        project.save_interview(draft)
+
+    args = argparse.Namespace(project_dir=str(tmp_path), interactive=False)
+    cmd_approve(args)
+    before = contents(project)
+    cmd_approve(args)
+    assert contents(project) == before
+    saved = project.load_interview()
+    assert saved.approved
+    audits = [a for a in saved.audited_answers if a.question_text == INK]
+    assert [a.question_id for a in audits] == ["q_000", "q_002" if insert_finish else "q_001"]
+    assert [(a.source, a.confidence) for a in audits] == expected
+
+
 def test_overlap_preserves_answer_committed_during_prompt(tmp_path, deadline):
     project = start(tmp_path, "fresh")
     approve(project, "overlap")

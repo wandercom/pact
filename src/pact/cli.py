@@ -1716,16 +1716,31 @@ def cmd_approve(args: argparse.Namespace) -> None:
         interactive = getattr(args, "interactive", False)
         original = interview
         interview = original.model_copy(deep=True)
-        rows = {f"q_{i:03d}": q for i, q in enumerate(interview.questions)}
-        recorded: dict[str, AuditedAnswer] = {}
+        rows: dict[str, list[str]] = {}
+        for i, q in enumerate(interview.questions):
+            rows.setdefault(q, []).append(f"q_{i:03d}")
+        audits: dict[str, dict[str, AuditedAnswer]] = {}
         by_question: dict[str, AuditedAnswer] = {}
         for audit in interview.audited_answers:
             q = audit.question_text
             if q is None or audit.answer != interview.user_answers.get(q):
                 continue
-            if rows.get(audit.question_id) == q:
-                recorded[audit.question_id] = audit
+            audits.setdefault(q, {})[audit.question_id] = audit
             by_question.setdefault(q, audit)
+
+        recorded: dict[str, AuditedAnswer] = {}
+        for q, ids in rows.items():
+            previous = audits.get(q, {})
+            # An insertion can shift repeated rows onto each other's old IDs.
+            # Preserve occurrence order when all copies have an audit.
+            if len(ids) != len(previous):
+                # Reserve exact matches before assigning displaced audits.
+                for key in previous.keys() & set(ids):
+                    recorded[key] = previous.pop(key)
+                ids = [key for key in ids if key not in recorded]
+            ordered = sorted(previous, key=lambda key: (len(key), key))
+            for new_id, old_id in zip(ids, ordered):
+                recorded[new_id] = previous[old_id]
 
         interview.audited_answers = []
         for i, q in enumerate(interview.questions):
