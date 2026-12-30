@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import io
 import json
 import random
@@ -16,9 +17,12 @@ from unittest.mock import patch
 
 import pytest
 
-from pact.cli import cmd_export_tasks, cmd_tasks
+from pact.cli import cmd_build, cmd_export_tasks, cmd_tasks
+from pact.config import GlobalConfig
 from pact.project import ProjectManager
-from pact.schemas import DecompositionNode, DecompositionTree
+from pact.schemas import (
+    ComponentContract, ContractTestSuite, DecompositionNode, DecompositionTree, TestResults,
+)
 from pact.schemas_tasks import TaskList
 
 ODDS = {
@@ -339,3 +343,82 @@ def test_export_without_generated_at(trial: Trial):
         assert "Exported:" in trial.command(export=True)
     assert trial.pm.tasks_md_path.read_text() == expected
     assert json.loads(trial.pm.tasks_json_path.read_text()) == saved
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_build_preserves_completion(trial: Trial, overlap: bool):
+    trial.complete("T017")
+    trial.pm.save_contract(ComponentContract(component_id="input", name="Input", description="Input"))
+    trial.pm.save_test_suite(ContractTestSuite(component_id="input", contract_version=1))
+    args = argparse.Namespace(
+        project_dir=str(trial.pm.project_dir), component_id="input", competitive=False, agents=1,
+    )
+    written = Event()
+    building = Event()
+    write = Path.write_text
+    lock = ProjectManager._file_lock
+
+    def schedule(path, data, *args, **kwargs):
+        result = write(path, data, *args, **kwargs)
+        if path.name == "tasks.json.tmp" and not written.is_set():
+            written.set()
+            assert building.wait(5)
+        return result
+
+    def before_lock(project, name, **kwargs):
+        if name == "tasks" and written.is_set():
+            building.set()
+            future.result(timeout=5)
+        return lock(project, name, **kwargs)
+
+    with (
+        patch("pact.cli.load_global_config", return_value=GlobalConfig()),
+        patch("pact.scheduler.is_iterative_backend", return_value=True),
+        patch("pact.scheduler.implement_component_iterative", return_value=TestResults(total=1, passed=1)),
+    ):
+        if overlap:
+            with (
+                ThreadPoolExecutor(max_workers=1) as worker,
+                patch.object(Path, "write_text", schedule),
+                patch.object(ProjectManager, "_file_lock", before_lock),
+            ):
+                future = worker.submit(trial.complete, "T019")
+                assert written.wait(5)
+                asyncio.run(cmd_build(args))
+                future.result(timeout=5)
+                assert building.is_set()
+        else:
+            trial.complete("T019")
+            asyncio.run(cmd_build(args))
+
+    for row in trial.rows[2:7]:
+        assert row["component_id"] == "input"
+        row["status"] = "completed"
+        trial.done.add(key(row))
+    trial.step(("export", ""))
+
+
+def test_missing_list_does_not_create_nested_project(trial: Trial):
+    nested = trial.pm.project_dir / "src"
+    nested.mkdir(exist_ok=True)
+    assert "No task list found" in trial.command(project_dir=str(nested), complete="T019")
+    assert not (nested / ".pact").exists()
+    trial.check()
+
+
+def test_clear_state_preserves_completion_lock(trial: Trial):
+    trial.complete("T017")
+    write = Path.write_text
+
+    def clear(path, data, *args, **kwargs):
+        result = write(path, data, *args, **kwargs)
+        if path.name == "tasks.json.tmp":
+            lock = trial.pm._lock_file("tasks")
+            original = lock.stat()
+            trial.pm.clear_state()
+            assert lock.stat().st_ino == original.st_ino
+        return result
+
+    with patch.object(Path, "write_text", clear):
+        trial.complete("T019")
+    trial.step(("repeat", "T017"))

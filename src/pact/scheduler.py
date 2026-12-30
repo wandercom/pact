@@ -1156,16 +1156,11 @@ class Scheduler:
 
         # Update task list statuses
         try:
-            from pact.task_list import update_task_status
-            task_list = self.project.load_task_list()
-            if task_list:
-                tree = self.project.load_tree()
-                if tree:
-                    for cid, r in results.items():
-                        node = tree.nodes.get(cid)
-                        impl_status = "tested" if r.all_passed else "failed"
-                        update_task_status(task_list, cid, impl_status)
-                    self.project.save_task_list(task_list)
+            if self.project.load_tree():
+                self.project.update_task_statuses({
+                    cid: "tested" if r.all_passed else "failed"
+                    for cid, r in results.items()
+                })
         except Exception as e:
             logger.debug("Task list update failed: %s", e)
 
@@ -1310,13 +1305,10 @@ class Scheduler:
 
         # Update task list statuses for integration results
         try:
-            from pact.task_list import update_task_status
-            task_list = self.project.load_task_list()
-            if task_list:
-                for cid, r in results.items():
-                    impl_status = "tested" if r.all_passed else "failed"
-                    update_task_status(task_list, cid, impl_status)
-                self.project.save_task_list(task_list)
+            self.project.update_task_statuses({
+                cid: "tested" if r.all_passed else "failed"
+                for cid, r in results.items()
+            })
         except Exception as e:
             logger.debug("Task list update failed: %s", e)
 
@@ -1892,14 +1884,7 @@ class Scheduler:
 
         # Update task list statuses
         try:
-            from pact.task_list import update_task_status
-            task_list = self.project.load_task_list()
-            if task_list:
-                update_task_status(
-                    task_list, component_id,
-                    node.implementation_status,
-                )
-                self.project.save_task_list(task_list)
+            self.project.update_task_statuses({component_id: node.implementation_status})
         except Exception as e:
             logger.debug("Task list update failed: %s", e)
 

@@ -566,6 +566,12 @@ class ProjectManager:
                 keep = [lock for lock in locks if lock.st_nlink == (2 if shared else 1)]
                 for name in os.listdir(fd):
                     entry = os.lstat(name, dir_fd=fd)
+                    # Run cleanup must not detach a task writer's lock.
+                    if (
+                        name == self._lock_file("tasks").name
+                        and stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1
+                    ):
+                        continue
                     if any(os.path.samestat(entry, lock) for lock in keep):
                         continue
                     if stat.S_ISDIR(entry.st_mode):
@@ -1054,8 +1060,22 @@ class ProjectManager:
         with self._file_lock("tasks"):
             self._save_task_list_unlocked(task_list)
 
+    def update_task_statuses(self, statuses: dict[str, str]) -> None:
+        """Apply component results to the latest task list under the writer lock."""
+        from pact.task_list import update_task_status
+
+        with self._file_lock("tasks"):
+            task_list = self.load_task_list()
+            if task_list is None:
+                return
+            for component_id, status in statuses.items():
+                update_task_status(task_list, component_id, status)
+            self._save_task_list_unlocked(task_list)
+
     def complete_task(self, task_id: str) -> bool | None:
         """Return None for a missing list, False for an unknown task."""
+        if not self.tasks_json_path.exists():
+            return None
         with self._file_lock("tasks"):
             task_list = self.load_task_list()
             if task_list is None:
