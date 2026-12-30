@@ -170,6 +170,27 @@ def test_ambiguous_transposition_after_reload(
         assert len(summary["edges"]) == count
 
 
+@pytest.mark.parametrize("dependencies", [
+    ["paper_moon"],
+    ["paper_moon", "stage.clock"],
+])
+def test_graph_during_tree_write(show: ProjectManager, dependencies: list[str]):
+    rise = show.load_contract("rise")
+    assert rise is not None
+    rise.dependencies = dependencies
+    show.save_contract(rise)
+    _check(show, set())
+
+    # Pause at the truncation window of save_tree's write_text.
+    contents = show.tree_path.read_text()
+    with show.tree_path.open("w") as writer:
+        edges = generate_access_graph(show)["edges"]
+        assert {(edge["from"], edge["to"]) for edge in edges} == EXPECTED_EDGES
+        assert len(edges) == 5
+        writer.write(contents)
+    _check(show, set())
+
+
 def test_interrupted_suite_replacement(show: ProjectManager):
     _edit(show, "rise", "PAPER_MOON")
     _interrupt(show, "rise")

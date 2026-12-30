@@ -76,7 +76,12 @@ def generate_access_graph(
             else:
                 if known_ids is None:
                     # First match wins. Reproduce contract authoring order after reload.
-                    tree = project.load_tree()
+                    try:
+                        tree = project.load_tree()
+                    except ValueError:
+                        # A concurrent save_tree can leave empty or partial JSON.
+                        logger.warning("Cannot parse tree, using loaded contract order")
+                        tree = None
                     order = tree.topological_order() if tree else []
                     known_ids = [key for key in order if key in contracts]
                     in_tree = set(order)
