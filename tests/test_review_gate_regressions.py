@@ -26,7 +26,26 @@ def reviewer_processes():
     [
         pytest.param(None, "did not write a JSON report", id="missing"),
         pytest.param('{"findings":', "unreadable JSON report", id="malformed"),
+        pytest.param("9" * 4301, "unreadable JSON report", id="oversized-integer"),
         pytest.param("[]", "must be an object", id="non-object"),
+        pytest.param(
+            '{"persona_reports":[{"persona":"sage","ok":false,"error":"",'
+            '"summary":"FAILED: "}]}',
+            "sage",
+            id="failed-persona",
+        ),
+        pytest.param(
+            '{"findings":[{"severity":" critical ","title":"Missing validation"}]}',
+            "Missing validation",
+            id="top-level-critical",
+        ),
+        pytest.param(
+            '{"findings":[{"severity":"critical","title":"Missing validation"}],'
+            '"persona_reports":[{"findings":[{"severity":"critical",'
+            '"title":"Missing validation"}]}]}',
+            "1 blocking Advocate finding(s): Missing validation",
+            id="mirrored-finding",
+        ),
         pytest.param(
             '{"persona_reports": [{"persona": "boundary_check", '
             '"summary": "Review finished", "error": "Input unavailable"}]}',
@@ -61,6 +80,38 @@ def test_advocate_rejects_report_after_zero_exit(
     assert report["advocate"]["status"] == "failed"
     assert report["advocate"]["returncode"] == 0
     assert diagnostic in report["advocate"]["message"]
+
+
+@pytest.mark.parametrize("write_retry", [False, True], ids=["missing", "fresh"])
+def test_retry_requires_new_report(tmp_path: Path, reviewer_processes, write_retry):
+    writes = iter([True, write_retry])
+    codes = iter([23, 0])
+
+    def fake_run(command, **kwargs):
+        if "--output" in command:
+            if next(writes):
+                artifact = Path(command[command.index("--output") + 1])
+                artifact.write_text('{"findings":[]}')
+            return subprocess.CompletedProcess(command, 0, "", "")
+        return subprocess.CompletedProcess(command, next(codes), "", "")
+
+    reviewer_processes.side_effect = fake_run
+    output = tmp_path / "reviews"
+    first = run_reviews(tmp_path, claim="Ready", output_dir=output)
+    assert first["advocate"]["status"] == "passed"
+    assert first["simulacrum"]["returncode"] == 23
+    assert first["ok"] is False
+
+    retry = run_reviews(tmp_path, claim="Ready", output_dir=output)
+    assert retry["simulacrum"]["status"] == "completed"
+    assert retry["advocate"]["returncode"] == 0
+    assert retry["ok"] is write_retry
+    assert json.loads((output / "review.json").read_text()) == retry
+    if write_retry:
+        assert retry["advocate"]["status"] == "passed"
+    else:
+        assert retry["advocate"]["status"] == "failed"
+        assert "did not write a JSON report" in retry["advocate"]["message"]
 
 
 @pytest.mark.parametrize(

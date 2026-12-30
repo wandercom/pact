@@ -128,7 +128,7 @@ def _advocate_report_error(artifact: Path) -> str:
         return "advocate exited successfully but did not write a JSON report"
     try:
         data = json.loads(artifact.read_text())
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         return f"advocate wrote an unreadable JSON report: {exc}"
     if not isinstance(data, dict):
         return "advocate JSON report must be an object"
@@ -144,7 +144,11 @@ def _advocate_report_error(artifact: Path) -> str:
         if not isinstance(report, dict):
             return "advocate JSON report persona_reports entries must be objects"
         summary = str(report.get("summary", "")).strip()
-        if report.get("error") or summary.lower().startswith("error:"):
+        if (
+            report.get("ok") is False
+            or report.get("error")
+            or summary.lower().startswith("error:")
+        ):
             failed_personas.append(str(report.get("persona", "unknown")))
     if failed_personas:
         return (
@@ -153,6 +157,7 @@ def _advocate_report_error(artifact: Path) -> str:
         )
 
     blocking = []
+    top_level_blockers = []
     for report in [data, *persona_reports]:
         findings = report.get("findings", [])
         if not isinstance(findings, list):
@@ -162,6 +167,12 @@ def _advocate_report_error(artifact: Path) -> str:
                 return "advocate JSON report findings entries must be objects"
             severity = str(finding.get("severity", "")).strip().lower()
             if severity in {"critical", "high"}:
+                # The aggregate list can mirror individual persona findings.
+                if report is data:
+                    top_level_blockers.append(finding)
+                elif finding in top_level_blockers:
+                    top_level_blockers.remove(finding)
+                    continue
                 blocking.append(str(finding.get("title", "untitled finding")))
     if blocking:
         preview = ", ".join(blocking[:3])
@@ -220,6 +231,8 @@ def run_reviews(
             )
         else:
             artifact = review_dir / "advocate.json"
+            # Validate only this invocation's output, even on overlapping retries.
+            pending = review_dir / f"advocate-{uuid4().hex}.json"
             stdout = review_dir / "advocate.stdout.txt"
             stderr = review_dir / "advocate.stderr.txt"
             command = [
@@ -227,13 +240,14 @@ def run_reviews(
                 "review",
                 str(target_path),
                 "--output",
-                str(artifact),
+                str(pending),
                 "--no-color",
             ]
             provider = select_advocate_provider(advocate_provider)
             if provider:
                 command.extend(["--provider", provider])
             try:
+                artifact.unlink(missing_ok=True)
                 completed = _run(
                     command,
                     cwd=cwd,
@@ -242,9 +256,11 @@ def run_reviews(
                     timeout=timeout,
                 )
                 artifact_error = (
-                    _advocate_report_error(artifact)
+                    _advocate_report_error(pending)
                     if completed.returncode == 0 else ""
                 )
+                if pending.exists():
+                    pending.replace(artifact)
                 passed = completed.returncode == 0 and not artifact_error
                 report["advocate"] = _result(
                     status="passed" if passed else "failed",
