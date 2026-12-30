@@ -90,11 +90,17 @@ def compute_source_fingerprint(project_dir: str | Path) -> str:
     hasher = hashlib.sha256()
     for relative_path in SOURCE_FINGERPRINT_PATHS:
         path = root / relative_path
-        if path.is_symlink() or path.is_file():
+        linked = path.is_symlink()
+        if linked:
             _hash_path(hasher, root, path)
-        elif not path.exists():
+        if not path.exists():
             hasher.update(f"MISSING\0{relative_path}\0".encode())
+        elif not linked and path.is_file():
+            _hash_path(hasher, root, path)
         elif path.is_dir():
+            # Walk linked source directories only within the project.
+            if linked and (relative_path != "src" or root not in path.resolve().parents):
+                continue
             for child in sorted(path.rglob("*")):
                 if child.is_symlink() or child.is_file():
                     _hash_path(hasher, root, child)

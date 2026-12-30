@@ -278,6 +278,29 @@ def test_linked_report_tracks_target_contents(tmp_path: Path, source: str) -> No
     assert project.check("restore")
 
 
+@pytest.mark.parametrize("action", ["move", "switch"])
+def test_linked_source_directory_recheck(tmp_path: Path, action: str) -> None:
+    project = Project(tmp_path)
+    target = project.src.rename(tmp_path / "impl")
+    project.src.symlink_to(target.name)
+    project.act("stamp", 1)
+    assert project.check("stamp")
+
+    old = tmp_path / "impl.old"
+    if action == "move":
+        target.rename(old)
+    else:
+        project.act("switch", 2)
+    assert project.src.readlink() == Path("impl")
+    assert not project.check(action)
+
+    if action == "move":
+        old.rename(target)
+    else:
+        project.act("switch", 3)
+    assert project.check("restore")
+
+
 def test_report_link_outside_project_blocks_validation(tmp_path: Path) -> None:
     root = tmp_path / "project"
     root.mkdir()
