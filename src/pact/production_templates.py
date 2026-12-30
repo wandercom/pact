@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +73,10 @@ def production_dir(project_dir: str | Path, artifact_dir: str = PRODUCTION_DIR) 
 
 def _hash_path(hasher: Any, root: Path, path: Path) -> None:
     relative_path = path.relative_to(root).as_posix()
+    if path.is_symlink():
+        hasher.update(f"SYMLINK\0{relative_path}\0".encode())
+        hasher.update(os.fsencode(os.readlink(path)) + b"\0")
+        return
     hasher.update(f"FILE\0{relative_path}\0".encode())
     with path.open("rb") as source:
         while chunk := source.read(1024 * 1024):
@@ -85,21 +90,19 @@ def compute_source_fingerprint(project_dir: str | Path) -> str:
     hasher = hashlib.sha256()
     for relative_path in SOURCE_FINGERPRINT_PATHS:
         path = root / relative_path
-        if not path.exists():
-            hasher.update(f"MISSING\0{relative_path}\0".encode())
-            continue
-        if path.is_symlink():
-            hasher.update(f"SYMLINK\0{relative_path}\0".encode())
-            continue
-        if path.is_file() and not path.is_symlink():
+        if path.is_symlink() or path.is_file():
             _hash_path(hasher, root, path)
-            continue
-        if path.is_dir() and not path.is_symlink():
+        elif not path.exists():
+            hasher.update(f"MISSING\0{relative_path}\0".encode())
+        elif path.is_dir():
             for child in sorted(path.rglob("*")):
-                if child.is_symlink():
-                    hasher.update(f"SYMLINK\0{child.relative_to(root).as_posix()}\0".encode())
-                elif child.is_file():
+                if child.is_symlink() or child.is_file():
                     _hash_path(hasher, root, child)
+    # Preserve existing fingerprints for projects without these optional reports.
+    for name in ("analysis.json", "checklist.json"):
+        path = root / name
+        if path.is_symlink() or path.is_file():
+            _hash_path(hasher, root, path)
     return hasher.hexdigest()
 
 
