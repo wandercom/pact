@@ -66,11 +66,22 @@ def generate_access_graph(
 
     # Build edges from dependency declarations
     edges = []
-    known_ids = list(contracts)
+    known_ids: list[str] | None = None
     for cid, contract in contracts.items():
         seen_targets: set[str] = set()
         for raw_id in contract.dependencies:
-            dep_id = raw_id if raw_id in contracts else normalize_dependency_name(raw_id, known_ids)
+            dep_id: str | None
+            if raw_id in contracts:
+                dep_id = raw_id
+            else:
+                if known_ids is None:
+                    # First match wins. Reproduce contract authoring order after reload.
+                    tree = project.load_tree()
+                    order = tree.topological_order() if tree else []
+                    known_ids = [key for key in order if key in contracts]
+                    in_tree = set(order)
+                    known_ids.extend(key for key in contracts if key not in in_tree)
+                dep_id = normalize_dependency_name(raw_id, known_ids)
             if dep_id is not None and dep_id not in seen_targets:
                 seen_targets.add(dep_id)
                 # Determine data tiers in flight from dependency's data_access

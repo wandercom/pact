@@ -47,13 +47,17 @@ def _suite(cid: str) -> ContractTestSuite:
 
 @pytest.fixture
 def show(tmp_path: Path) -> ProjectManager:
+    return _make_show(tmp_path, CHILDREN, "paper_moon")
+
+
+def _make_show(tmp_path: Path, children: list[str], prop: str) -> ProjectManager:
     pm = ProjectManager(tmp_path / "show")
     pm.init()
     tree = DecompositionTree(root_id="show")
-    for cid in ["show", *CHILDREN]:
+    for cid in ["show", *children]:
         node = DecompositionNode(
             component_id=cid, name=cid.title(), description=f"Stage cue for {cid}",
-            children=CHILDREN if cid == "show" else [],
+            children=children if cid == "show" else [],
             parent_id="" if cid == "show" else "show",
             depth=0 if cid == "show" else 1,
         )
@@ -63,7 +67,7 @@ def show(tmp_path: Path) -> ProjectManager:
             functions=[FunctionContract(
                 name="cue", description="Return the stage cue", inputs=[], output_type="str",
             )],
-            dependencies=["paper_moon"] if cid in SCENES else node.children,
+            dependencies=[prop] if cid in SCENES else node.children,
         ))
         pm.save_test_suite(_suite(cid))
     pm.save_tree(tree)
@@ -128,6 +132,42 @@ def test_one_edge_per_resolved_target(show: ProjectManager, dependencies: list[s
     contract.dependencies = dependencies
     show.save_contract(contract)
     _check(show, set())
+
+
+@pytest.mark.parametrize("spelling, count", [
+    ("moon_light_paper", 6),
+    ("light_paper_moon", 7),
+])
+def test_ambiguous_transposition_after_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str, count: int,
+):
+    first, second = "paper_moon_light", "light_paper_moon"
+    children = [first, second, *SCENES]
+    pm = _make_show(tmp_path, children, first)
+    rise = pm.load_contract("rise")
+    assert rise is not None
+    rise.dependencies = [first, spelling]
+    pm.save_contract(rise)
+
+    tree = pm.load_tree()
+    assert tree is not None
+    loaded = pm.load_all_contracts()
+    contracts = {cid: loaded[cid] for cid in tree.topological_order()}
+    result = validate_all_contracts(tree, contracts, pm.load_all_test_suites(), pm.project_dir)
+    assert result.passed, result.details
+
+    # Simulate directory iteration returning the second prop first.
+    monkeypatch.setattr(pm, "load_all_contracts", lambda: {second: loaded[second], **loaded})
+    graph = generate_access_graph(pm)
+    save_access_graph(pm, graph)
+    saved = json.loads((pm.project_dir / "access_graph.json").read_text())
+    expected = {("show", cid) for cid in children}
+    expected.update({("rise", first), ("fall", first)})
+    if spelling == second:
+        expected.add(("rise", second))
+    for summary in (graph, saved):
+        assert {(edge["from"], edge["to"]) for edge in summary["edges"]} == expected
+        assert len(summary["edges"]) == count
 
 
 def test_interrupted_suite_replacement(show: ProjectManager):
