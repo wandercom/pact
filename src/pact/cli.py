@@ -2852,9 +2852,10 @@ async def cmd_adopt(args: argparse.Namespace) -> None:
 def cmd_handoff(args: argparse.Namespace) -> None:
     """Render and optionally validate the handoff brief for a component."""
     import json as json_mod
+    import re
 
     from pact.boundary_register import load_register_entries
-    from pact.interface_stub import render_handoff_brief
+    from pact.interface_stub import context_fence, render_handoff_brief
     from pact.project import ProjectManager
 
     project = ProjectManager(args.project_dir)
@@ -2916,6 +2917,7 @@ def cmd_handoff(args: argparse.Namespace) -> None:
         sops=sops,
         learnings=learnings,
         standards_brief=standards_brief,
+        processing_register=contract.processing_register,
         max_context_tokens=args.max_tokens,
         boundary_entries=load_register_entries(project.project_dir),
     )
@@ -2932,8 +2934,11 @@ def cmd_handoff(args: argparse.Namespace) -> None:
                 "message": "Missing context fence (reset instruction) in first 200 chars",
             })
 
-        # Check interface stub present
-        if "interface contract" not in brief.lower():
+        # Both the saved register and the component name can contain heading lines.
+        body = brief.removeprefix(context_fence(contract.processing_register))
+        body = body.removeprefix(f"\n\nYou are implementing {contract.name} ({cid}),")
+        stub = re.search(r"^Here is the interface contract you need to implement:$", body, re.M)
+        if not stub:
             issues.append({
                 "level": "error",
                 "check": "domain_primer",
@@ -2941,9 +2946,8 @@ def cmd_handoff(args: argparse.Namespace) -> None:
             })
 
         # Check stub appears before tests (ordering)
-        stub_pos = brief.lower().find("interface contract")
-        test_pos = brief.lower().find("tests")
-        if stub_pos > 0 and test_pos > 0 and stub_pos > test_pos:
+        tests = re.search(r"^Your implementation needs to pass these \d+ tests:$", body, re.M)
+        if stub and tests and stub.start() > tests.start():
             issues.append({
                 "level": "warning",
                 "check": "primer_ordering",
