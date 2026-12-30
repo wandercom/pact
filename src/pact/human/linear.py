@@ -354,10 +354,10 @@ class LinearClient:
                         "Content-Type": "application/json",
                     },
                 )
-                if getattr(resp, "is_error", False) is True:
+                if not resp.is_success:
                     return False
                 data = resp.json()
-        except Exception:
+        except (httpx.HTTPError, ValueError):
             logger.debug("Failed to update issue status for %s", issue_id)
             return False
 

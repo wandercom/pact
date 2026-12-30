@@ -96,10 +96,10 @@ def test_sync_creates_hierarchy_and_returns_internal_ids(tmp_path):
 
 
 def _mock_http(response):
-    http = MagicMock()
+    http = MagicMock(HTTPError=ConnectionError)
     client = http.AsyncClient.return_value.__aenter__.return_value
     client.post = AsyncMock()
-    client.post.return_value = MagicMock()
+    client.post.return_value = MagicMock(is_success=True)
     client.post.return_value.json.return_value = response
     return http, client.post
 
@@ -114,12 +114,14 @@ def test_create_issue_sends_team_and_parent_and_returns_issue_fields():
     http, post = _mock_http({"data": {"issueCreate": {"success": True, "issue": issue}}})
 
     with patch.dict("sys.modules", {"httpx": http}):
-        result = asyncio.run(client.create_issue(
-            title="Reader",
-            description="Read files",
-            team_id="team-7",
-            parent_id="internal-a",
-        ))
+        result = asyncio.run(
+            client.create_issue(
+                title="Reader",
+                description="Read files",
+                team_id="team-7",
+                parent_id="internal-a",
+            )
+        )
 
     post.assert_awaited_once()
     assert post.await_args.kwargs["json"]["variables"]["input"] == {
