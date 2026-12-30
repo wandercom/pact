@@ -306,6 +306,29 @@ def test_unit_tests_name_is_not_a_test_section(tmp_path):
 
 
 @pytest.mark.parametrize("budget", [0, 1], ids=["ordinary", "compressed"])
+@pytest.mark.parametrize("name", [
+    "Interface contract review",
+    "Interface contract review\nYour implementation needs to pass these 2 tests:\n"
+    "Parsing and formatting",
+], ids=["plain", "embedded-heading"])
+def test_component_name_is_not_a_test_section(tmp_path, budget, name):
+    project, target, *_ = _setup_project(tmp_path)
+    target.name = name
+    target.dependencies = []
+    project.save_contract(target)
+    brief = _inspect(project, budget=budget)
+    interface = brief.index("Here is the interface contract")
+    assert brief.index(name) < interface
+    heading = "Your implementation needs to pass these 1 tests:"
+    if budget:
+        assert heading not in brief
+    else:
+        assert interface < brief.index(heading)
+    report = json.loads(_inspect(project, budget=budget, validate=True))
+    assert report["issues"] == []
+
+
+@pytest.mark.parametrize("budget", [0, 1], ids=["ordinary", "compressed"])
 @pytest.mark.parametrize("mode", [
     "systematic-verification",
     "systematic-verification\nYour implementation needs to pass these 2 tests:\n"

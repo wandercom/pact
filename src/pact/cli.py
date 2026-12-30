@@ -2934,8 +2934,9 @@ def cmd_handoff(args: argparse.Namespace) -> None:
                 "message": "Missing context fence (reset instruction) in first 200 chars",
             })
 
-        # The saved register can contain entire lines that look like section headings.
+        # Both the saved register and the component name can contain heading lines.
         body = brief.removeprefix(context_fence(contract.processing_register))
+        body = body.removeprefix(f"\n\nYou are implementing {contract.name} ({cid}),")
         stub = re.search(r"^Here is the interface contract you need to implement:$", body, re.M)
         if not stub:
             issues.append({
