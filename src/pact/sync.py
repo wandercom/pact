@@ -21,7 +21,7 @@ def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
     """Copy visible tests from audit repo to code repo.
 
     Returns dict of {cid: status} where status is "synced" or "skipped".
-    Skips goodhart/ directories entirely — they never leave the audit repo.
+    Only visible contract artifacts follow a component rename.
     """
     if not project.has_audit_repo:
         return {}
@@ -35,21 +35,24 @@ def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
     results: dict[str, str] = {}
 
     for cid_dir in sorted(audit_tests.iterdir()):
-        if cid_dir.name == "goodhart" or not cid_dir.is_dir():
+        if cid_dir.is_symlink() or not cid_dir.is_dir():
             continue
         cid = cid_dir.name
+        # A moved hidden suite can have any directory name.
+        visible = [
+            f for f in cid_dir.iterdir()
+            if f.name in {"contract_test.py", "contract_test.test.ts", "contract_test_suite.json"}
+            and not f.is_symlink() and f.is_file()
+        ]
+        if cid == "goodhart" and not visible:
+            continue
         dest = synced_tests / cid
         dest.mkdir(parents=True, exist_ok=True)
 
-        synced_any = False
-        for f in cid_dir.iterdir():
-            # NEVER sync goodhart tests or any subdirectories
-            if f.name == "goodhart" or f.is_dir():
-                continue
+        for f in visible:
             shutil.copy2(f, dest / f.name)
-            synced_any = True
 
-        results[cid] = "synced" if synced_any else "skipped"
+        results[cid] = "synced" if visible else "skipped"
 
     logger.info("Synced visible tests for %d components", len(results))
     return results
