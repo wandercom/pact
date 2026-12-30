@@ -945,18 +945,23 @@ class ProjectManager:
         Returns the archive attempt_id, or None if no impl exists.
         """
         main_src = self.impl_src_dir(component_id)
-        if not main_src.exists() or not any(main_src.iterdir()):
+        if not any(f.is_file() for f in main_src.rglob("*")):
             return None
 
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         archive_id = f"archived_{ts}"
-        archive_dir = self.attempt_dir(component_id, archive_id)
+        attempts_dir = self._impl_dir / component_id / "attempts"
+        suffix = 0
+        while True:
+            archive_dir = attempts_dir / archive_id
+            try:
+                archive_dir.mkdir(parents=True)
+                break
+            except FileExistsError:
+                suffix += 1
+                archive_id = f"archived_{ts}_{suffix:04d}"
 
-        # Move src to archive
-        archive_src = archive_dir / "src"
-        if archive_src.exists():
-            shutil.rmtree(archive_src)
-        shutil.copytree(main_src, archive_src)
+        shutil.copytree(main_src, archive_dir / "src")
 
         # Save archive metadata
         self.save_attempt_metadata(component_id, archive_id, {

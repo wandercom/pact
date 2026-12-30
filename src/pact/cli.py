@@ -2396,19 +2396,20 @@ def cmd_diff(args: argparse.Namespace) -> None:
     attempts = project.list_attempts(component_id)
     main_src = project.impl_src_dir(component_id)
 
-    if not attempts and (not main_src.exists() or not any(main_src.iterdir())):
+    has_current = any(f.is_file() for f in main_src.rglob("*"))
+    if not attempts and not has_current:
         print(f"No implementations found for component: {component_id}")
         return
 
     # Collect all available sources
     sources: list[tuple[str, Path]] = []
 
-    if main_src.exists() and any(main_src.iterdir()):
+    if has_current:
         sources.append(("current", main_src))
 
     for attempt in attempts:
         attempt_src = Path(attempt["path"]) / "src"
-        if attempt_src.exists() and any(attempt_src.iterdir()):
+        if any(f.is_file() for f in attempt_src.rglob("*")):
             label = attempt["attempt_id"]
             attempt_type = attempt.get("type", "competitive")
             sources.append((f"{label} ({attempt_type})", attempt_src))
