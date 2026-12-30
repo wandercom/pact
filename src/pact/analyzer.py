@@ -6,7 +6,9 @@ No LLM calls required.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 
+from pact.contracts import _split_at_depth_zero
 from pact.schemas import (
     ComponentContract,
     ContractTestSuite,
@@ -187,6 +189,45 @@ def _check_duplication(
     return findings
 
 
+def _container_args(ref: str) -> list[str]:
+    """Unwrap only a bracket group that spans the entire argument list."""
+    start = ref.find("[")
+    if start < 0 or not ref.endswith("]") or (start and not ref[:start].strip().isidentifier()):
+        return []
+
+    depth = 0
+    for index in range(start, len(ref)):
+        if ref[index] == "[":
+            depth += 1
+        elif ref[index] == "]":
+            depth -= 1
+            if depth == 0:
+                if index != len(ref) - 1:
+                    return []
+                return _split_at_depth_zero(ref[start + 1:index])
+    return []
+
+
+def _qualified_inputs(type_ref: str, prefixes: dict[str, str]) -> Iterator[tuple[str, str | None]]:
+    """Walk union and container expressions, keeping qualified names intact."""
+    for part in _split_at_depth_zero(type_ref, delimiter="|"):
+        ref = part.strip()
+        if "." not in ref or ref == "...":
+            continue
+
+        prefix = next((p for p in prefixes if ref.startswith(p)), None)
+        if prefix is not None:
+            yield ref, prefixes[prefix]
+            continue
+
+        args = _container_args(ref)
+        if args:
+            for arg in args:
+                yield from _qualified_inputs(arg, prefixes)
+        else:
+            yield ref, None
+
+
 def _check_consistency(
     tree: DecompositionTree,
     contracts: dict[str, ComponentContract],
@@ -194,6 +235,11 @@ def _check_consistency(
 ) -> list[AnalysisFinding]:
     """Check consistency between tree structure and contracts."""
     findings: list[AnalysisFinding] = []
+
+    exports = {cid: {spec.name for spec in contract.types} for cid, contract in contracts.items()}
+    # A more specific component id takes precedence over a dotted type name.
+    component_ids = sorted(tree.nodes.keys() | contracts.keys(), key=len, reverse=True)
+    prefixes = {cid + ".": cid for cid in component_ids}
 
     for cid, contract in contracts.items():
         node = tree.nodes.get(cid)
@@ -220,17 +266,25 @@ def _check_consistency(
         # Cross-boundary type references should resolve
         for fn in contract.functions:
             for inp in fn.inputs:
-                if "." in inp.type_ref:
-                    ref_component = inp.type_ref.split(".")[0]
-                    if ref_component not in contracts:
-                        findings.append(AnalysisFinding(
-                            id=_next_id(counter),
-                            severity=FindingSeverity.warning,
-                            category=FindingCategory.consistency,
-                            component_id=cid,
-                            description=f"Cross-boundary type reference '{inp.type_ref}' in '{fn.name}' references unknown component",
-                            suggestion=f"Ensure component '{ref_component}' exists and has the referenced type",
-                        ))
+                for ref, owner in _qualified_inputs(inp.type_ref, prefixes):
+                    if owner is None:
+                        problem = "unknown component"
+                        suggestion = f"Check the component named in '{ref}'"
+                    else:
+                        type_name = ref.removeprefix(owner + ".")
+                        if type_name in exports.get(owner, set()):
+                            continue
+                        problem = "unknown type"
+                        suggestion = f"Define '{type_name}' in component '{owner}' or correct the reference"
+
+                    findings.append(AnalysisFinding(
+                        id=_next_id(counter),
+                        severity=FindingSeverity.warning,
+                        category=FindingCategory.consistency,
+                        component_id=cid,
+                        description=f"Cross-boundary type reference '{ref}' in '{fn.name}' references {problem}",
+                        suggestion=suggestion,
+                    ))
 
     return findings
 
