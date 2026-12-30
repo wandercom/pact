@@ -19,7 +19,7 @@ INITIAL = [
 ]
 
 
-def _load(events):
+def _load(events, *, revised=True):
     tree = _make_tree([(cid, "", []) for cid in DEPENDENCIES])
     ws = WavefrontScheduler(tree)
     for cid, deps in DEPENDENCIES.items():
@@ -34,8 +34,9 @@ def _load(events):
                 fields=[FieldSpec(name="minute", type_ref="int")],
             )
             contract.types = [row]
-            contract.version += 1
-            row.fields[0].name = "departure"
+            if revised:
+                contract.version += 1
+                row.fields[0].name = "departure"
         tree.nodes[cid].contract = contract
         ws.set_dependencies(cid, contract.dependencies)
     for cid, phase in events:
@@ -73,6 +74,31 @@ def _record(ws, events, action):
         ws = _load(events)
         _check(ws, events)
     return ready
+
+
+@pytest.mark.parametrize("revise", [False, True])
+def test_contract_after_completed_timetable(revise):
+    ws = _load([], revised=False)
+    for cid in DEPENDENCIES:
+        for phase in ("contract", "test", "implement"):
+            ws.advance(cid, phase)
+    assert ws.is_complete()
+
+    if revise:
+        for cid in ("times", "display"):
+            contract = ws.tree.nodes[cid].contract
+            contract.version += 1
+            contract.types[0].fields[0].name = "departure"
+
+    ws.advance("times", "contract")
+    ws.advance("display", "contract")
+    assert ws.states["stops"].current_phase == "complete"
+    if revise:
+        assert not ws.is_complete()
+        assert ws.compute_ready_set() == [("display", "test"), ("times", "test")]
+    else:
+        assert ws.is_complete()
+        assert ws.compute_ready_set() == []
 
 
 def test_duplicate_contract_after_test():

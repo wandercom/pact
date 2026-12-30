@@ -49,6 +49,7 @@ class ComponentState:
     is_leaf: bool = True
     dependencies: list[str] = field(default_factory=list)
     children: list[str] = field(default_factory=list)
+    contract_version: int | None = None
 
 
 class WavefrontScheduler:
@@ -142,6 +143,16 @@ class WavefrontScheduler:
         # Leaves skip integration, so it cannot establish implementation progress.
         if state.is_leaf and phase == ComponentPhase.INTEGRATE:
             return
+
+        # Snapshot the version because contracts can be revised in place.
+        if phase == ComponentPhase.CONTRACT or state.contract_version is None:
+            contract = self.tree.nodes[component_id].contract
+            if contract is not None:
+                if state.contract_version is None:
+                    state.contract_version = contract.version
+                elif contract.version > state.contract_version:
+                    state.current_phase = ComponentPhase.CONTRACT
+                    state.contract_version = contract.version
 
         if PHASE_ORDER.index(phase) > PHASE_ORDER.index(state.current_phase):
             state.current_phase = phase
