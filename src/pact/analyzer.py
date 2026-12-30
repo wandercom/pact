@@ -221,7 +221,7 @@ def _check_consistency(
         for fn in contract.functions:
             for inp in fn.inputs:
                 if "." in inp.type_ref:
-                    ref_component = inp.type_ref.split(".")[0]
+                    ref_component, ref_type = inp.type_ref.split(".", 1)
                     if ref_component not in contracts:
                         findings.append(AnalysisFinding(
                             id=_next_id(counter),
@@ -230,6 +230,15 @@ def _check_consistency(
                             component_id=cid,
                             description=f"Cross-boundary type reference '{inp.type_ref}' in '{fn.name}' references unknown component",
                             suggestion=f"Ensure component '{ref_component}' exists and has the referenced type",
+                        ))
+                    elif not any(t.name == ref_type for t in contracts[ref_component].types):
+                        findings.append(AnalysisFinding(
+                            id=_next_id(counter),
+                            severity=FindingSeverity.warning,
+                            category=FindingCategory.consistency,
+                            component_id=cid,
+                            description=f"Cross-boundary type reference '{inp.type_ref}' in '{fn.name}' references unknown type",
+                            suggestion=f"Ensure component '{ref_component}' defines type '{ref_type}'",
                         ))
 
     return findings
