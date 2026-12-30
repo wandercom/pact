@@ -1,7 +1,7 @@
 """Successful moves must preserve every body, even when writers select the same slug."""
 
 from argparse import Namespace
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import redirect_stdout
 from hashlib import sha256
 from io import StringIO
@@ -259,3 +259,46 @@ def test_archive_after_parent_cleanup(tmp_path):
         archive_artifacts(tmp_path, ["task.md"], base)
     assert cleaned
     _check_sessions(base, {base / "shared": {"task.md": body}})
+
+
+def test_load_during_failed_archive_cleanup(tmp_path):
+    base = tmp_path / ".pact/archive"
+    body = "# Shared\nBody A\n"
+    (tmp_path / "task.md").write_text(body)
+    args = (tmp_path, ["task.md"], base, ["task.md", "pact.yaml"])
+    barrier = Barrier(2, timeout=5)
+    resume = Event()
+    rename = Path.rename
+    iterdir = Path.iterdir
+
+    def synchronized_rename(path, dest):
+        barrier.wait()
+        if dest.parent == base / "shared-2":
+            assert resume.wait(timeout=5)
+        return rename(path, dest)
+
+    def finish_after_enumeration(path):
+        yield from iterdir(path)
+        if path == base:
+            assert (base / "shared-2").is_dir()
+            resume.set()
+            assert isinstance(loser.exception(timeout=5), FileNotFoundError)
+
+    with patch.object(Path, "rename", synchronized_rename), ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(archive_artifacts, *args) for _ in range(2)]
+        try:
+            done, pending = wait(futures, timeout=5, return_when=FIRST_COMPLETED)
+            assert done.pop().result()[0] == base / "shared"
+            loser = pending.pop()
+            with patch.object(Path, "iterdir", finish_after_enumeration):
+                assert load_archived_artifacts(base) == {"task.md": body}
+        finally:
+            resume.set()
+
+
+def test_load_completed_suffix(tmp_path):
+    base = tmp_path / ".pact/archive"
+    for body in ("# Shared\nBody A\n", "# Shared\nBody B\n"):
+        (tmp_path / "task.md").write_text(body)
+        archive_artifacts(tmp_path, ["task.md"], base, ["task.md", "pact.yaml"])
+    assert load_archived_artifacts(base, "shared-2") == {"task.md": "# Shared\nBody B\n"}

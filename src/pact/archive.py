@@ -186,12 +186,17 @@ def list_archived_sessions(archive_base: Path) -> list[dict[str, str | Path]]:
     if not archive_base.exists():
         return []
     dirs = [d for d in archive_base.iterdir() if d.is_dir()]
-    dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
-    result = []
+    sessions = []
     for d in dirs:
-        files = [f.name for f in d.iterdir() if f.is_file()]
-        result.append({"slug": d.name, "path": d, "files": files})
-    return result
+        try:
+            mtime = d.stat().st_mtime
+            files = [f.name for f in d.iterdir() if f.is_file()]
+        except FileNotFoundError:
+            # A failed writer can remove its empty claim during enumeration.
+            continue
+        sessions.append((mtime, {"slug": d.name, "path": d, "files": files}))
+    sessions.sort(key=lambda item: item[0], reverse=True)
+    return [session for _, session in sessions]
 
 
 def load_archived_artifacts(archive_base: Path, slug: str | None = None) -> dict[str, str]:
