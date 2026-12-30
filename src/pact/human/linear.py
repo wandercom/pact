@@ -88,7 +88,10 @@ class LinearClient:
         # A field error can hide the ID of an already committed mutation.
         errors = (data or {}).get("errors") or []
         refused = creation.get("success") is False or (
-            errors and not creation and all(not error.get("path") for error in errors)
+            errors and not creation and all(
+                not error.get("path") or ("data" not in data and error["path"] == ["issueCreate"])
+                for error in errors
+            )
         )
         if not result.get("id") and not refused:
             raise ValueError("Issue creation returned no confirmation")

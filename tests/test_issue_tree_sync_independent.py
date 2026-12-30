@@ -95,6 +95,8 @@ class _Tracker:
         outcome = outcomes.pop(0) if outcomes else "ok"
         if outcome == "refused":
             return {"errors": [{"message": "Try again"}]}
+        if isinstance(outcome, dict):
+            return outcome
         if outcome == "timeout":
             raise httpx.ReadTimeout("No answer")
 
@@ -188,6 +190,29 @@ def test_duplicate_child_refused_once(tmp_path, tracker):
     assert _sync(tmp_path, _pair()) == {"r": "R", "c": "C"}
     assert tracker.events == ["[CF] R", "[CF] C", "[CF] C"]
     assert [req["parentId"] for req in tracker.requests[1:]] == ["R", "R"]
+
+
+def test_creation_refusal_with_path_reaches_completion(tmp_path, tracker):
+    tracker.ids = iter(["R1", "C1"])
+    tracker.outcomes["[CF] C"] = [
+        {"errors": [{"message": "Try again", "path": ["issueCreate"]}]},
+    ]
+    with patch.object(LinearClient, "find_issue_id", side_effect=httpx.ReadTimeout("No answer")) as lookup:
+        assert _complete(tmp_path, _pair()) == {"r": "R1", "c": "C1"}
+        lookup.assert_not_awaited()
+    assert tracker.events == ["[CF] R", "[CF] C", "[CF] C"]
+    assert [req["parentId"] for req in tracker.requests[1:]] == ["R1", "R1"]
+    assert sorted(tracker.updates) == [("C1", "Done"), ("R1", "Done")]
+
+
+def test_nested_field_error_with_failed_lookup_does_not_retry(tmp_path, tracker):
+    tracker.outcomes["[CF] C"] = [
+        {"errors": [{"message": "Field failed", "path": ["issueCreate", "issue", "id"]}]},
+    ]
+    with patch.object(LinearClient, "find_issue_id", side_effect=httpx.ReadTimeout("No answer")) as lookup:
+        assert _sync(tmp_path, _pair()) == {"r": "R"}
+        lookup.assert_awaited_once()
+    assert tracker.events == ["[CF] R", "[CF] C"]
 
 
 def test_shared_child_uses_recorded_parent(tmp_path, tracker):
