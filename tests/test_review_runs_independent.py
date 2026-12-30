@@ -38,7 +38,7 @@ def _output(command):
 
 
 def _saved(output):
-    return json.loads((output / "review.json").read_text())
+    return json.loads((output / "review.json").read_text(encoding="utf-8"))
 
 
 def _check_report(report):
@@ -55,7 +55,7 @@ def _reviewers_with(body, advocate_code=0, sim_code=0, sim_output="Checked"):
     def fake_run(command, **kwargs):
         if "--output" in command:
             if body is not None:
-                _output(command).write_text(body)
+                _output(command).write_text(body, encoding="utf-8")
             return subprocess.CompletedProcess(command, advocate_code, "", "Input failed")
         return subprocess.CompletedProcess(command, sim_code, sim_output, "Claim failed")
 
@@ -162,8 +162,8 @@ def test_failed_retry_refreshes_both_artifacts(tmp_path, reviewers):
     reviewers.side_effect = _reviewers_with(CRITICAL, 17, 23, "Retry failed")
     retry = run_reviews(tmp_path, claim="Ready", output_dir=output)
     assert retry["ok"] is False
-    assert (output / "advocate.json").read_text() == CRITICAL
-    assert (output / "simulacrum.md").read_text() == "Retry failed"
+    assert (output / "advocate.json").read_text(encoding="utf-8") == CRITICAL
+    assert (output / "simulacrum.md").read_text(encoding="utf-8") == "Retry failed"
     _check_report(retry)
 
 
@@ -177,16 +177,16 @@ def _check_input_failure(report):
 
 def test_target_named_like_artifact_is_preserved(tmp_path, reviewers):
     target = tmp_path / "advocate.json"
-    target.write_text('{"example":1}')
+    target.write_text('{"example":1}', encoding="utf-8")
 
     def fake_run(command, **kwargs):
-        assert target.read_text() == '{"example":1}'
+        assert target.read_text(encoding="utf-8") == '{"example":1}'
         return subprocess.CompletedProcess(command, 17, "", "Input failed")
 
     reviewers.side_effect = fake_run
     report = run_reviews(target, run_simulacrum=False, output_dir=tmp_path)
     reviewers.assert_called_once()
-    assert target.read_text() == '{"example":1}'
+    assert target.read_text(encoding="utf-8") == '{"example":1}'
     _check_input_failure(report)
 
 
@@ -196,7 +196,7 @@ def test_directory_at_artifact_path_preserves_exit(tmp_path, reviewers):
 
     def fake_run(command, **kwargs):
         try:
-            _output(command).write_text(CLEAN)
+            _output(command).write_text(CLEAN, encoding="utf-8")
         except IsADirectoryError:
             pass
         return subprocess.CompletedProcess(command, 17, "", "Input failed")
@@ -242,6 +242,18 @@ def test_distinct_titles_in_blocking_message(tmp_path, reviewers):
     )
     report = run_reviews(tmp_path, run_simulacrum=False)
     assert "    - input" in render_review_summary(report).splitlines()
+
+
+@pytest.mark.parametrize("title", ["café", "cafe"])
+def test_reviewer_report_with_ascii_default(tmp_path, reviewers, monkeypatch, title):
+    def ascii_default(encoding, stacklevel=2):
+        return encoding or "ascii"
+
+    monkeypatch.setattr(io, "text_encoding", ascii_default)
+    reviewers.side_effect = _reviewers_with('{"findings":[{"title":"' + title + '"}]}')
+    report = run_reviews(tmp_path, run_simulacrum=False)
+    assert report["advocate"]["finding_titles"] == [title]
+    _check_report(report)
 
 
 def test_ascii_stdout_escapes_unicode_finding(tmp_path, reviewers, monkeypatch):
@@ -304,7 +316,7 @@ def review_cli(tmp_path):
 
 def _check_artifact(report, body):
     artifact = Path(report["advocate"]["artifact"])
-    assert json.loads(artifact.read_text()) == json.loads(body)
+    assert json.loads(artifact.read_text(encoding="utf-8")) == json.loads(body)
 
 
 @pytest.mark.parametrize("first", ["A", "B"])
@@ -316,12 +328,12 @@ def test_overlap_keeps_findings_in_both_orders(reviewers, review_cli, first):
 
     def fake_run(command, **kwargs):
         if current.label == "A":
-            _output(command).write_text(CRITICAL)
+            _output(command).write_text(CRITICAL, encoding="utf-8")
             a_wrote.set()
             assert release["A"].wait(10)
             return subprocess.CompletedProcess(command, 17, "Output A", "Cannot read A")
         if "--output" in command:
-            _output(command).write_text(CLEAN)
+            _output(command).write_text(CLEAN, encoding="utf-8")
             return subprocess.CompletedProcess(command, 0, "Output B", "")
         b_started_sim.set()
         assert release["B"].wait(10)
@@ -353,11 +365,11 @@ def test_overlap_keeps_findings_in_both_orders(reviewers, review_cli, first):
     assert b["ok"] is True
     assert b["advocate"]["returncode"] == 0
     assert b["simulacrum"]["status"] == "completed"
-    assert Path(b["simulacrum"]["artifact"]).read_text() == "Checked B"
+    assert Path(b["simulacrum"]["artifact"]).read_text(encoding="utf-8") == "Checked B"
     _check_artifact(a, CRITICAL)
     _check_artifact(b, CLEAN)
     for label, report in (("A", a), ("B", b)):
-        assert Path(report["advocate"]["stdout"]).read_text() == f"Output {label}"
+        assert Path(report["advocate"]["stdout"]).read_text(encoding="utf-8") == f"Output {label}"
 
 
 @pytest.mark.parametrize("first", ["A", "B"])
@@ -378,7 +390,7 @@ def test_diagnostics_during_publication(
             return subprocess.CompletedProcess(
                 command, codes[label] + 1, f"Checked {label}", f"Claim failed {label}",
             )
-        _output(command).write_text(body_a if label == "A" else CLEAN)
+        _output(command).write_text(body_a if label == "A" else CLEAN, encoding="utf-8")
         return subprocess.CompletedProcess(command, codes[label], "", f"Cannot read {label}")
 
     def pause():
@@ -424,20 +436,20 @@ def test_diagnostics_during_publication(
         assert result["returncode"] == codes[label]
         assert result["message"] == f"Cannot read {label}"
         assert result["message"] in render_review_summary(report)
-        assert Path(result["stderr"]).read_text() == result["message"]
+        assert Path(result["stderr"]).read_text(encoding="utf-8") == result["message"]
         _check_artifact(report, body_a if label == "A" else CLEAN)
         if both:
             sim = report["simulacrum"]
             assert sim["returncode"] == codes[label] + 1
             assert sim["message"] == f"Claim failed {label}"
-            assert Path(sim["artifact"]).read_text() == f"Checked {label}"
-            assert Path(sim["stderr"]).read_text() == sim["message"]
+            assert Path(sim["artifact"]).read_text(encoding="utf-8") == f"Checked {label}"
+            assert Path(sim["stderr"]).read_text(encoding="utf-8") == sim["message"]
 
 
 @pytest.mark.parametrize("code", [0, 17])
 def test_shared_report_replaced_once_without_reopening(tmp_path, reviewers, monkeypatch, code):
     shared = tmp_path.resolve() / "review.json"
-    shared.write_text('{"previous":true}')
+    shared.write_text('{"previous":true}', encoding="utf-8")
     publications = []
     accesses = []
 
@@ -452,7 +464,7 @@ def test_shared_report_replaced_once_without_reopening(tmp_path, reviewers, monk
     def observe_replace(operation):
         def wrapped(src, dst, *args, **kwargs):
             if Path(dst) == shared:
-                publications.append(json.loads(Path(src).read_text()))
+                publications.append(json.loads(Path(src).read_text(encoding="utf-8")))
             return operation(src, dst, *args, **kwargs)
 
         return wrapped
