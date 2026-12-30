@@ -12,9 +12,11 @@ Storage: .pact/baselines/{component_id}.json
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -93,6 +95,8 @@ def capture_baseline(component_id: str, project_dir: Path, test_passed: bool = T
         stream.close()
         pending = Path(stream.name)
         if test_passed:
+            if path.exists():
+                pending.chmod(path.stat().st_mode & 0o777)
             pending.replace(path)
         else:
             # Publish a complete first failure only if no capture won the race.
@@ -100,6 +104,16 @@ def capture_baseline(component_id: str, project_dir: Path, test_passed: bool = T
                 path.hardlink_to(pending)
             except FileExistsError:
                 pass
+            except OSError as error:
+                if error.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM):
+                    raise
+                # Exclusive creation cannot overwrite a concurrent success.
+                # A partial failure record also selects the component for rerun.
+                try:
+                    with open(path, "xb", opener=lambda p, flags: os.open(p, flags, 0o600)) as out:
+                        out.write(payload.encode())
+                except FileExistsError:
+                    pass
     
     return baseline
 
@@ -258,15 +272,19 @@ def detect_changed_components(project_dir: Path) -> list[str]:
     Components with no saved baseline are always included (first run).
     """
     baselines_dir = project_dir / ".pact" / "baselines"
+    contracts_dir = project_dir / "contracts"
+    contracts = set()
+    if contracts_dir.exists():
+        contracts = {d.name for d in contracts_dir.iterdir() if d.is_dir()}
     if not baselines_dir.exists():
-        # No baselines yet — return all components from contracts/
-        contracts_dir = project_dir / "contracts"
-        if contracts_dir.exists():
-            return sorted(
-                d.name for d in contracts_dir.iterdir() if d.is_dir()
-            )
-        return []
+        return sorted(contracts)
 
+    spellings = {name.casefold(): name for name in contracts}
+    for directory in (project_dir / "src", project_dir / "tests"):
+        if directory.is_dir():
+            for entry in directory.iterdir():
+                if entry.is_dir():
+                    spellings.setdefault(entry.name.casefold(), entry.name)
     changed = set()
     # Check all components that have baselines
     for baseline_path in baselines_dir.glob("*.json"):
@@ -286,6 +304,13 @@ def detect_changed_components(project_dir: Path) -> list[str]:
             changed.add(component_id)
             continue
         component_id = baseline.component_id
+        # A failed recapture keeps the old JSON. Prefer the live component's
+        # spelling only when both names still identify the same baseline.
+        live_id = spellings.get(saved_id.casefold())
+        if live_id is not None and live_id != saved_id and saved_id not in contracts:
+            live_path = baselines_dir / f"{live_id}.json"
+            if live_path.exists() and live_path.samefile(baseline_path):
+                component_id = live_id
         if not baseline.test_passed:
             changed.add(component_id)
             continue
@@ -299,12 +324,9 @@ def detect_changed_components(project_dir: Path) -> list[str]:
             changed.add(component_id)
 
     # Also include components WITHOUT baselines (new or never verified)
-    contracts_dir = project_dir / "contracts"
-    if contracts_dir.exists():
-        for d in contracts_dir.iterdir():
-            if d.is_dir() and d.name not in changed:
-                if not (baselines_dir / f"{d.name}.json").exists():
-                    changed.add(d.name)
+    for name in contracts - changed:
+        if not (baselines_dir / f"{name}.json").exists():
+            changed.add(name)
 
     return sorted(changed)
 

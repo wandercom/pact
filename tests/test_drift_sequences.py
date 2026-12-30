@@ -1,5 +1,6 @@
 """Rerun selection must track the last passing artifacts even without drift warnings."""
 
+import errno
 import json
 import random
 import unittest
@@ -154,6 +155,12 @@ class DriftSequences(unittest.TestCase):
                 # Keep the old spelling as an alias on case-sensitive filesystems.
                 saved.rename(renamed)
                 saved.symlink_to(renamed.name)
+            capture_baseline("display", root)
+            original_bytes = saved.read_bytes()
+            files["implementation"].write_text("reading = 2\n")
+            capture_baseline("meter", root, test_passed=False)
+            self.assertEqual(saved.read_bytes(), original_bytes)
+            self.assertEqual(selection(root), (["meter"], ["display", "meter"]))
             capture_baseline("meter", root)
             capture_baseline("display", root)
             self.assertEqual(selection(root), ([], []))
@@ -169,6 +176,62 @@ class DriftSequences(unittest.TestCase):
             saved = root / ".pact/baselines/other.json"
             saved.rename(saved.with_name("meter.json"))
             self.assertEqual(selection(root), (["meter"], ["meter"]))
+
+    def test_failed_case_only_rename_without_contract(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            reading = artifacts(root, "Meter")["implementation"]
+            reading.parent.mkdir(parents=True)
+            reading.write_text("reading = 0\n")
+            capture_baseline("Meter", root)
+            saved = root / ".pact/baselines/Meter.json"
+            renamed = saved.with_name("meter.json")
+            if not renamed.exists():
+                renamed.symlink_to(saved.name)
+            current = artifacts(root, "meter")["implementation"]
+            reading.parent.rename(current.parent)
+            display = artifacts(root, "display")["contract"]
+            display.parent.mkdir(parents=True)
+            display.write_text(json.dumps({"dependencies": ["meter"]}))
+            capture_baseline("display", root)
+            self.assertEqual(selection(root), ([], []))
+            current.write_text("reading = 1\n")
+            capture_baseline("meter", root, test_passed=False)
+            self.assertEqual(selection(root), (["meter"], ["display", "meter"]))
+
+    def test_recapture_preserves_permissions(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            capture_baseline("meter", root)
+            saved = root / ".pact/baselines/meter.json"
+            saved.chmod(0o640)
+            capture_baseline("meter", root)
+            self.assertEqual(saved.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(selection(root), ([], []))
+
+    def test_first_failure_without_hard_links(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            error = OSError(errno.EOPNOTSUPP, "Hard links unsupported")
+            with patch.object(Path, "hardlink_to", side_effect=error):
+                capture_baseline("meter", root, test_passed=False)
+                self.assertEqual(selection(root), (["meter"], ["meter"]))
+                capture_baseline("meter", root)
+                capture_baseline("meter", root, test_passed=False)
+                self.assertEqual(selection(root), ([], []))
+
+    def test_interrupted_replace_preserves_baseline(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            capture_baseline("meter", root)
+            saved = root / ".pact/baselines/meter.json"
+            original = saved.read_bytes()
+            with patch.object(Path, "replace", side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    capture_baseline("meter", root)
+            self.assertEqual(saved.read_bytes(), original)
+            self.assertEqual(list(saved.parent.iterdir()), [saved])
+            self.assertEqual(selection(root), ([], []))
 
     def test_interrupted_capture_preserves_baseline(self):
         with TemporaryDirectory() as directory:
