@@ -197,7 +197,7 @@ def generate_checklist(
     counter = [0]
     items: list[ChecklistItem] = []
 
-    for node_id in tree.nodes:
+    for node_id in sorted(tree.nodes):
         contract = contracts.get(node_id)
         suite = test_suites.get(node_id)
 
