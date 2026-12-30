@@ -263,6 +263,61 @@ def test_invalid_manifest_blocks_recheck(tmp_path: Path, action: str) -> None:
     assert project.check("stamp")
 
 
+@pytest.mark.parametrize("source", ["analysis", "checklist"])
+def test_linked_report_tracks_target_contents(tmp_path: Path, source: str) -> None:
+    project = Project(tmp_path)
+    report = tmp_path / f"{source}.json"
+    target = report.rename(tmp_path / "record.json")
+    report.symlink_to(target.name)
+    project.act("stamp", 1)
+    assert project.check("stamp")
+    original = target.read_bytes()
+    target.write_bytes(original + b"\n")
+    assert not project.check(source)
+    target.write_bytes(original)
+    assert project.check("restore")
+
+
+def test_report_link_outside_project_blocks_validation(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    project = Project(root)
+    report = project.project.analysis_path
+    target = report.rename(tmp_path / "outside.json")
+    report.symlink_to(target)
+    code, output = command(root, "validate")
+    assert code == 1
+    assert "analysis.json must resolve to a file inside the project" in output
+
+
+def test_unreadable_report_replaces_saved_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = Project(tmp_path)
+    assert project.check("initial")
+    original_open = Path.open
+
+    def deny_report(path, *args, **kwargs):
+        if path == project.project.analysis_path:
+            raise PermissionError("Cannot read analysis.json")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_report)
+    code, output = command(tmp_path, "validate")
+    report = json.loads(output)
+    assert code == 1
+    assert report == json.loads((project.pack / "reports/validation.json").read_text())
+    assert report["passed"] is False
+    assert any("Cannot read analysis.json" in finding["message"] for finding in report["findings"])
+
+
+def test_fingerprint_mismatch_explains_upgrade(tmp_path: Path) -> None:
+    project = Project(tmp_path)
+    project.act("switch", 1)
+    code, output = command(tmp_path, "validate")
+    assert code == 1
+    assert "Revalidate" in output
+    assert "pact production fingerprint" in output
+
+
 def test_seeded_production_rechecks(tmp_path: Path) -> None:
     started = time.monotonic()
     mismatches = []

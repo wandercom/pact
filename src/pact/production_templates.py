@@ -101,8 +101,17 @@ def compute_source_fingerprint(project_dir: str | Path) -> str:
     # Preserve existing fingerprints for projects without these optional reports.
     for name in ("analysis.json", "checklist.json"):
         path = root / name
-        if path.is_symlink() or path.is_file():
+        if path.is_symlink():
             _hash_path(hasher, root, path)
+            try:
+                path = path.resolve(strict=True)
+            except RuntimeError as exc:
+                raise OSError(f"Symlink loop in {name}") from exc
+            if not path.is_relative_to(root) or not path.is_file():
+                raise OSError(f"{name} must resolve to a file inside the project")
+        elif not path.is_file():
+            continue
+        _hash_path(hasher, root, path)
     return hasher.hexdigest()
 
 

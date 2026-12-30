@@ -532,8 +532,11 @@ def validate_production_pack(project_dir: str | Path) -> ProductionValidationRep
     try:
         manifest = _load_yaml(root / REQUIRED_FILES["manifest"], ProductionManifest, root)
         assert isinstance(manifest, ProductionManifest)
-        report.current_source_fingerprint = compute_source_fingerprint(project.project_dir)
         report.declared_source_fingerprint = manifest.source_fingerprint
+        try:
+            report.current_source_fingerprint = compute_source_fingerprint(project.project_dir)
+        except OSError as exc:
+            _add_finding(report, "error", f"Cannot compute source fingerprint: {exc}", artifact_id="manifest")
         if _is_placeholder(manifest.source_fingerprint):
             _add_finding(
                 report,
@@ -541,11 +544,15 @@ def validate_production_pack(project_dir: str | Path) -> ProductionValidationRep
                 "Manifest source_fingerprint is required.",
                 artifact_id="manifest",
             )
-        elif manifest.source_fingerprint != report.current_source_fingerprint:
+        elif report.current_source_fingerprint and manifest.source_fingerprint != report.current_source_fingerprint:
             _add_finding(
                 report,
                 "error",
-                "Manifest source_fingerprint does not match the current project snapshot.",
+                "Manifest source_fingerprint does not match the current project snapshot. "
+                "After upgrading, source symlinks, analysis.json or checklist.json can change "
+                "the fingerprint even without edits. Revalidate the evidence, then update "
+                "manifest.yaml with the result of pact production fingerprint <project-dir> "
+                "and the new validated_at time.",
                 artifact_id="manifest",
             )
         if manifest.readiness != project.load_config().readiness:
