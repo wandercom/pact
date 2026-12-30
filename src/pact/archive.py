@@ -194,6 +194,9 @@ def list_archived_sessions(archive_base: Path) -> list[dict[str, str | Path]]:
         except FileNotFoundError:
             # A failed writer can remove its empty claim during enumeration.
             continue
+        # Until the first move succeeds, a writer can still remove its claim.
+        if not files:
+            continue
         sessions.append((mtime, {"slug": d.name, "path": d, "files": files}))
     sessions.sort(key=lambda item: item[0], reverse=True)
     return [session for _, session in sessions]

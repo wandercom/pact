@@ -5,6 +5,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import redirect_stdout
 from hashlib import sha256
 from io import StringIO
+from os import utime
 from pathlib import Path
 from random import Random
 from threading import Barrier, Event, local
@@ -302,3 +303,61 @@ def test_load_completed_suffix(tmp_path):
         (tmp_path / "task.md").write_text(body)
         archive_artifacts(tmp_path, ["task.md"], base, ["task.md", "pact.yaml"])
     assert load_archived_artifacts(base, "shared-2") == {"task.md": "# Shared\nBody B\n"}
+
+
+def test_load_latest_before_failed_claim_removal(tmp_path):
+    base = tmp_path / ".pact/archive"
+    body = "# Shared\nBody A\n"
+    (tmp_path / "task.md").write_text(body)
+    args = (tmp_path, ["task.md"], base, ["task.md", "pact.yaml"])
+    ready = Event()
+    finished = Event()
+    claimed = Event()
+    resume = Event()
+    mkdir = Path.mkdir
+    rename = Path.rename
+
+    def pause_before_claim(path, *args, **kwargs):
+        if path == base / "shared" and not ready.is_set():
+            ready.set()
+            assert finished.wait(timeout=5)
+        return mkdir(path, *args, **kwargs)
+
+    def pause_before_move(path, dest):
+        if dest.parent == base / "shared-2":
+            claimed.set()
+            assert resume.wait(timeout=5)
+        return rename(path, dest)
+
+    def finish_after_selection(parent):
+        sessions = list_archived_sessions(parent)
+        resume.set()
+        assert isinstance(loser.exception(timeout=5), FileNotFoundError)
+        return sessions
+
+    with (
+        patch.object(Path, "mkdir", pause_before_claim),
+        patch.object(Path, "rename", pause_before_move),
+        ThreadPoolExecutor(1) as pool,
+    ):
+        loser = pool.submit(archive_artifacts, *args)
+        try:
+            assert ready.wait(timeout=5)
+            assert archive_artifacts(*args)[0] == base / "shared"
+            utime(base / "shared", (1, 1))
+            finished.set()
+            assert claimed.wait(timeout=5)
+            with patch("pact.archive.list_archived_sessions", finish_after_selection):
+                assert load_archived_artifacts(base) == {"task.md": body}
+        finally:
+            finished.set()
+            resume.set()
+
+
+def test_load_latest_completed_suffix(tmp_path):
+    base = tmp_path / ".pact/archive"
+    for body in ("# Shared\nBody A\n", "# Shared\nBody B\n"):
+        (tmp_path / "task.md").write_text(body)
+        archive_artifacts(tmp_path, ["task.md"], base, ["task.md", "pact.yaml"])
+    utime(base / "shared", (1, 1))
+    assert load_archived_artifacts(base) == {"task.md": "# Shared\nBody B\n"}
