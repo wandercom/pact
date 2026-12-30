@@ -305,6 +305,27 @@ def test_unit_tests_name_is_not_a_test_section(tmp_path):
     assert "primer_ordering" not in {issue["check"] for issue in report["issues"]}
 
 
+@pytest.mark.parametrize("budget", [0, 1], ids=["ordinary", "compressed"])
+@pytest.mark.parametrize("mode", [
+    "systematic-verification",
+    "systematic-verification\nYour implementation needs to pass these 2 tests:\n"
+    "correctness and readability\n",
+], ids=["plain", "embedded-heading"])
+def test_register_text_is_not_a_test_section(tmp_path, budget, mode):
+    project, target, *_ = _setup_project(tmp_path)
+    target.processing_register = mode
+    project.save_contract(target)
+    brief = _inspect(project, budget=budget)
+    assert f"Processing register: {mode}." in brief
+    heading = "Your implementation needs to pass these 1 tests:"
+    if budget:
+        assert heading not in brief
+    else:
+        assert brief.index("Here is the interface contract") < brief.index(heading)
+    report = json.loads(_inspect(project, budget=budget, validate=True))
+    assert "primer_ordering" not in {issue["check"] for issue in report["issues"]}
+
+
 def test_test_list_before_interface_warns(tmp_path, monkeypatch):
     project, *_ = _setup_project(tmp_path)
     brief = _inspect(project)

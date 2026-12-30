@@ -2855,7 +2855,7 @@ def cmd_handoff(args: argparse.Namespace) -> None:
     import re
 
     from pact.boundary_register import load_register_entries
-    from pact.interface_stub import render_handoff_brief
+    from pact.interface_stub import context_fence, render_handoff_brief
     from pact.project import ProjectManager
 
     project = ProjectManager(args.project_dir)
@@ -2934,8 +2934,9 @@ def cmd_handoff(args: argparse.Namespace) -> None:
                 "message": "Missing context fence (reset instruction) in first 200 chars",
             })
 
-        # Check interface stub present
-        stub = re.search(r"^Here is the interface contract you need to implement:$", brief, re.M)
+        # The saved register can contain entire lines that look like section headings.
+        body = brief.removeprefix(context_fence(contract.processing_register))
+        stub = re.search(r"^Here is the interface contract you need to implement:$", body, re.M)
         if not stub:
             issues.append({
                 "level": "error",
@@ -2944,7 +2945,7 @@ def cmd_handoff(args: argparse.Namespace) -> None:
             })
 
         # Check stub appears before tests (ordering)
-        tests = re.search(r"^Your implementation needs to pass these \d+ tests:$", brief, re.M)
+        tests = re.search(r"^Your implementation needs to pass these \d+ tests:$", body, re.M)
         if stub and tests and stub.start() > tests.start():
             issues.append({
                 "level": "warning",
