@@ -197,6 +197,21 @@ def test_shared_child_uses_recorded_parent(tmp_path, tracker):
     assert [req["parentId"] for req in tracker.requests[1:]] == ["I0", "I1"]
 
 
+@pytest.mark.parametrize("parent_fields", [{}, {"parent_id": "a"}])
+def test_shared_child_retry_preserves_ancestor_parent(tmp_path, tracker, parent_fields):
+    nodes = {
+        "r": _node("r", "r", "r", ["c", "a"]),
+        "a": _node("a", "a", "a", ["p"], parent_id="r"),
+        "p": _node("p", "p", "p", ["c"], **parent_fields),
+        "c": _node("c", "c", "c", [], parent_id="p"),
+    }
+    tracker.ids = iter(["I0", "I1", "I2", "I3"])
+    tracker.outcomes["[CF] c"] = ["refused"]
+    assert _sync(tmp_path, nodes) == {"r": "I0", "a": "I1", "p": "I2", "c": "I3"}
+    assert tracker.events == ["[CF] r", "[CF] a", "[CF] p", "[CF] c", "[CF] c"]
+    assert [req.get("parentId") for req in tracker.requests] == [None, "I0", "I1", "I2", "I2"]
+
+
 def test_shared_child_retry_reaches_completion(tmp_path, tracker):
     tracker.ids = iter(["R1", "P1", "C1"])
     tracker.outcomes["[CF] c"] = ["refused"]

@@ -442,23 +442,33 @@ async def sync_tree_to_linear(
 
     # Discover reachable nodes independently of creation. A cross-edge can
     # precede the edge from the recorded parent, or be the only path in.
-    children: dict[str, list[str]] = {}
-    parents = {root_id: ""}
+    listed_parents: dict[str, str] = {}
+    discovered_from = {root_id: ""}
     pending = [root_id]
     while pending:
         node_id = pending.pop()
         for child_id in nodes.get(node_id, {}).get("children", []):
+            listed_parents.setdefault(child_id, node_id)
             # Follow recorded ancestors even when a child list omits them.
-            while child_id not in parents:
-                parent = nodes.get(child_id, {}).get("parent_id") or node_id
-                parents[child_id] = parent
-                children.setdefault(parent, []).append(child_id)
+            while child_id not in discovered_from:
+                discovered_from[child_id] = node_id
                 pending.append(child_id)
+                parent = nodes.get(child_id, {}).get("parent_id")
+                if not parent:
+                    break
                 child_id = parent
+
+    # An ancestor discovered through a cross-edge may be listed later.
+    children: dict[str, list[str]] = {}
+    for child_id, origin in discovered_from.items():
+        if child_id == root_id:
+            continue
+        parent = nodes.get(child_id, {}).get("parent_id") or listed_parents.get(child_id, origin)
+        children.setdefault(parent, []).append(child_id)
 
     # A lookup can race a late commit. Both attempts must use the same
     # unique creation ID, even when siblings share a title.
-    request_ids = {key: str(uuid4()) for key in parents}
+    request_ids = {key: str(uuid4()) for key in discovered_from}
     uncertain: set[str] = set()
 
     async def create(node_id: str, parent_issue_id: str) -> str | None:
@@ -509,7 +519,7 @@ async def sync_tree_to_linear(
         elif issue_id == "" and not retry:
             retries[node_id] = parent_issue_id
 
-    for node_id in parents:
+    for node_id in discovered_from:
         if node_id not in issue_map:
             logger.warning("Missing issue for component %s", node_id)
     return issue_map
