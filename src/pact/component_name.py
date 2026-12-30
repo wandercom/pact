@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from os.path import normpath
 from pathlib import Path
 
 
@@ -37,8 +38,11 @@ def canonical_component_name(component_id: str, project_dir: Path) -> str:
     prefix = Path(*path.parts[:len(root.parts)])
     if prefix != root and not (prefix.is_dir() and prefix.samefile(root)):
         raise ValueError(f"Component path outside repository: {component_id}")
-    relative = path.relative_to(prefix)
-    if not relative.parts:
+    # Resolve links for containment only. A root link such as meter -> src/meter
+    # still names the component meter under each artifact directory.
+    logical = Path(normpath(root / supplied))
+    relative = (logical if logical.is_relative_to(prefix) else path).relative_to(prefix)
+    if path == prefix or not relative.parts:
         raise ValueError("Component name cannot be the repository root")
 
     # A logical component may exist only in an artifact tree. Use directory

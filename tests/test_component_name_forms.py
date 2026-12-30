@@ -110,6 +110,36 @@ def test_capture_and_recapture(tmp_path, name, passed):
     _assert_reruns(tmp_path, cid, value=3)
 
 
+def test_root_link_outside_project(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "meter").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="outside"):
+        capture_baseline("meter", root)
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_root_link_preserves_implementation_hash_and_reruns(tmp_path, linked):
+    src = tmp_path / "src" / "meter"
+    src.mkdir(parents=True)
+    (src / "reading.py").write_text("reading = 0\n")
+    for cid, data in (("meter", {}), ("display", {"dependencies": ["meter"]})):
+        directory = tmp_path / "contracts" / cid
+        directory.mkdir(parents=True)
+        (directory / "interface.json").write_text(json.dumps(data))
+    if linked:
+        (tmp_path / "meter").symlink_to("src/meter", target_is_directory=True)
+
+    baseline = capture_baseline("meter", tmp_path)
+    capture_baseline("display", tmp_path)
+    assert baseline.component_id == "meter"
+    assert baseline.impl_hash
+    assert detect_changed_components(tmp_path) == []
+    _assert_reruns(tmp_path, "meter")
+
+
 def test_snapshot_name(tmp_path, name):
     assert ArtifactBaseline.from_component(name, tmp_path).component_id == _expected(tmp_path, name)
 
