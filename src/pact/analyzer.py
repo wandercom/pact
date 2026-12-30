@@ -232,9 +232,11 @@ def _annotation_marks(
         index += 1
 
 
-def _annotation_parts(text: str, prefixes: dict[str, str], names: list[str]) -> Iterator[str]:
+def _annotation_parts(
+    text: str, prefixes: dict[str, str], names: list[str], separators: str,
+) -> Iterator[str]:
     start = 0
-    for index in _annotation_marks(text, prefixes, names, "|,"):
+    for index in _annotation_marks(text, prefixes, names, separators):
         yield text[start:index].strip()
         start = index + 1
     yield text[start:].strip()
@@ -244,9 +246,11 @@ def _qualified_inputs(
     type_ref: str,
     prefixes: dict[str, str],
     names: list[str],
+    *,
+    separators: str = "|",
 ) -> Iterator[tuple[str, str | None]]:
     """Walk type expressions while keeping each qualified reference intact."""
-    for ref in _annotation_parts(type_ref, prefixes, names):
+    for ref in _annotation_parts(type_ref, prefixes, names, separators):
         if "." not in ref or ref == "...":
             continue
 
@@ -272,7 +276,8 @@ def _qualified_inputs(
             if container == "Annotated":
                 comma = next(_annotation_marks(body, prefixes, names, ","), None)
                 body = body[:comma]
-            yield from _qualified_inputs(body, prefixes, names)
+            # Commas separate arguments inside wrappers but can belong to a bare ID.
+            yield from _qualified_inputs(body, prefixes, names, separators="|,")
         else:
             yield ref, None
 

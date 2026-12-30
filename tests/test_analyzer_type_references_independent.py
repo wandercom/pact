@@ -189,6 +189,7 @@ def _adopted_contracts(owner: str) -> dict[str, ComponentContract]:
 @pytest.fixture(params=[
     ("app/(admin)/shell.ts", "app_(admin)_shell"),
     ("app/[id]/shell.ts", "app_[id]_shell"),
+    ("legacy,shell.ts", "legacy,shell"),
 ])
 def owner(request, tmp_path):
     path, expected = request.param
@@ -207,6 +208,16 @@ def test_adopted_component_id(tmp_path, owner):
     for cid, contract in contracts.items():
         contracts[cid], _ = auto_stub_undefined_types(contract)
     _assert_clean(_analyze(tmp_path, contracts, validate=True))
+
+
+def test_unknown_adopted_owner_keeps_full_name(tmp_path, contracts, owner):
+    ref = f"{owner}.Outline"
+    contracts["ridge"].functions[0].inputs[0].type_ref = ref
+    finding, = _analyze(tmp_path, contracts).findings
+    assert finding.category == FindingCategory.consistency
+    assert finding.component_id == "ridge"
+    assert f"'{ref}'" in finding.description
+    assert "unknown component" in finding.description.lower()
 
 
 def test_missing_export_on_adopted_component(tmp_path, owner):
