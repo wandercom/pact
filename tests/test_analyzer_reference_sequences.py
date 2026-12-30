@@ -151,6 +151,17 @@ def test_missing_input_type(tmp_project: ProjectManager, cid: str, index: int):
     assert _consumers(tmp_project) == {cid}
 
 
+@pytest.mark.parametrize(("ref", "expected"), [
+    ("shell.Outline | list[str]", set()),
+    ("list[shell.Outlinex]", {"ridge"}),
+    ("list[str] | list[shell.Outlinex]", {"ridge"}),
+    ("list[" * 1100 + "str" + "]" * 1100, set()),
+])
+def test_compound_input(tmp_project: ProjectManager, ref: str, expected: set[str]):
+    _set_input(tmp_project, "ridge", 0, ref)
+    assert _consumers(tmp_project) == expected
+
+
 def test_missing_component(tmp_project: ProjectManager):
     _set_input(tmp_project, "ridge", 0, "absent.Outline")
     report = _analyze_saved(tmp_project)

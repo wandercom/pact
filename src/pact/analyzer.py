@@ -6,7 +6,8 @@ No LLM calls required.
 
 from __future__ import annotations
 
-from pact.contracts import extract_base_types
+import re
+
 from pact.schemas import (
     ComponentContract,
     ContractTestSuite,
@@ -225,7 +226,9 @@ def _check_consistency(
         # Cross-boundary type references should resolve
         for fn in contract.functions:
             for inp in fn.inputs:
-                for ref in extract_base_types(inp.type_ref):
+                # Only individual names matter, regardless of union or generic depth.
+                for part in re.split(r"[\[\](),|]", inp.type_ref):
+                    ref = part.strip()
                     ref_component, separator, ref_type = ref.partition(".")
                     if not separator:
                         continue
