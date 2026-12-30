@@ -27,6 +27,25 @@ from pact.schemas import RunState
 logger = logging.getLogger(__name__)
 
 
+PLAN_ONLY_PAUSE_REASON = (
+    "Plan-only mode: decomposition and contracts complete. "
+    "Use 'pact build <project> <component_id>' to implement "
+    "specific components, or rerun with '--implement' to "
+    "let Pact implement all."
+)
+
+
+def resume_completed_plan(state: RunState) -> None:
+    """Release the saved planning gate on an explicit implementation request."""
+    if state.status != "paused" or state.pause_reason != PLAN_ONLY_PAUSE_REASON:
+        return
+    if state.phase == "decompose":
+        # This pause is written after decomposition, contracts and tests are saved.
+        advance_phase(state, skip_phases={"contract"})
+    state.status = "active"
+    state.pause_reason = ""
+
+
 def create_run(project_dir: str) -> RunState:
     """Create a new RunState."""
     return RunState(

@@ -115,7 +115,7 @@ def test_lending_error_count_at_decimal_digit_limit(journal, exponent):
 def test_interrupted_run_differs_from_skipped_examples(journal):
     node = journal.decomposition_tree.nodes["lending"]
     node.test_results = TestResults(total=0, errors=0)
-    assert node.test_results.all_passed
+    assert not node.test_results.all_passed
     skipped = _sections(render_design_doc(journal))["lending"]
     _check_counts(skipped, 0, 0, 0, 0)
 
@@ -192,6 +192,6 @@ def test_design_doc_sequence(seed, journal, tmp_project):
                 assert (results.total, results.passed, results.failed, results.errors) == (
                     total, passed, failed, errors,
                 )
-                assert results.all_passed == (failed == errors == 0)
+                assert results.all_passed == (total > 0 and failed == errors == 0)
                 _check_counts(sections[key], total, passed, failed, errors)
             before = after

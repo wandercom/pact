@@ -49,9 +49,9 @@ from pact.implementer import (
     implement_component_iterative,
     validate_and_fix_exports,
 )
-from pact.test_harness import run_contract_tests
+from pact.test_harness import format_test_counts, run_contract_tests
 from pact.integrator import integrate_all, integrate_all_iterative
-from pact.lifecycle import advance_phase, format_run_summary
+from pact.lifecycle import PLAN_ONLY_PAUSE_REASON, advance_phase, format_run_summary
 from pact.project import ProjectManager
 from pact.schemas import ComponentTask, DecompositionTree, RunState, TestResults
 
@@ -153,7 +153,7 @@ def detect_systemic_failure(
         return SystemicPattern(
             pattern_type="zero_tests",
             affected_components=zero_zero,
-            sample_error=sample or "No tests collected (0 total, 0 passed)",
+            sample_error=f"not tested: {sample or 'No tests collected'}",
             recommendation="Check PATH and PYTHONPATH in test environment. Likely pytest not found or test collection failed globally.",
         )
 
@@ -355,8 +355,21 @@ class Scheduler:
 
         if state.status in ("completed", "failed", "budget_exceeded"):
             return state
-
         try:
+            if state.status == "paused":
+                # Phase ownership depends on the current config. Recheck it in _do_burst.
+                if state.pause_reason in (
+                    self._AUDIT_PAUSE.format(phase=state.phase),
+                    self._CODE_PAUSE.format(phase=state.phase),
+                ):
+                    state.status = "active"
+                    state.pause_reason = ""
+                elif state.phase == "interview" and state.pause_reason.startswith("Interview questions pending"):
+                    interview = self.project.load_interview()
+                    if not interview or not interview.approved:
+                        return state
+                else:
+                    return state
             state = await self._do_burst(state)
         except BudgetExceeded:
             state.status = "budget_exceeded"
@@ -391,6 +404,8 @@ class Scheduler:
     # Phase ownership in two-repo mode
     _AUDIT_PHASES = {"interview", "shape", "decompose", "contract", "test", "validate"}
     _CODE_PHASES = {"implement", "integrate"}
+    _AUDIT_PAUSE = "Phase '{phase}' is owned by the audit agent"
+    _CODE_PAUSE = "Phase '{phase}' is owned by the coding agent"
 
     async def _do_burst(self, state: RunState) -> RunState:
         """Execute one phase of work."""
@@ -399,10 +414,10 @@ class Scheduler:
         if audit_mode:
             phase = state.phase
             if audit_mode == "code" and phase in self._AUDIT_PHASES:
-                state.pause(f"Phase '{phase}' is owned by the audit agent")
+                state.pause(self._AUDIT_PAUSE.format(phase=phase))
                 return state
             if audit_mode == "audit" and phase in self._CODE_PHASES:
-                state.pause(f"Phase '{phase}' is owned by the coding agent")
+                state.pause(self._CODE_PAUSE.format(phase=phase))
                 return state
 
         sops = self.project.load_sops()
@@ -475,6 +490,11 @@ class Scheduler:
         elif phase == "retrospective":
             state = self._phase_retrospective(state)
         elif phase == "complete":
+            self._sync_component_tasks(state)
+            failed = [task.component_id for task in state.component_tasks if task.status == "failed"]
+            if failed:
+                state.fail(f"Components failed: {', '.join(failed)}")
+                return state
             state.complete()
             await self.event_bus.emit(PactEvent(
                 kind="run_complete",
@@ -717,6 +737,7 @@ class Scheduler:
                 agent, self.project, sops=sops,
                 max_plan_revisions=self.global_config.max_plan_revisions,
                 build_mode=self.build_mode.value,
+                language=self.project_config.language,
                 processing_register=state.processing_register,
                 package_namespace=self.project_config.package_namespace,
             )
@@ -783,15 +804,9 @@ class Scheduler:
                 pcfg = resolve_parallel_config(self.project_config, self.global_config)
                 if pcfg.plan_only:
                     # Plan-only mode: stop after contracts + tests are generated
-                    state.pause(
-                        "Plan-only mode: decomposition and contracts complete. "
-                        "Use 'pact build <project> <component_id>' to implement "
-                        "specific components, or rerun with '--implement' to "
-                        "let Pact implement all."
-                    )
+                    state.pause(PLAN_ONLY_PAUSE_REASON)
                 else:
-                    advance_phase(state)  # -> contract
-                    advance_phase(state)  # -> implement
+                    advance_phase(state, skip_phases={"contract"})
             else:
                 state.fail(f"Contract validation failed: {gate.reason}")
         finally:
@@ -1204,7 +1219,7 @@ class Scheduler:
                     kind="component_failed",
                     project_name=self.project.project_dir.name,
                     component_id=cid,
-                    detail=f"{r.failed}/{r.total} tests failed",
+                    detail=format_test_counts(r.failed, r.total, "tests failed"),
                     test_results=r,
                 ))
 
@@ -1431,17 +1446,15 @@ class Scheduler:
                 continue
 
             test_suite = test_suites.get(cid)
-            if not test_suite or not test_suite.generated_code:
-                continue
-
             test_file = self.project.test_code_path(cid)
-            if not test_file.exists():
+            if not test_suite or test_suite.test_language != language or not test_file.is_file():
+                regression_failures.append(f"{cid}: missing or mismatched {language} contract suite")
                 continue
 
             # Determine src_dir: leaf -> impl_src_dir, non-leaf -> composition_dir
             if node.children:
                 src_dir = self.project.composition_dir(cid)
-                extra_paths = [self.project.impl_src_dir(child) for child in node.children]
+                extra_paths = self.project.child_source_dirs(cid)
             else:
                 src_dir = self.project.impl_src_dir(cid)
                 extra_paths = []
@@ -1450,14 +1463,14 @@ class Scheduler:
                 results = await run_contract_tests(
                     test_file, src_dir, extra_paths=extra_paths,
                     language=language,
-                    project_dir=self.project.project_dir,
+                    project_dir=self.project.project_dir, evidence_root=self.project.audit_root,
                     environment=resolve_environment(
                         self.project_config, self.global_config,
                     ),
                 )
                 if not results.all_passed:
                     regression_failures.append(
-                        f"{cid}: {results.failed + results.errors}/{results.total} failed"
+                        f"{cid}: {format_test_counts(results.failed + results.errors, results.total, 'failed')}"
                     )
             except Exception as e:
                 regression_failures.append(f"{cid}: test error: {e}")
@@ -1497,7 +1510,7 @@ class Scheduler:
                 src_dir = self.project.composition_dir(cid)
             else:
                 src_dir = self.project.impl_src_dir(cid)
-            missing = validate_and_fix_exports(src_dir, contract)
+            missing = validate_and_fix_exports(src_dir, contract, language=language)
             for name in missing:
                 warnings.append(f"[export] {cid}: missing export '{name}'")
 
@@ -1626,17 +1639,15 @@ class Scheduler:
                 continue
 
             goodhart_suite = self.project.load_goodhart_suite(cid)
-            if not goodhart_suite or not goodhart_suite.generated_code:
-                continue
-
             test_file = self.project.goodhart_test_code_path(cid)
-            if not test_file.exists():
+            if not goodhart_suite or goodhart_suite.test_language != language or not test_file.is_file():
+                goodhart_failures[cid] = TestResults(errors=1)
                 continue
 
             # Determine src_dir
             if node.children:
                 src_dir = self.project.composition_dir(cid)
-                extra_paths = [self.project.impl_src_dir(child) for child in node.children]
+                extra_paths = self.project.child_source_dirs(cid)
             else:
                 src_dir = self.project.impl_src_dir(cid)
                 extra_paths = []
@@ -1645,7 +1656,7 @@ class Scheduler:
                 results = await run_contract_tests(
                     test_file, src_dir, extra_paths=extra_paths,
                     language=language,
-                    project_dir=self.project.project_dir,
+                    project_dir=self.project.project_dir, evidence_root=self.project.audit_root,
                     environment=resolve_environment(
                         self.project_config, self.global_config,
                     ),
@@ -1653,11 +1664,12 @@ class Scheduler:
                 if not results.all_passed:
                     goodhart_failures[cid] = results
                     logger.info(
-                        "Goodhart test failures for %s: %d/%d failed",
-                        cid, results.failed + results.errors, results.total,
+                        "Goodhart test failures for %s: %s",
+                        cid, format_test_counts(results.failed + results.errors, results.total, "failed"),
                     )
             except Exception as e:
                 logger.warning("Goodhart test error for %s: %s", cid, e)
+                goodhart_failures[cid] = TestResults(errors=1)
 
         return goodhart_failures
 
@@ -1798,12 +1810,12 @@ class Scheduler:
         contracts = self.project.load_all_contracts()
         test_suites = self.project.load_all_test_suites()
 
-        if component_id not in contracts:
-            state.fail(f"No contract for component: {component_id}")
-            self.project.save_state(state)
-            return state
-        if component_id not in test_suites:
-            state.fail(f"No test suite for component: {component_id}")
+        if component_id not in contracts or component_id not in test_suites:
+            missing = "contract" if component_id not in contracts else "test suite"
+            node.test_results = None
+            node.implementation_status = "failed"
+            self.project.save_tree(tree)
+            state.fail(f"No {missing} for component: {component_id}")
             self.project.save_state(state)
             return state
 
@@ -1905,7 +1917,7 @@ class Scheduler:
 
         self.project.append_audit(
             "build",
-            f"{component_id}: {test_results.passed}/{test_results.total} passed"
+            f"{component_id}: {format_test_counts(test_results.passed, test_results.total)}"
             + (f" (competitive, {num_agents} agents)" if competitive else ""),
         )
 

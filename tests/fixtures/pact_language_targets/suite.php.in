@@ -1,0 +1,20 @@
+<?php
+require_once __DIR__ . '/MODULE_NAME.php';
+
+function test_negative(): void {
+    if (twice(-3) !== -6) {
+        throw new RuntimeException('twice(-3) must equal -6');
+    }
+}
+
+function test_zero(): void {
+    if (twice(0) !== 0) {
+        throw new RuntimeException('twice(0) must equal 0');
+    }
+}
+
+function test_positive(): void {
+    if (twice(7) !== 14) {
+        throw new RuntimeException('twice(7) must equal 14');
+    }
+}

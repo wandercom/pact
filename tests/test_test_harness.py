@@ -66,8 +66,7 @@ tests/test_example.py::test_add ERROR
     def test_empty_output(self):
         result = parse_pytest_output("", "")
         assert result.total == 0
-        # empty output = no failures = vacuously passes
-        assert result.all_passed is True
+        assert result.all_passed is False
 
 
 class TestExtraPaths:

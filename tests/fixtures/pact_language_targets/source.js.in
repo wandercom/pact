@@ -1,0 +1,15 @@
+import { appendFileSync } from "node:fs";
+
+function recordTwiceEvent(event) {
+  const path = process.env.PACT_EVENT_LOG;
+  if (path) {
+    appendFileSync(path, JSON.stringify({ event, pact_key: "PACT:COMPONENT_ID:twice" }) + "\n");
+  }
+}
+
+export function twice(n) {
+  recordTwiceEvent("invoked");
+  const result = n * 2;
+  recordTwiceEvent("completed");
+  return result;
+}

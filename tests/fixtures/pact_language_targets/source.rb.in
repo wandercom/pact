@@ -1,0 +1,17 @@
+require "json"
+
+def record_twice_event(event)
+  path = ENV["PACT_EVENT_LOG"]
+  return unless path
+
+  File.open(path, "a") do |stream|
+    stream.puts JSON.generate(event: event, pact_key: "PACT:COMPONENT_ID:twice")
+  end
+end
+
+def twice(n)
+  record_twice_event("invoked")
+  result = n * 2
+  record_twice_event("completed")
+  result
+end

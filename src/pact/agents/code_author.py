@@ -8,6 +8,8 @@ Follows the Research-First Protocol:
 
 from __future__ import annotations
 
+from pact.languages import module_filename, source_instructions, target_for
+
 import logging
 
 from pact.agents.base import AgentBase
@@ -180,6 +182,7 @@ async def author_code(
     Returns:
         ImplementationResult with files dict, research, and plan.
     """
+    target = target_for(language)
     func_summary = "\n".join(
         f"  - {f.name}({', '.join(i.name + ': ' + i.type_ref for i in f.inputs)}) -> {f.output_type}"
         for f in contract.functions
@@ -197,7 +200,7 @@ async def author_code(
         )
 
     task_desc = (
-        f"Implement component '{contract.name}' (id: {contract.component_id}).\n"
+        f"Implement {target.name} component '{contract.name}' (id: {contract.component_id}).\n"
         f"Functions:\n{func_summary}\n"
         f"Types:\n{type_summary}\n"
         f"Dependencies: {contract.dependencies}"
@@ -240,18 +243,11 @@ async def author_code(
     )
 
     # Phase 3: Generate code — using the handoff brief as the mental model
-    from pact.interface_stub import render_handoff_brief, render_log_key_preamble, render_log_key_preamble_ts, render_log_key_preamble_rust, project_id_hash
+    from pact.interface_stub import render_handoff_brief, render_log_key_preamble, project_id_hash
 
-    # Generate log key preamble for production traceability
-    pid = project_id_hash(contract.component_id)  # Use component as project proxy
-    if language == "typescript":
-        key = f"PACT:{pid}:{contract.component_id}"
-        log_preamble = render_log_key_preamble_ts(key)
-    elif language == "rust":
-        key = f"PACT:{pid}:{contract.component_id}"
-        log_preamble = render_log_key_preamble_rust(key)
-    else:
-        log_preamble = render_log_key_preamble(pid, contract.component_id)
+    log_preamble = ""
+    if language == "python":
+        log_preamble = render_log_key_preamble(project_id_hash(contract.component_id), contract.component_id)
 
     all_contracts = dict(dependency_contracts or {})
     all_contracts[contract.component_id] = contract
@@ -267,6 +263,7 @@ async def author_code(
         sops=sops,
         external_context=external_context,
         learnings=learnings,
+        language=language,
         log_key_preamble=log_preamble,
         strategic_context=strategic_context,
         processing_register=processing_register,
@@ -283,15 +280,8 @@ async def author_code(
         and prior_test_results.passed / prior_test_results.total >= 0.8
     )
 
-    is_ts = language == "typescript"
-    is_js = language == "javascript"
-    is_rust = language == "rust"
-    _ext_map = {"typescript": ".ts", "javascript": ".js", "rust": ".rs"}
-    _label_map = {"typescript": "TypeScript", "javascript": "JavaScript", "rust": "Rust"}
-    _fence_map = {"typescript": "typescript", "javascript": "javascript", "rust": "rust"}
-    file_ext = _ext_map.get(language, ".py")
-    code_fence = _fence_map.get(language, "python")
-    example_file = f"module{file_ext}"
+    code_fence = language
+    example_file = module_filename(contract.component_id, language)
 
     if use_patch_mode:
         # Patch mode: preserve working code, only fix specific failures
@@ -340,79 +330,13 @@ Example response format:
         )
     else:
         # Full implementation mode
-        if is_ts:
-            prompt = f"""Implement the component described in the handoff brief above.
-
+        if language != "python":
+            prompt = f"""Implement the contract in the handoff using {target.name}.
+{source_instructions(contract.component_id, language)}
+Produce a files object keyed by the relative filename {example_file}.
+Match the contract's types, exports and error behavior. Pass its executable tests.
 Research approach: {research.recommended_approach}
-Plan: {plan.plan_summary}
-
-Requirements:
-- Produce a single TypeScript module implementing all types and functions
-- CRITICAL: All type names, function names, and error class names must match
-  the interface stub EXACTLY. See the REQUIRED EXPORTS list at the bottom of
-  the stub — every name there MUST be a named export from your module
-- Handle all error cases using typed Error subclasses with the EXACT class names from the stub
-- Dependencies should be accepted as constructor/function parameters (dependency injection)
-- Code must be clean, well-structured TypeScript with strict typing
-- Use named exports only (no default exports)
-- Use `unknown` instead of `any`; narrow with type guards
-- Must pass ALL tests listed in the brief
-
-Respond with a JSON object containing a "files" dict where keys are filenames
-and values are file contents. At minimum include a main module file.
-
-Example response format:
-{{"files": {{"module.ts": "// implementation code..."}}}}"""
-        elif is_js:
-            prompt = f"""Implement the component described in the handoff brief above.
-
-Research approach: {research.recommended_approach}
-Plan: {plan.plan_summary}
-
-Requirements:
-- Produce a single JavaScript ES module implementing all functions
-- CRITICAL: All function names and error class names must match
-  the interface stub EXACTLY. See the REQUIRED EXPORTS list at the bottom of
-  the stub — every name there MUST be a named export from your module
-- Handle all error cases using Error subclasses with the EXACT class names from the stub
-- Dependencies should be accepted as constructor/function parameters (dependency injection)
-- Code must be clean, readable JavaScript (ES6+ modules)
-- Use named exports only (no default exports)
-- Use ESM imports with .js file extensions
-- Use JSDoc comments for documentation
-- Do NOT use TypeScript syntax
-- Must pass ALL tests listed in the brief
-
-Respond with a JSON object containing a "files" dict where keys are filenames
-and values are file contents. At minimum include a main module file.
-
-Example response format:
-{{"files": {{"module.js": "// implementation code..."}}}}"""
-        elif is_rust:
-            prompt = f"""Implement the component described in the handoff brief above.
-
-Research approach: {research.recommended_approach}
-Plan: {plan.plan_summary}
-
-Requirements:
-- Produce Rust source files implementing all types and functions
-- CRITICAL: All type names, function names, and error type names must match
-  the interface stub EXACTLY. See the REQUIRED EXPORTS list at the bottom of
-  the stub — every name there MUST be pub-exported from your module
-- Use Result<T, E> for all error handling — never unwrap() or panic!() in library code
-- Use thiserror::Error for custom error types with #[error("...")] messages
-- Use serde (Serialize, Deserialize) for all data types that cross boundaries
-- Prefer &str over String for function inputs; return String for owned values
-- Include all necessary `use` statements
-- Derive Debug, Clone on all public structs; Serialize, Deserialize on data structs
-- Dependencies should be accepted as function parameters (dependency injection)
-- Must pass ALL tests listed in the brief
-
-Respond with a JSON object containing a "files" dict where keys are filenames
-and values are file contents. At minimum include a main module file (lib.rs).
-
-Example response format:
-{{"files": {{"lib.rs": "// implementation code..."}}}}"""
+Plan: {plan.plan_summary}"""
         else:
             prompt = f"""Implement the component described in the handoff brief above.
 
@@ -455,12 +379,10 @@ Example response format:
                 }
             return data
 
-    _system_prompts = {
-        "typescript": CODE_SYSTEM_TS,
-        "javascript": CODE_SYSTEM_JS,
-        "rust": CODE_SYSTEM_RUST,
-    }
-    system_prompt = _system_prompts.get(language, CODE_SYSTEM)
+    system_prompt = {"python": CODE_SYSTEM, "typescript": CODE_SYSTEM_TS, "javascript": CODE_SYSTEM_JS}.get(language, (
+        "You are starting fresh on this implementation with no prior context.\n"
+        f"Implement the component in {target.name}, following the interface and native test conventions."
+    ))
     response, in_tok, out_tok = await agent.assess_cached(
         CodeResponse, prompt, system_prompt, cache_prefix=cache_prefix,
     )

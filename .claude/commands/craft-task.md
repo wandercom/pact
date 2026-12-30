@@ -54,7 +54,7 @@ Generate a project config with sensible defaults:
 ```yaml
 budget: <estimate based on component count: ~$3-5 per component>
 build_mode: <unary|auto|hierarchy based on scope discussion>
-language: <python|typescript|javascript>
+language: <python|typescript|javascript|php|ruby|rust|go>
 ```
 
 Add parallel/competitive config only if the user wants it.

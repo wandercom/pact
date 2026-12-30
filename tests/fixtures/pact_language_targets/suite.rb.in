@@ -1,0 +1,16 @@
+require "minitest/autorun"
+require_relative "MODULE_NAME"
+
+class TwiceTest < Minitest::Test
+  def test_negative
+    assert_equal(-6, twice(-3))
+  end
+
+  def test_zero
+    assert_equal(0, twice(0))
+  end
+
+  def test_positive
+    assert_equal(14, twice(7))
+  end
+end

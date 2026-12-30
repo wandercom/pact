@@ -4,7 +4,7 @@
 
 Website: [pact.tools](https://pact.tools) · Docs: [pact.tools/docs](https://pact.tools/docs/) · Repository: [github.com/wandercom/pact](https://github.com/wandercom/pact)
 
-Pact is a multi-agent software engineering framework where the architecture is decided before a single line of implementation is written. Tasks are decomposed into components, each component gets a typed interface contract, and each contract gets executable tests. Only then do agents implement -- independently, in parallel, even competitively -- with no way to ship code that doesn't honor its contract. Generates Python, TypeScript, or JavaScript.
+Pact is a multi-agent software engineering framework where the architecture is decided before a single line of implementation is written. Tasks are decomposed into components, each component gets a typed interface contract, and each contract gets executable tests. Only then do agents implement -- independently, in parallel, even competitively -- with no way to ship code that doesn't honor its contract. Pact defaults to Python and also supports TypeScript, JavaScript, PHP, Ruby, Rust, and Go.
 
 > **Breaking change in v1:** `pact run` now stops after decomposition,
 > contracts, and tests by default. Existing automation that expects Pact to
@@ -72,6 +72,93 @@ Pact defaults to **plan-only**: it produces the decomposition, contracts, and
 tests, then pauses for the active Claude or Codex agent to implement. Use
 `pact run my-project --implement` when Pact should also own implementation and
 integration.
+
+### Project language
+
+Select a target when creating the project. Python is the default. A build spec
+can set `config.language` through `pact init --spec` or `pact spec apply`.
+The interactive `pact wizard` language question and the top-level `language` in
+`pact wizard DIR --config FILE` accept the same names. The wizard retains
+Vitest for TypeScript, Jest for JavaScript and Cargo for Rust. It writes the
+framework to both `pact.yaml` and `sops.md`. Plain `pact init` projects use
+the lightweight runners below unless a project framework is selected.
+
+```bash
+pact init wordcount --language go
+# Describe the calculation in wordcount/task.md.
+pact run wordcount
+# After planning, use the component ID reported by pact components.
+pact components wordcount
+pact handoff wordcount root
+# Implement the handoff, or let Pact implement with pact run wordcount --implement.
+pact test wordcount root
+pact certify wordcount
+```
+
+| Target | Component module for ID `counter` | Visible suite | Toolchain for generated suites |
+| --- | --- | --- | --- |
+| `python` | `counter.py` | `contract_test.py` | Python 3.12+ with pytest in Pact's configured interpreter |
+| `typescript` | `counter.ts` | `contract_test.test.ts` | Node with built-in TypeScript stripping (22.18+), `node:test` and named ESM exports |
+| `javascript` | `counter.js` | `contract_test.test.js` | Node 22.18+, `node:test` and named ESM exports |
+| `php` | `counter.php` | `contract_test.php` | PHP CLI 8+, `test_*` functions with assertions enabled |
+| `ruby` | `counter.rb` | `contract_test.rb` | Ruby with Minitest, `Minitest::Test` and `test_*` methods |
+| `rust` | `counter.rs` | `contract_test.rs` | Rust 2021 with `#[test]` functions, using `cargo test` for Cargo projects or `rustc --test` for standalone modules |
+| `go` | `counter.go` | `contract_test.go` | Go 1.18+, `go test`, package `pactcomponent` |
+
+After a plan-only pause, `pact run DIR --implement` resumes the saved plan
+at preflight and continues through implementation. A pending interview still
+requires approval with `pact approve DIR`.
+
+Interface stubs live under `contracts/<id>/interface.<ext>`. Implementations
+and parent glue live under `src/<id>/`. Module filenames replace hyphens in
+the component ID with underscores. Visible and emission suites live under
+`tests/<id>/`. Hidden suites live under `tests/<id>/goodhart/`.
+
+For new non-Python suites, Pact stages the selected component's top-level
+native source files and its child modules beside one selected test file in a
+temporary directory. Use distinct module filenames across composed components.
+Node and Ruby tests import sibling modules. PHP suites use `require_once`.
+Rust tests import `crate::counter`. Go tests call functions in the same
+package. Install Vitest or Jest locally for projects that use those frameworks.
+Pact honors `test_framework: vitest` or `test_framework: jest` in `pact.yaml`,
+explicit framework imports, and existing Jest suites using global `test` and
+`expect`. The selected file can load sibling component modules or use
+`PACT_IMPL_DIR`.
+
+A Rust component can provide `src/<id>/Cargo.toml` or use its enclosing project
+package. Cargo runs only the selected Pact suite with the project's library and
+dependencies. Preinstall dependencies for offline execution. Serializable
+structs and enums use `serde` with its `derive` feature. Arbitrary JSON values
+use `serde_json`. A standalone calculation with primitive inputs needs only
+`rustc`. Setting `test_framework: cargo test` also runs a standalone module
+through Cargo.
+
+Rust v1.2 certificates for Cargo packages hash project-local `.rs` files,
+`Cargo.toml` manifests, and `Cargo.lock` files, including nested modules and
+local path dependencies. Pact skips build directories whose regular
+`CACHEDIR.TAG` file starts with the standard cache tag signature. Rust inputs
+in other `target` directories count toward certification.
+An edit to another crate in the project can require fresh certification. Local path
+dependencies and explicit library or build-script sources must be inside the
+certified tree. Pact reports an error for symlinked inputs it cannot cover.
+Run `pact certify DIR` to replace a v1.1 receipt for a Cargo package. Existing
+v1.1 standalone Rust receipts can still verify against their source.
+
+For native emission checks, Pact reruns the visible suite with a fresh
+`PACT_EVENT_LOG`. When this variable is set, each public function appends
+JSON lines with a literal `pact_key` of the form `PACT:counter:add` and an
+`event` of `invoked` followed by `completed` or `error`. Pact runs the
+generated emission suite against those observations. Python uses its
+`event_handler` interface. Its generated checks pass the required primitive
+arguments or observe the visible suite exercising constrained and composite inputs.
+
+`pact test` exits unsuccessfully if the executable is missing or no native
+tests pass. Certification checks every component's visible, hidden and emission
+suites, records the project language and hashes the native source. Use
+`pact certify DIR --verify-only` to compare the recorded evidence to the files
+on disk. For a v1.0 certificate, this command reports the historical hash check
+and exits with status 1. Run `pact certify DIR` to record the current target
+and implementation hashes.
 
 **v1 migration:** `pact run` no longer implements by default. Existing
 automation that expects a full build must add `--implement`.
@@ -357,15 +444,19 @@ pact certify ./my-project       # Tamper-evident certification proof
 
 The coding agent cannot modify the tests that judge its work. The certification artifact includes SHA-256 hashes of all contracts, tests, and implementations with a self-integrity hash.
 Certification also requires an emission compliance test for every contracted
-component. Missing emission tests are reported as `missing_test: true` and make
-the certification verdict fail instead of silently skipping the invariant.
+component. Emission results record `missing_test: true` for a missing emission
+suite or `missing_implementation: true` when the component lacks source in the
+selected language. Visible and Goodhart suites that cannot run because their
+files or source are missing record `skipped: true`. Missing evidence fails
+certification. Results for other components remain available. Adding a missing
+file requires a fresh certification.
 An emission is the structured PACT event/log record that a component writes at
 its contract boundary so an auditor can verify what happened without trusting
 the implementation. An emission compliance test is the deterministic test that
 asserts those event names and required keys are emitted for the component's
 contract scenarios. Pact writes these tests next to visible tests as
 `tests/<component>/emission_test.py` for Python projects, or the corresponding
-language extension for TypeScript/JavaScript projects. For existing projects
+test extension for the selected language. For existing projects
 created before v1.2.0, rerun the Pact planning/test-generation flow, run the
 component's test-authoring step again, or add the missing `emission_test` file
 for each contracted component before expecting `pact certify` to pass.

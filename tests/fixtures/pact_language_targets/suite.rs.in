@@ -1,0 +1,16 @@
+use crate::MODULE_NAME::twice;
+
+#[test]
+fn negative() {
+    assert_eq!(twice(-3), -6);
+}
+
+#[test]
+fn zero() {
+    assert_eq!(twice(0), 0);
+}
+
+#[test]
+fn positive() {
+    assert_eq!(twice(7), 14);
+}

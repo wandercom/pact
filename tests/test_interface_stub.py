@@ -469,40 +469,59 @@ class TestRenderStubJs:
 class TestRenderStubTsAsync:
     """Tests for TypeScript stub async function rendering."""
 
-    def test_async_function_renders_async(self):
-        contract = ComponentContract(
-            component_id="api",
-            name="API",
-            description="Async API",
-            functions=[
-                FunctionContract(
-                    name="fetch_user", description="Fetch user by ID",
-                    inputs=[FieldSpec(name="user_id", type_ref="str")],
-                    output_type="dict", is_async=True,
-                ),
-            ],
-        )
-        stub = render_stub_ts(contract)
-        assert "async function fetch_user(" in stub
-        assert "Promise<" in stub
+    def test_sync_and_async_declarations_from_a_consumer(self, tmp_path):
+        import os
+        import shutil
+        import subprocess
 
-    def test_sync_function_no_async(self):
+        import pytest
+
+        compiler = shutil.which("tsc")
+        if compiler is None:
+            pytest.skip("TypeScript compiler (tsc) is unavailable")
+
         contract = ComponentContract(
-            component_id="util",
-            name="Util",
-            description="Sync utility",
+            component_id="arithmetic",
+            name="Arithmetic",
+            description="Read a number either immediately or asynchronously",
             functions=[
                 FunctionContract(
-                    name="parse", description="Parse string",
+                    name="parse", description="Parse a number",
                     inputs=[FieldSpec(name="raw", type_ref="str")],
-                    output_type="dict", is_async=False,
+                    output_type="int", is_async=False,
+                ),
+                FunctionContract(
+                    name="fetch_number", description="Fetch a number",
+                    inputs=[
+                        FieldSpec(name="offset", type_ref="int", required=False),
+                        FieldSpec(name="key", type_ref="str", required=True),
+                    ],
+                    output_type="int", is_async=True,
                 ),
             ],
         )
-        stub = render_stub_ts(contract)
-        assert "export function parse(" in stub
-        assert "async function parse(" not in stub
-        assert "Promise<" not in stub
+        (tmp_path / "interface.ts").write_text(render_stub_ts(contract))
+        (tmp_path / "consumer.ts").write_text(
+            'import { fetch_number, parse } from "./interface";\n'
+            'const immediate: number = parse("7");\n'
+            'const pending: Promise<number> = fetch_number(undefined, "seven");\n'
+            '// @ts-expect-error A synchronous result cannot be used as a promise.\n'
+            'const wrongPromise: Promise<number> = parse("7");\n'
+            '// @ts-expect-error An asynchronous result must be awaited first.\n'
+            'const wrongNumber: number = fetch_number(undefined, "seven");\n'
+            'fetch_number(2, "seven");\n'
+            '// @ts-expect-error The key is required even when an offset is supplied.\n'
+            'fetch_number(2);\n'
+            '// @ts-expect-error The parser accepts text.\n'
+            'parse(7);\n'
+        )
+        # An unused @ts-expect-error makes an erased argument or return type fail.
+        checked = subprocess.run(
+            [compiler, "--strict", "--noEmit", "--target", "ES2020", "consumer.ts"],
+            cwd=tmp_path, capture_output=True, text=True, timeout=30,
+            env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
+        )
+        assert checked.returncode == 0, checked.stdout + checked.stderr
 
 
 class TestMapTypeJs:

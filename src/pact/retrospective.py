@@ -107,7 +107,11 @@ def generate_retrospective(project_dir: Path) -> RunRetrospective:
     
     # Count build failures
     build_entries = [e for e in audit_entries if e.get("action") == "build"]
-    failed_builds = [e for e in build_entries if "passed" in e.get("detail", "") and not _is_passing_build(e)]
+    failed_builds = [
+        e for e in build_entries
+        if "not tested" in e.get("detail", "")
+        or ("passed" in e.get("detail", "") and not _is_passing_build(e))
+    ]
     if len(failed_builds) > len(build_entries) * 0.5 and len(build_entries) > 0:
         failure_patterns.append(
             f"High failure rate: {len(failed_builds)}/{len(build_entries)} builds failed"

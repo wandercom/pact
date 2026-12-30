@@ -73,6 +73,8 @@ def _render_tree(tree: DecompositionTree) -> list[str]:
             lines.append(f"{prefix}  {node.description}")
         if node.test_results:
             tr = node.test_results
+            if tr.total == 0:
+                lines.append(f"{prefix}  Test result: not tested")
             lines.append(
                 f"{prefix}  Tests: {tr.passed}/{tr.total} passed"
                 + (f", {tr.failed} failed" if tr.failed else "")

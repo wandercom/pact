@@ -66,6 +66,7 @@ async def author_contract(
     type_registry: "TypeRegistry | None" = None,
     readiness_profile: ReadinessProfile | None = None,
     boundary_register_context: str = "",
+    language: str = "python",
 ) -> tuple[ComponentContract, ResearchReport, PlanEvaluation]:
     """Generate a ComponentContract following the Research-First Protocol.
 
@@ -76,6 +77,9 @@ async def author_contract(
     Returns:
         Tuple of (contract, research_report, plan_evaluation).
     """
+    from pact.languages import validate_language
+    validate_language(language)
+    sops = f"Project target: {language}.\n{sops}"
     # Build context
     dep_summary = ""
     if dependency_contracts:
@@ -164,14 +168,14 @@ async def author_contract(
     # Render dependency interfaces as code-shaped stubs (not raw JSON)
     dep_stubs = ""
     if dependency_contracts:
-        from pact.interface_stub import render_stub
-        dep_stubs = "\nDependency interface stubs (what you can depend on):\n```python\n"
+        from pact.interface_stub import render_target_stub
+        dep_stubs = f"\nDependency interface stubs (what you can depend on):\n```{language}\n"
         for dep_id, dc in dependency_contracts.items():
-            dep_stubs += render_stub(dc) + "\n"
+            dep_stubs += render_target_stub(dc, language) + "\n"
         dep_stubs += "```\n"
 
     # Build cache prefix from static context
-    cache_parts = []
+    cache_parts = [f"Use {language} identifiers and native callable signatures. Express field types with Pact contract primitives."]
     if sops:
         cache_parts.append(f"Project Operating Procedures:\n{sops}")
     if readiness_profile is not None:

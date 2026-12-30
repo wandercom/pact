@@ -12,6 +12,7 @@ from pact.integrator import (
     integrate_component,
     integrate_component_iterative,
 )
+from pact.project import ProjectManager
 from pact.schemas import (
     ComponentContract,
     ContractTestSuite,
@@ -147,6 +148,7 @@ class TestIntegrateComponentIterative:
 
         project = MagicMock()
         project.project_dir = tmp_path
+        project.language = ProjectManager(tmp_path).language
         project.test_code_path.return_value = tmp_path / "tests" / "test.py"
         project.composition_dir.return_value = tmp_path / "comp" / "root"
         project.impl_src_dir.side_effect = lambda cid: tmp_path / "impl" / cid / "src"
@@ -191,6 +193,7 @@ class TestIntegrateComponentIterative:
 
         project = MagicMock()
         project.project_dir = tmp_path
+        project.language = ProjectManager(tmp_path).language
         project.test_code_path.return_value = tmp_path / "tests" / "test.py"
         project.composition_dir.return_value = tmp_path / "comp" / "root"
         project.impl_src_dir.side_effect = lambda cid: tmp_path / "impl" / cid / "src"
@@ -228,6 +231,7 @@ class TestIntegrateComponentIterative:
 
         project = MagicMock()
         project.project_dir = tmp_path
+        project.language = ProjectManager(tmp_path).language
         project.test_code_path.return_value = tmp_path / "tests" / "test.py"
         project.composition_dir.return_value = tmp_path / "comp" / "root"
         project.impl_src_dir.side_effect = lambda cid: tmp_path / "impl" / cid / "src"
@@ -263,6 +267,7 @@ class TestIntegrateComponentIterative:
 
         project = MagicMock()
         project.project_dir = tmp_path
+        project.language = ProjectManager(tmp_path).language
         project.test_code_path.return_value = tmp_path / "tests" / "test.py"
         project.composition_dir.return_value = tmp_path / "comp" / "root"
         project.impl_src_dir.side_effect = lambda cid: tmp_path / "impl" / cid / "src"

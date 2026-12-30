@@ -1,0 +1,30 @@
+package pactcomponent
+
+import (
+	"encoding/json"
+	"os"
+)
+
+func recordTwiceEvent(event string) {
+	path := os.Getenv("PACT_EVENT_LOG")
+	if path == "" {
+		return
+	}
+	stream, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		panic(err)
+	}
+	defer stream.Close()
+	if err := json.NewEncoder(stream).Encode(map[string]string{
+		"event": event, "pact_key": "PACT:COMPONENT_ID:twice",
+	}); err != nil {
+		panic(err)
+	}
+}
+
+func twice(n int) int {
+	recordTwiceEvent("invoked")
+	result := n * 2
+	recordTwiceEvent("completed")
+	return result
+}
