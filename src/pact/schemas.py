@@ -401,6 +401,7 @@ class AnswerSource(StrEnum):
 class AuditedAnswer(BaseModel):
     """An answer with full provenance."""
     question_id: str
+    question_text: str | None = None
     answer: str
     source: AnswerSource
     confidence: float = Field(ge=0.0, le=1.0, description="Match confidence for auto-filled")

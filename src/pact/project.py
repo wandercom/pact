@@ -60,6 +60,7 @@ import shutil
 import stat
 from datetime import datetime
 from pathlib import Path
+from types import EllipsisType
 from typing import TYPE_CHECKING, Callable
 from uuid import uuid4
 
@@ -672,14 +673,32 @@ class ProjectManager:
                 )
         return tree
 
-    def save_interview(self, result: InterviewResult) -> None:
-        self._decomp_dir.mkdir(parents=True, exist_ok=True)
-        self.interview_path.write_text(result.model_dump_json(indent=2))
+    def save_interview(
+        self, result: InterviewResult, *,
+        expected: InterviewResult | None | EllipsisType = ...,
+    ) -> bool:
+        """Commit under the shared writer lock. An explicit None expects no draft."""
+        with self._file_lock("interview"):
+            if expected is not ... and self.load_interview() != expected:
+                return False
+            self._bind_interview_audits(result)
+            self._atomic_write_text(self.interview_path, result.model_dump_json(indent=2))
+            return True
 
     def load_interview(self) -> InterviewResult | None:
         if not self.interview_path.exists():
             return None
-        return InterviewResult.model_validate_json(self.interview_path.read_text())
+        result = InterviewResult.model_validate_json(self.interview_path.read_text())
+        self._bind_interview_audits(result)
+        return result
+
+    @staticmethod
+    def _bind_interview_audits(result: InterviewResult) -> None:
+        """Bind legacy and newly added positional audits before rows can move."""
+        rows = {f"q_{i:03d}": q for i, q in enumerate(result.questions)}
+        for audit in result.audited_answers:
+            if audit.question_text is None:
+                audit.question_text = rows.get(audit.question_id)
 
     def save_decisions(self, decisions: list[dict]) -> None:
         path = self._decomp_dir / "decisions.json"

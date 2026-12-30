@@ -3,6 +3,7 @@
 import argparse
 import json
 import random
+import signal
 import time
 from contextlib import redirect_stdout
 from io import StringIO
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
-from pact.cli import cmd_approve, cmd_status
+from pact.cli import cmd_answer, cmd_approve, cmd_status
 from pact.project import ProjectManager
 from pact.schemas import AnswerSource, AuditedAnswer, InterviewResult, RunState
 
@@ -174,7 +175,90 @@ def edit(project, action):
     assert project.load_interview() == draft
 
 
-def test_overlap_preserves_answer_committed_during_prompt(tmp_path):
+@pytest.fixture
+def deadline():
+    def expired(signum, frame):
+        pytest.fail("Approval exceeded 30 seconds")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(30)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def test_answer_committed_before_approval_write(tmp_path, deadline):
+    project = start(tmp_path, "fresh")
+    args = argparse.Namespace(project_dir=str(tmp_path), interactive=False)
+    save = ProjectManager.save_interview
+
+    def interleave(manager, draft, **kwargs):
+        if draft.user_answers[INK] == "blue":
+            with patch("builtins.input", return_value="amber"):
+                cmd_answer(args)
+        return save(manager, draft, **kwargs)
+
+    with patch.object(ProjectManager, "save_interview", interleave):
+        cmd_approve(args)
+    assert project.load_interview().user_answers == {INK: "amber"}
+
+
+def test_answer_cannot_replace_approval_during_prompt(tmp_path, deadline):
+    project = start(tmp_path, "fresh")
+    args = argparse.Namespace(project_dir=str(tmp_path), interactive=False)
+
+    def approve_first(prompt):
+        cmd_approve(args)
+        return "amber"
+
+    with patch("builtins.input", approve_first), pytest.raises(SystemExit) as error:
+        cmd_answer(args)
+    assert error.value.code != 0
+    assert project.load_interview().user_answers == {INK: "blue"}
+
+
+def test_changed_draft_reports_conflict(tmp_path, deadline):
+    project = start(tmp_path, "fresh")
+    draft = project.load_interview()
+    draft.questions.append("Finish?")
+
+    def revise(prompt):
+        project.save_interview(draft)
+        return ""
+
+    with patch("builtins.input", revise), pytest.raises(SystemExit) as error:
+        cmd_approve(argparse.Namespace(project_dir=str(tmp_path), interactive=True))
+    assert error.value.code != 0
+    assert project.load_interview() == draft
+
+
+@pytest.mark.parametrize("second", [INK, "Finish?"])
+def test_preserve_row_sources_with_equal_answers(tmp_path, second):
+    project = start(tmp_path, "audited")
+    draft = project.load_interview()
+    draft.questions.append(second)
+    draft.user_answers[second] = "blue"
+    draft.audited_answers.append(AuditedAnswer(
+        question_id="q_001", answer="blue", source=AnswerSource.USER_INTERACTIVE,
+        confidence=1.0,
+    ))
+    project.save_interview(draft)
+    draft = project.load_interview()
+    expected = [(AnswerSource.CLI_APPROVE, 0.5), (AnswerSource.USER_INTERACTIVE, 1.0)]
+    if second != INK:
+        draft.questions.reverse()
+        expected.reverse()
+        project.save_interview(draft)
+
+    cmd_approve(argparse.Namespace(project_dir=str(tmp_path), interactive=False))
+    audits = project.load_interview().audited_answers
+    assert [(a.source, a.confidence) for a in audits] == expected
+    assert [a.question_id for a in audits] == ["q_000", "q_001"]
+
+
+def test_overlap_preserves_answer_committed_during_prompt(tmp_path, deadline):
     project = start(tmp_path, "fresh")
     approve(project, "overlap")
     assert project.load_interview().user_answers == {INK: "amber"}
@@ -218,7 +302,7 @@ def test_missing_interview_stays_missing(tmp_path):
     check_status(project)
 
 
-def test_seeded_approval_sessions(tmp_path):
+def test_seeded_approval_sessions(tmp_path, deadline):
     started = time.monotonic()
     failures = []
     for seed in range(1, 11):

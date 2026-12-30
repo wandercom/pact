@@ -334,12 +334,16 @@ class Daemon:
                 # Save as interview answer if applicable
                 interview = self.project.load_interview()
                 if interview and not interview.approved:
+                    original = interview.model_copy(deep=True)
                     for q in interview.questions:
                         if q not in interview.user_answers:
                             interview.user_answers[q] = response
                             break
                     interview.approved = True
-                    self.project.save_interview(interview)
+                    if not self.project.save_interview(interview, expected=original):
+                        current = self.project.load_interview()
+                        if not current or not current.approved:
+                            continue
 
                 logger.info("Integration poll found response: %s", response[:100])
                 return "approved"

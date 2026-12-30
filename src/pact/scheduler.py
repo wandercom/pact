@@ -592,8 +592,15 @@ class Scheduler:
                 processing_register=config_register,
                 readiness_profile=self.project_config.readiness,
             )
+            if not result.questions:
+                result.approved = True
+            if not self.project.save_interview(result, expected=existing):
+                current = self.project.load_interview()
+                if current and not current.approved:
+                    state.interview_result = current
+                    state.pause("Interview questions pending — waiting for user answers")
+                return state
             state.processing_register = result.processing_register
-            self.project.save_interview(result)
             self.project.append_audit(
                 "interview",
                 f"{len(result.questions)} questions, register={result.processing_register}",
@@ -612,8 +619,6 @@ class Scheduler:
                     pass
 
             if not result.questions:
-                result.approved = True
-                self.project.save_interview(result)
                 advance_phase(state)
             else:
                 state.interview_result = result

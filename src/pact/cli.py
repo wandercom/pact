@@ -1557,13 +1557,17 @@ async def cmd_interview(args: argparse.Namespace) -> None:
     try:
         task = project.load_task()
         sops = project.load_sops()
+        original = project.load_interview()
         result = await run_interview(
             agent,
             task,
             sops,
             readiness_profile=project_config.readiness,
         )
-        project.save_interview(result)
+        if not result.questions:
+            result.approved = True
+        if not project.save_interview(result, expected=original):
+            raise SystemExit("Interview changed. Check status before retrying.")
 
         if result.questions:
             print("Interview questions:")
@@ -1578,8 +1582,6 @@ async def cmd_interview(args: argparse.Namespace) -> None:
             print(f"\nAnswer with: pact answer {args.project_dir}")
         else:
             print("No questions — ready to decompose.")
-            result.approved = True
-            project.save_interview(result)
     finally:
         await agent.close()
 
@@ -1597,6 +1599,7 @@ def cmd_answer(args: argparse.Namespace) -> None:
         print("Interview already approved.")
         return
 
+    original = interview.model_copy(deep=True)
     print("Answer each question (or press Enter to accept assumption):\n")
     for q in interview.questions:
         from pact.readiness import default_answer_for_question
@@ -1609,7 +1612,8 @@ def cmd_answer(args: argparse.Namespace) -> None:
         interview.user_answers[q] = answer or assumption
 
     interview.approved = True
-    project.save_interview(interview)
+    if not project.save_interview(interview, expected=original):
+        raise SystemExit("Interview changed during input. Check status before retrying.")
     print("\nInterview complete. Run 'pact run' to proceed.")
 
 
@@ -1697,8 +1701,7 @@ def cmd_approve(args: argparse.Namespace) -> None:
         print("No interview found.")
         return
 
-    with project._file_lock("interview"):
-        interview = project.load_interview()
+    interview = project.load_interview()
 
     if not interview:
         print("No interview found.")
@@ -1713,19 +1716,25 @@ def cmd_approve(args: argparse.Namespace) -> None:
         interactive = getattr(args, "interactive", False)
         original = interview
         interview = original.model_copy(deep=True)
-        recorded = {audit.question_id: audit for audit in interview.audited_answers}
+        rows = {f"q_{i:03d}": q for i, q in enumerate(interview.questions)}
+        recorded: dict[str, AuditedAnswer] = {}
         by_question: dict[str, AuditedAnswer] = {}
-        for i, q in enumerate(interview.questions):
-            audit = recorded.get(f"q_{i:03d}")
-            if audit and audit.answer == interview.user_answers.get(q):
-                by_question[q] = audit
+        for audit in interview.audited_answers:
+            q = audit.question_text
+            if q is None or audit.answer != interview.user_answers.get(q):
+                continue
+            if rows.get(audit.question_id) == q:
+                recorded[audit.question_id] = audit
+            by_question.setdefault(q, audit)
 
         interview.audited_answers = []
         for i, q in enumerate(interview.questions):
             question_id = f"q_{i:03d}"
             if q in by_question:
                 interview.audited_answers.append(
-                    by_question[q].model_copy(update={"question_id": question_id})
+                    recorded.get(question_id, by_question[q]).model_copy(
+                        update={"question_id": question_id, "question_text": q},
+                    )
                 )
                 continue
 
@@ -1757,12 +1766,13 @@ def cmd_approve(args: argparse.Namespace) -> None:
             interview.audited_answers.append(audit)
 
         # Never hold the lock across a prompt or replace a newer draft.
-        with project._file_lock("interview"):
-            if project.load_interview() != original:
-                print("Interview changed during approval. Check status before retrying.")
+        interview.approved = True
+        if not project.save_interview(interview, expected=original):
+            current = project.load_interview()
+            if current and current.approved:
+                print("Already approved.")
                 return
-            interview.approved = True
-            project.save_interview(interview)
+            raise SystemExit("Interview changed during approval. Check status before retrying.")
 
         # Print answer summary
         print("Interview approved. Answer summary:")
