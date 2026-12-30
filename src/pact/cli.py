@@ -2358,7 +2358,7 @@ def cmd_resume(args: argparse.Namespace) -> None:
         return
 
     try:
-        strategy = compute_resume_strategy(state)
+        strategy = compute_resume_strategy(state, str(project.project_dir))
     except ValueError as e:
         print(f"Cannot resume: {e}")
         return

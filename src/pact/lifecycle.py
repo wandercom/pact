@@ -139,6 +139,18 @@ def compute_resume_strategy(state: RunState, project_dir: str = "") -> ResumeStr
         if t.status == "completed"
     ]
 
+    if project_dir and completed_components:
+        from pact.project import ProjectManager
+
+        project = ProjectManager(project_dir)
+        for cid in completed_components:
+            contract = project.load_contract(cid)
+            if contract is None or contract.component_id != cid:
+                raise ValueError(f"Missing or invalid contract for completed component {cid}")
+            suite = project.load_test_suite(cid)
+            if suite is None or suite.component_id != cid:
+                raise ValueError(f"Missing or invalid test suite for completed component {cid}")
+
     # Find last checkpoint (last completed component, or empty)
     last_checkpoint = completed_components[-1] if completed_components else ""
 

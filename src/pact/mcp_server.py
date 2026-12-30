@@ -261,7 +261,9 @@ class PactMCPServer:
         try:
             from pact.lifecycle import compute_resume_strategy, execute_resume
             state = pm.load_state()
-            strategy = compute_resume_strategy(state, from_phase=from_phase or None)
+            strategy = compute_resume_strategy(state, str(pm.project_dir))
+            if from_phase:
+                strategy.resume_phase = from_phase
             execute_resume(state, strategy)
             pm.save_state(state)
             return {
