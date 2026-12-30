@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import logging
+from importlib.util import resolve_name
 from pathlib import Path
 
 from pact.schemas_assess import (
@@ -92,9 +93,8 @@ def _extract_imports(tree: ast.Module) -> list[tuple[str, list[str]]]:
             for alias in node.names:
                 imports.append((alias.name, []))
         elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                names = [alias.name for alias in node.names]
-                imports.append((node.module, names))
+            names = [alias.name for alias in node.names]
+            imports.append(("." * node.level + (node.module or ""), names))
     return imports
 
 
@@ -175,6 +175,36 @@ def _resolve_import(
     return None
 
 
+def _package_bindings(init: Path) -> set[str]:
+    """Find explicit package names that take precedence over child modules."""
+    try:
+        tree = ast.parse(init.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return set()
+
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            names.update(
+                item.id for item in ast.walk(node)
+                if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)
+            )
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                # Re-exporting the child itself still points to that child.
+                if (
+                    isinstance(node, ast.ImportFrom)
+                    and node.level == 1
+                    and node.module is None
+                    and not alias.asname
+                ):
+                    continue
+                names.add(alias.asname or alias.name.split(".")[0])
+    return names
+
+
 def _build_import_graph(
     root: Path,
     modules: list[Path],
@@ -199,10 +229,27 @@ def _build_import_graph(
         if dotted:
             known_modules[f"{root_pkg}.{dotted}"] = rel
 
-    # Register the root package itself
-    init = root / "__init__.py"
-    if init.exists():
-        known_modules[root_pkg] = "__init__.py"
+    # Small initializers are excluded from metrics but can still bind names.
+    packages: dict[str, set[str]] = {}
+    directories = {root}
+    for path in modules:
+        for directory in path.parents:
+            if directory in directories:
+                break
+            directories.add(directory)
+    for directory in sorted(directories):
+        init = directory / "__init__.py"
+        dotted = _module_path_to_import_name(init, root)
+        aliases = [dotted, f"{root_pkg}.{dotted}"] if dotted else [root_pkg]
+        has_init = init.is_file()
+        bindings = _package_bindings(init) if has_init else set()
+        for alias in aliases:
+            if has_init:
+                known_modules[alias] = str(init.relative_to(root))
+            elif alias in known_modules:
+                # A regular module takes precedence over a namespace directory.
+                continue
+            packages[alias] = bindings
 
     graph: dict[str, set[str]] = {m.path: set() for m in metrics.values()}
 
@@ -216,10 +263,17 @@ def _build_import_graph(
 
         imports = _extract_imports(tree)
         for module_name, names in imports:
+            if module_name.startswith("."):
+                package = ".".join((root_pkg, *mod_path.relative_to(root).parent.parts))
+                try:
+                    module_name = resolve_name(module_name, package)
+                except ImportError:
+                    continue
             base = _resolve_import(module_name, known_modules)
-            # Prefer known submodules; ordinary symbols belong to the base module.
-            targets = [known_modules.get(f"{module_name}.{name}", base) for name in names]
-            for resolved in targets or [base]:
+            for name in names or [""]:
+                resolved = base
+                if name and module_name in packages and name not in packages[module_name]:
+                    resolved = known_modules.get(f"{module_name}.{name}", base)
                 if resolved and resolved != rel:
                     graph.setdefault(rel, set()).add(resolved)
 
