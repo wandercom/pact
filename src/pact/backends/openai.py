@@ -296,20 +296,34 @@ def _prepare_strict_schema(schema: dict) -> None:
                 _prepare_strict_schema(variant)
 
 
+def _allows_null(schema: dict) -> bool:
+    """Recognize explicit null types in a union, including nested variants."""
+    value_type = schema.get("type")
+    if value_type == "null" or (isinstance(value_type, list) and "null" in value_type):
+        return True
+    return any(
+        _allows_null(variant)
+        for key in ("anyOf", "oneOf")
+        for variant in schema.get(key, [])
+        if isinstance(variant, dict)
+    )
+
+
 def _make_nullable(prop: dict) -> None:
     """Make a property schema accept null values for strict mode compatibility."""
+    prop.pop("default", None)
+    if _allows_null(prop):
+        return
+
     for key in ("anyOf", "oneOf"):
         if key in prop:
-            variants = prop[key]
-            if not any(isinstance(v, dict) and v.get("type") == "null" for v in variants):
-                variants.append({"type": "null"})
+            prop[key].append({"type": "null"})
             return
 
     current_type = prop.get("type")
     if isinstance(current_type, list):
-        if "null" not in current_type:
-            current_type.append("null")
-    elif current_type != "null" and ("type" in prop or "$ref" in prop):
-        prop_copy = {k: v for k, v in prop.items() if k != "default"}
+        current_type.append("null")
+    elif "type" in prop or "$ref" in prop:
+        prop_copy = prop.copy()
         prop.clear()
         prop["anyOf"] = [prop_copy, {"type": "null"}]
