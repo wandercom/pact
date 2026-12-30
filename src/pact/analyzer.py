@@ -151,8 +151,8 @@ def _check_duplication(
     # Duplicate type names across contracts
     type_locations: dict[str, list[str]] = {}
     for cid, contract in contracts.items():
-        for t in contract.types:
-            type_locations.setdefault(t.name, []).append(cid)
+        for type_name in dict.fromkeys(t.name for t in contract.types):
+            type_locations.setdefault(type_name, []).append(cid)
 
     for type_name, locations in type_locations.items():
         if len(locations) >= 2:
