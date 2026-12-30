@@ -6,6 +6,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from jsonschema import Draft202012Validator
 from pydantic import BaseModel, Field
 
 from pact.backends.openai import (
@@ -86,6 +87,7 @@ class TestStructuredRequests:
         "branch, needs_null",
         [
             ({}, True),
+            ({"minimum": 0}, True),
             ({"type": "integer"}, False),
             ({"title": "Other"}, True),
             ({"title": "Other", "type": "integer"}, False),
@@ -110,12 +112,32 @@ class TestStructuredRequests:
         result, prop = self._assess_choice('{"x":null}', NestedChoice)
 
         assert result == (NestedChoice(x="a"), 31, 7)
+        Draft202012Validator(prop).validate(None)
         expected = NestedChoice.model_json_schema()["properties"]["x"]
         expected.pop("default")
         # If both oneOf branches match null, the outer union needs its own null.
         if needs_null:
             expected["anyOf"].append({"type": "null"})
         assert prop == expected
+
+    def test_strict_array_restores_only_defaulted_null_fields(self):
+        class Entry(BaseModel):
+            label: str = "untitled"
+            note: str | None
+
+        class Collection(BaseModel):
+            x: list[Entry | None]
+
+        result, _ = self._assess_choice(
+            '{"x":[null,{"label":null,"note":null},{"label":"given","note":null}]}',
+            Collection,
+        )
+
+        assert result == (
+            Collection(x=[None, Entry(note=None), Entry(label="given", note=None)]),
+            31,
+            7,
+        )
 
     def test_defaulted_choice_accepts_null(self):
         result, prop = self._assess_choice('{"x":null}')

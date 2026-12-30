@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from copy import deepcopy
 from typing import TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -82,8 +83,6 @@ class OpenAIBackend:
 
         # Check if schema is compatible with strict mode
         use_strict = _is_strict_compatible(tool_schema)
-        if use_strict:
-            _prepare_strict_schema(tool_schema)
 
         # For non-strict schemas (free-form dicts), use json_object mode
         # instead of tool_choice since GPT-4o ignores non-strict tool schemas
@@ -106,6 +105,9 @@ class OpenAIBackend:
         max_tokens: int,
     ) -> tuple[T, int, int]:
         """Structured output via tool_choice with strict mode."""
+        # Preparation removes defaults, so retain the original for parsing.
+        original_schema = deepcopy(tool_schema)
+        _prepare_strict_schema(tool_schema)
         for attempt in range(3):
             try:
                 response = await self._client.chat.completions.create(
@@ -153,7 +155,7 @@ class OpenAIBackend:
                 raw = json.loads(tool_call.function.arguments)
                 # Strip null values so Pydantic uses defaults (strict mode
                 # makes fields nullable for OpenAI but Pydantic expects str)
-                _strip_nulls(raw)
+                _strip_nulls(raw, original_schema)
                 parsed = schema.model_validate(raw)
                 return parsed, in_tok, out_tok
             except (json.JSONDecodeError, ValidationError) as e:
@@ -222,20 +224,43 @@ class OpenAIBackend:
         await self._client.close()
 
 
-def _strip_nulls(data: dict) -> None:
-    """Remove keys with None values so Pydantic uses field defaults.
+def _strip_nulls(data: dict, schema: dict | None = None) -> None:
+    """Restore strict field defaults while preserving required nulls and list entries."""
+    if schema is None:
+        # Unstructured JSON has no field metadata. Leave list contents intact.
+        for key, value in list(data.items()):
+            if value is None:
+                del data[key]
+            elif isinstance(value, dict):
+                _strip_nulls(value)
+        return
 
-    Strict mode makes fields nullable for OpenAI compliance, but the
-    Pydantic model expects actual values (str, not None). Stripping
-    nulls lets Pydantic fall back to defaults like empty string.
-    """
-    null_keys = [k for k, v in data.items() if v is None]
-    for k in null_keys:
-        del data[k]
-    # Recurse into nested dicts (but not lists — those may legitimately contain null)
-    for v in data.values():
-        if isinstance(v, dict):
-            _strip_nulls(v)
+    definitions = schema.get("$defs", {})
+
+    def restore(value, node):
+        if not isinstance(node, dict) or not isinstance(value, (dict, list)):
+            return
+        ref = node.get("$ref", "")
+        if ref.startswith("#/$defs/"):
+            node = definitions.get(ref.removeprefix("#/$defs/"), {})
+
+        for keyword in ("anyOf", "oneOf"):
+            for variant in node.get(keyword, []):
+                restore(value, variant)
+
+        if isinstance(value, list):
+            for item in value:
+                restore(item, node.get("items"))
+        else:
+            for key, prop in node.get("properties", {}).items():
+                if key not in value:
+                    continue
+                if value[key] is None and isinstance(prop, dict) and "default" in prop:
+                    del value[key]
+                else:
+                    restore(value[key], prop)
+
+    restore(data, schema)
 
 
 def _is_strict_compatible(schema: dict) -> bool:
@@ -296,22 +321,14 @@ def _prepare_strict_schema(schema: dict) -> None:
                 _prepare_strict_schema(variant)
 
 
-def _allows_null(schema: dict | bool) -> bool:
+def _allows_null(schema: dict | bool) -> bool | None:
     """Check whether a union variant accepts null, including nested variants."""
     if isinstance(schema, bool):
         return schema
-    # Annotations alone impose no constraints, just like an empty schema.
-    if schema.keys() <= {
-        "title",
-        "description",
-        "examples",
-        "default",
-        "deprecated",
-        "readOnly",
-        "writeOnly",
-        "$comment",
-    }:
-        return True
+    # Type-specific constraints (such as minimum) never reject null.
+    # Unknown matches cannot safely be counted as failures inside oneOf.
+    if schema.keys() & {"$ref", "$dynamicRef", "allOf", "not", "if"}:
+        return None
     value_type = schema.get("type")
     if isinstance(value_type, list):
         if "null" not in value_type:
@@ -323,10 +340,15 @@ def _allows_null(schema: dict | bool) -> bool:
 
     for key in ("anyOf", "oneOf"):
         if key in schema:
-            matches = sum(_allows_null(v) for v in schema[key] if isinstance(v, (dict, bool)))
+            results = [_allows_null(v) for v in schema[key] if isinstance(v, (dict, bool))]
+            if key == "anyOf" and True in results:
+                continue
+            if None in results:
+                return None
+            matches = results.count(True)
             if not matches or (key == "oneOf" and matches != 1):
                 return False
-    return any(key in schema for key in ("type", "const", "enum", "anyOf", "oneOf"))
+    return True
 
 
 def _make_nullable(prop: dict) -> None:
