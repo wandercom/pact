@@ -247,7 +247,6 @@ def run_reviews(
             if provider:
                 command.extend(["--provider", provider])
             try:
-                artifact.unlink(missing_ok=True)
                 completed = _run(
                     command,
                     cwd=cwd,
@@ -259,14 +258,16 @@ def run_reviews(
                     _advocate_report_error(pending)
                     if completed.returncode == 0 else ""
                 )
-                if pending.exists():
-                    pending.replace(artifact)
+                # Never replace the review input or claim a previous run's report.
+                written = pending if pending.exists() else None
+                if written and not (artifact.exists() and artifact.samefile(target_path)):
+                    written = pending.replace(artifact)
                 passed = completed.returncode == 0 and not artifact_error
                 report["advocate"] = _result(
                     status="passed" if passed else "failed",
                     command=command,
                     returncode=completed.returncode,
-                    artifact=artifact,
+                    artifact=written,
                     stdout=stdout,
                     stderr=stderr,
                     message=artifact_error or (
@@ -278,7 +279,7 @@ def run_reviews(
                 report["advocate"] = _result(
                     status="failed",
                     command=command,
-                    artifact=artifact,
+                    artifact=pending if pending.exists() else None,
                     stdout=stdout,
                     stderr=stderr,
                     message=f"advocate timed out after {timeout}s",
@@ -287,7 +288,7 @@ def run_reviews(
                 report["advocate"] = _result(
                     status="failed",
                     command=command,
-                    artifact=artifact,
+                    artifact=pending if pending.exists() else None,
                     stdout=stdout,
                     stderr=stderr,
                     message=f"advocate could not start: {exc}",

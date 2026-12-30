@@ -82,6 +82,48 @@ def test_advocate_rejects_report_after_zero_exit(
     assert diagnostic in report["advocate"]["message"]
 
 
+@pytest.mark.parametrize("name", ["advocate.json", "input.json"])
+def test_failed_review_preserves_target(tmp_path: Path, reviewer_processes, name):
+    target = tmp_path / name
+    contents = '{"example":1}'
+    target.write_text(contents)
+    at_launch = []
+
+    def fake_run(command, **kwargs):
+        at_launch.append(target.read_text() if target.exists() else None)
+        return subprocess.CompletedProcess(command, 17, "", "Input failed")
+
+    reviewer_processes.side_effect = fake_run
+    report = run_reviews(target, run_simulacrum=False, output_dir=tmp_path)
+
+    assert report["ok"] is False
+    assert report["advocate"]["returncode"] == 17
+    assert at_launch == [contents]
+    assert target.read_text() == contents
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_written_report_stays_separate_from_target(
+    tmp_path: Path, reviewer_processes, timeout
+):
+    target = tmp_path / "advocate.json"
+    target.write_text('{"example":1}')
+
+    def fake_run(command, **kwargs):
+        artifact = Path(command[command.index("--output") + 1])
+        artifact.write_text('{"findings":[]}')
+        if timeout:
+            raise subprocess.TimeoutExpired(command, 1)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    reviewer_processes.side_effect = fake_run
+    report = run_reviews(target, run_simulacrum=False, output_dir=tmp_path)
+
+    assert report["ok"] is (not timeout)
+    assert target.read_text() == '{"example":1}'
+    assert Path(report["advocate"]["artifact"]).read_text() == '{"findings":[]}'
+
+
 @pytest.mark.parametrize("write_retry", [False, True], ids=["missing", "fresh"])
 def test_retry_requires_new_report(tmp_path: Path, reviewer_processes, write_retry):
     writes = iter([True, write_retry])
