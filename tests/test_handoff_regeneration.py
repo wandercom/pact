@@ -10,7 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, BrokenBarrierError
 
 import pytest
 
@@ -95,7 +95,7 @@ def _inspect(project, cid="report", budget=0, validate=False):
 
 def _compact(project, gate=None):
     if gate:
-        gate.wait(timeout=5)
+        gate.wait()
     contracts = project.load_all_contracts()
     target = contracts["report"]
     return render_handoff_brief(
@@ -234,6 +234,23 @@ def _play(root, actions):
         check(visible.generated_code in full and "def test_" not in short, "test code")
         check(full.count("def test_visible_") == 1, "stale test code")
         yield action, value, errors
+
+
+@pytest.mark.parametrize("delay", [0, 6], ids=["immediate", "delayed"])
+def test_compact_waits_for_peer(tmp_path, delay):
+    # Model the other reader arriving after delay seconds without sleeping.
+    class ReaderGate:
+        waited = False
+
+        def wait(self, timeout=None):
+            self.waited = True
+            if timeout is not None and delay > timeout:
+                raise BrokenBarrierError
+
+    project, *_ = _setup_project(tmp_path)
+    gate = ReaderGate()
+    assert _compact(project, gate) == _compact(project)
+    assert gate.waited
 
 
 def test_seeded_handoff_regeneration(tmp_path):
