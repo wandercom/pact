@@ -1782,23 +1782,22 @@ def cmd_approve(args: argparse.Namespace) -> None:
 
         # Never hold the lock across a prompt or replace a newer draft.
         interview.approved = True
-        if not project.save_interview(interview, expected=original):
+        if project.save_interview(interview, expected=original):
+            # Print answer summary
+            print("Interview approved. Answer summary:")
+            for q, audit in zip(interview.questions, interview.audited_answers):
+                answer = audit.answer
+                truncated_q = q[:60] + "..." if len(q) > 60 else q
+                truncated_a = answer[:50] + "..." if len(answer) > 50 else answer
+                if audit.source not in (AnswerSource.CLI_APPROVE, AnswerSource.AUTO_ASSUMPTION):
+                    print(f'  Q: "{truncated_q}" -> [user] "{truncated_a}"')
+                else:
+                    print(f'  Q: "{truncated_q}" -> [auto, {audit.confidence:.1f}] "{truncated_a}"')
+        else:
             current = project.load_interview()
-            if current and current.approved:
-                print("Already approved.")
-                return
-            raise SystemExit("Interview changed during approval. Check status before retrying.")
-
-        # Print answer summary
-        print("Interview approved. Answer summary:")
-        for q, audit in zip(interview.questions, interview.audited_answers):
-            answer = audit.answer
-            truncated_q = q[:60] + "..." if len(q) > 60 else q
-            truncated_a = answer[:50] + "..." if len(answer) > 50 else answer
-            if audit.source not in (AnswerSource.CLI_APPROVE, AnswerSource.AUTO_ASSUMPTION):
-                print(f'  Q: "{truncated_q}" -> [user] "{truncated_a}"')
-            else:
-                print(f'  Q: "{truncated_q}" -> [auto, {audit.confidence:.1f}] "{truncated_a}"')
+            if not current or not current.approved:
+                raise SystemExit("Interview changed during approval. Check status before retrying.")
+            print("Already approved.")
 
     # Signal daemon if running
     sent = send_signal(args.project_dir, "approved")

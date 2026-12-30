@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import random
 import signal
 import time
@@ -12,6 +13,7 @@ from unittest.mock import patch
 import pytest
 
 from pact.cli import cmd_answer, cmd_approve, cmd_status
+from pact.daemon import send_signal
 from pact.project import ProjectManager
 from pact.schemas import AnswerSource, AuditedAnswer, InterviewResult, RunState
 
@@ -187,6 +189,31 @@ def deadline():
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_approval_signals_after_answer(tmp_path, deadline, overlap):
+    project = start(tmp_path, "fresh")
+    state = project.load_state()
+    state.pause("Waiting for interview approval")
+    project.save_state(state)
+    args = argparse.Namespace(project_dir=str(tmp_path), interactive=True)
+    fifo = tmp_path / ".pact" / "dispatch"
+    os.mkfifo(fifo)
+
+    def answer(prompt):
+        with patch("builtins.input", return_value="blue"):
+            cmd_answer(args)
+        return ""
+
+    with os.fdopen(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK), "rb") as reader:
+        if not overlap:
+            answer(None)
+        with patch("pact.daemon.send_signal", send_signal), patch("builtins.input", answer):
+            cmd_approve(args)
+        saved = project.load_interview()
+        assert saved.approved and saved.user_answers == {INK: "blue"}
+        assert reader.read() == b"approved\n"
 
 
 def test_answer_committed_before_approval_write(tmp_path, deadline):
