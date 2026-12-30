@@ -354,3 +354,57 @@ def test_same_title_sibling_cannot_be_adopted(tmp_path, tracker):
     root, sibling, child = tracker.requests
     assert len({root["id"], sibling["id"], child["id"]}) == 3
     assert mapping == {"r": "R", "s": sibling["id"], "c": child["id"]}
+
+
+def test_restart_after_lost_reply_and_repeated_decomposition(tmp_path, tracker):
+    issues = {}
+    lookups = []
+    original_post = tracker.post
+
+    def post(url, *, json, **kwargs):
+        query = json["query"]
+        variables = json["variables"]
+        if "issueCreate" in query:
+            fields = variables["input"]
+            tracker.requests.append(fields)
+            issue_id = fields["id"]
+            if issue_id in issues:
+                return MagicMock(json=lambda: {"errors": [{"message": "Duplicate ID"}]})
+            issues[issue_id] = fields
+            if len(issues) == 2:
+                raise SystemExit("Stopped after commit before reply")
+            data = {"issueCreate": {"success": True, "issue": {"id": issue_id}}}
+        elif "issues(filter:" in query:
+            filters = variables["filter"]
+            issue_id = filters["id"]["eq"]
+            lookups.append(issue_id)
+            fields = issues[issue_id]
+            assert filters["team"]["id"]["eq"] == fields["teamId"]
+            assert filters["title"]["eq"] == fields["title"]
+            assert filters["parent"]["id"]["eq"] == fields["parentId"]
+            data = {"issues": {"nodes": [{"id": issue_id}]}}
+        else:
+            return original_post(url, json=json, **kwargs)
+        return MagicMock(json=lambda: {"data": data})
+
+    with patch("httpx.AsyncClient") as client:
+        client.return_value.__aenter__.return_value.post = AsyncMock(side_effect=post)
+        with pytest.raises(SystemExit, match="Stopped after commit"):
+            _complete(tmp_path, _pair())
+        root, child = issues
+        assert issues[child]["parentId"] == root
+        for _ in range(2):
+            assert _complete(tmp_path, _pair()) == {"r": root, "c": child}
+        assert lookups == [child]
+        assert len(issues) == len(tracker.requests) == 2
+        assert tracker.updates == [(root, "Done"), (child, "Done")] * 2
+
+
+def test_separate_projects_create_independent_issues(tmp_path, tracker):
+    tracker.ids = iter(["R", "C", "R2", "C2"])
+    with patch.object(tracker, "created", []):
+        assert _sync(tmp_path, _pair()) == {"r": "R", "c": "C"}
+    other = tmp_path / "other"
+    other.mkdir()
+    assert _sync(other, _pair()) == {"r": "R2", "c": "C2"}
+    assert len({fields["id"] for fields in tracker.requests}) == 4

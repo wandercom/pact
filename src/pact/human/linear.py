@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
@@ -469,22 +471,44 @@ async def sync_tree_to_linear(
         parent = nodes.get(child_id, {}).get("parent_id") or listed_parents.get(child_id, origin)
         children.setdefault(parent, []).append(child_id)
 
-    # A lookup can race a late commit. Both attempts must use the same
-    # unique creation ID, even when siblings share a title.
-    request_ids = {key: str(uuid4()) for key in discovered_from}
+    # Commit the proposed issue UUID before sending the mutation. A new
+    # caller can then reconcile an interrupted write under the same parent.
+    journal = tree_path.with_suffix(".issues.sqlite3")
+    with closing(sqlite3.connect(journal)) as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS issues ("
+            "scope TEXT PRIMARY KEY, proposed TEXT NOT NULL, confirmed TEXT)"
+        )
+
     uncertain: set[str] = set()
 
-    async def create(node_id: str, parent_issue_id: str) -> str | None:
+    async def create(
+        node_id: str, parent_issue_id: str, proposed: str, reconcile: bool,
+    ) -> str | None:
         """Return an ID, an empty string for refusal, or None if uncertain."""
         node = nodes[node_id]
         title = f"[CF] {node.get('name', node_id)}"
+
+        async def lookup() -> str | None:
+            uncertain.add(node_id)
+            try:
+                return await client.find_issue_id(title, parent_issue_id, team_id, proposed)
+            except Exception:
+                logger.warning("Could not verify issue for component %s", node_id)
+                return None
+
+        if reconcile:
+            recovered = await lookup()
+            if recovered != "":
+                return recovered
+
         try:
             result = await client.create_issue(
                 title=title,
                 description=node.get("description", ""),
                 team_id=team_id,
                 parent_id=parent_issue_id,
-                issue_id=request_ids[node_id],
+                issue_id=proposed,
             )
             if result and result.get("id"):
                 return result["id"]
@@ -494,14 +518,7 @@ async def sync_tree_to_linear(
             logger.debug("Lost creation response for %s", node_id)
 
         # A retry refusal may mean that the first attempt just committed.
-        uncertain.add(node_id)
-        try:
-            return await client.find_issue_id(
-                title, parent_issue_id, team_id, request_ids[node_id],
-            )
-        except Exception:
-            logger.warning("Could not verify issue for component %s", node_id)
-            return None
+        return await lookup()
 
     # Defer refusals until all other ready nodes have had their first try.
     # A recovered parent unlocks fresh children with their own retry budget.
@@ -514,7 +531,24 @@ async def sync_tree_to_linear(
         node_id, parent_issue_id, retry = ready.pop()
         if node_id not in nodes:
             continue
-        issue_id = await create(node_id, parent_issue_id)
+        scope = json.dumps([team_id, root_id, node_id, parent_issue_id])
+        with closing(sqlite3.connect(journal)) as db, db:
+            inserted = db.execute(
+                "INSERT OR IGNORE INTO issues (scope, proposed) VALUES (?, ?)",
+                (scope, str(uuid4())),
+            ).rowcount
+            proposed, confirmed = db.execute(
+                "SELECT proposed, confirmed FROM issues WHERE scope = ?", (scope,),
+            ).fetchone()
+        issue_id = confirmed or await create(
+            node_id, parent_issue_id, proposed, reconcile=not inserted and not retry,
+        )
+        if issue_id and not confirmed:
+            with closing(sqlite3.connect(journal)) as db, db:
+                db.execute(
+                    "UPDATE issues SET confirmed = ? WHERE scope = ? AND confirmed IS NULL",
+                    (issue_id, scope),
+                )
         if issue_id:
             issue_map[node_id] = issue_id
             for child_id in reversed(children.get(node_id, [])):
