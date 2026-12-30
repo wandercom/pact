@@ -52,6 +52,7 @@ in the project tree. Only ephemeral per-run state lives in .pact/:
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import json
 import logging
@@ -60,6 +61,7 @@ import shutil
 import stat
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Callable
 from uuid import uuid4
 
@@ -945,36 +947,52 @@ class ProjectManager:
         Returns the archive attempt_id, or None if no impl exists.
         """
         main_src = self.impl_src_dir(component_id)
-        if not any(f.is_file() for f in main_src.rglob("*")):
-            return None
-
+        impl_dir = self.impl_dir(component_id)
+        attempts_dir = impl_dir / "attempts"
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        archive_id = f"archived_{ts}"
-        attempts_dir = self._impl_dir / component_id / "attempts"
-        suffix = 0
-        while True:
-            archive_dir = attempts_dir / archive_id
-            try:
-                archive_dir.mkdir(parents=True)
-                break
-            except FileExistsError:
+
+        # Let copytree follow directory links and surface traversal errors.
+        # Count files during the copy so a failed scan cannot look empty.
+        copied = False
+
+        def copy_file(src: str, dst: str) -> str:
+            nonlocal copied
+            result = shutil.copy2(src, dst)
+            copied = True
+            return result
+
+        # Keep incomplete snapshots out of list_attempts until publication.
+        with TemporaryDirectory(dir=impl_dir) as staging:
+            archive = Path(staging)
+            shutil.copytree(main_src, archive / "src", copy_function=copy_file)
+            if not copied:
+                return None
+
+            metadata = {
+                "archived_at": datetime.now().isoformat(),
+                "reason": reason,
+                "type": "archived",
+            }
+            (archive / "metadata.json").write_text(json.dumps(metadata, indent=2))
+            for fname in ("metadata.json", "test_results.json"):
+                existing = impl_dir / fname
+                if existing.exists():
+                    shutil.copy2(existing, archive / f"original_{fname}")
+
+            attempts_dir.mkdir(exist_ok=True)
+            archive_id = f"archived_{ts}"
+            suffix = 0
+            while True:
+                destination = attempts_dir / archive_id
+                if not destination.exists():
+                    try:
+                        archive.rename(destination)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                            raise
                 suffix += 1
                 archive_id = f"archived_{ts}_{suffix:04d}"
-
-        shutil.copytree(main_src, archive_dir / "src")
-
-        # Save archive metadata
-        self.save_attempt_metadata(component_id, archive_id, {
-            "archived_at": datetime.now().isoformat(),
-            "reason": reason,
-            "type": "archived",
-        })
-
-        # Copy existing metadata/results if present
-        for fname in ("metadata.json", "test_results.json"):
-            existing = self._impl_dir / component_id / fname
-            if existing.exists():
-                shutil.copy2(existing, archive_dir / f"original_{fname}")
 
         # Clear main src
         shutil.rmtree(main_src)

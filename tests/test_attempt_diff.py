@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import random
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
@@ -249,7 +250,8 @@ def failure_site(exc: Exception):
     return type(exc), tb.tb_frame.f_code, tb.tb_lineno
 
 
-def reduce_actions(tmp_path, actions, failure, pool):
+def reduce_actions(tmp_path, actions, error, pool):
+    failure = failure_site(error)
     # Greedily remove chunks, finishing with individual actions.
     size = len(actions) // 2
     trial = count()
@@ -261,11 +263,12 @@ def reduce_actions(tmp_path, actions, failure, pool):
                 replay(tmp_path / str(next(trial)), candidate, pool)
             except Exception as exc:
                 if failure_site(exc) == failure:
+                    error = exc
                     actions = candidate
                     continue
             i += size
         size //= 2
-    return actions
+    return actions, error
 
 
 def test_seeded_attempt_diffs(tmp_path: Path, same_second):
@@ -282,10 +285,79 @@ def test_seeded_attempt_diffs(tmp_path: Path, same_second):
                     model.step(action, pool)
                 except Exception as exc:
                     trial = root / str(action[1])
-                    short = reduce_actions(trial, history, failure_site(exc), pool)
-                    failures.append(f"seed={seed}, reduced actions={short}: {exc}")
+                    short, error = reduce_actions(trial, history, exc, pool)
+                    failures.append(f"seed={seed}, reduced actions={short}: {error}")
                     history = []
                     model = Model(trial / "restart")
     elapsed = monotonic() - started
     assert not failures, "\n".join(failures)
     assert elapsed < 30, f"500 actions took {elapsed:.2f}s"
+
+
+def test_archive_linked_directory(tmp_path: Path):
+    model = Model(tmp_path)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "a.py").write_text("original")
+    src = model.project.impl_src_dir(COMPONENT)
+    (src / "lib").symlink_to(shared, target_is_directory=True)
+
+    archive = model.project.archive_current_impl(COMPONENT, "rebuild")
+    assert archive is not None
+    (shared / "a.py").write_text("changed")
+    assert (model.source(archive) / "lib" / "a.py").read_text() == "original"
+
+
+def test_archive_unreadable_directory(tmp_path: Path):
+    model = Model(tmp_path)
+    nested = model.project.impl_src_dir(COMPONENT) / "lib"
+    nested.mkdir()
+    (nested / "a.py").write_text("original")
+    scandir = os.scandir
+
+    def scan(path):
+        if not isinstance(path, int) and Path(path) == nested:
+            raise PermissionError("unreadable directory")
+        return scandir(path)
+
+    with patch("os.scandir", scan), pytest.raises(OSError, match="unreadable directory"):
+        model.project.archive_current_impl(COMPONENT, "rebuild")
+    assert model.project.list_attempts(COMPONENT) == []
+    assert (nested / "a.py").read_text() == "original"
+
+
+def test_failed_retry_never_publishes_partial_archive(tmp_path: Path, same_second):
+    model = Model(tmp_path)
+    project = model.project
+    src = project.impl_src_dir(COMPONENT)
+    (src / "a.py").write_text("first")
+    first = project.archive_current_impl(COMPONENT, "rebuild")
+    assert first is not None
+    before = project.list_attempts(COMPONENT)
+    (src / "b.py").write_text("second")
+
+    def fail_copy(source, destination, **kwargs):
+        destination.mkdir()
+        (destination / "b.py").write_text("partial")
+        assert project.list_attempts(COMPONENT) == before
+        raise OSError("copy failed")
+
+    with patch("pact.project.shutil.copytree", fail_copy), pytest.raises(OSError, match="copy failed"):
+        project.archive_current_impl(COMPONENT, "rebuild")
+    assert project.list_attempts(COMPONENT) == before
+    assert (model.source(first) / "a.py").read_text() == "first"
+    assert (src / "b.py").read_text() == "second"
+
+
+def test_reduction_reports_replayed_error(tmp_path: Path):
+    actions = [("write", 0, 0), ("write", 1, 1)]
+
+    def fail(root, sequence, pool):
+        raise ValueError(PATHS[sequence[0][2]])
+
+    with ThreadPoolExecutor(max_workers=2) as pool, patch(f"{__name__}.replay", fail):
+        with pytest.raises(ValueError, match="a.py") as original:
+            fail(tmp_path, actions, pool)
+        short, error = reduce_actions(tmp_path, actions, original.value, pool)
+    assert short == actions[1:]
+    assert str(error) == "b.py"
