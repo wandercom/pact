@@ -103,6 +103,15 @@ def test_errored_lending_example(journal, tmp_project):
     _check_counts(_sections(after)["lending"], 2, 1, 0, 1)
 
 
+@pytest.mark.parametrize("exponent", [4299, 4300])
+def test_lending_error_count_at_decimal_digit_limit(journal, exponent):
+    node = journal.decomposition_tree.nodes["lending"]
+    node.test_results = TestResults(total=0, passed=0, failed=0, errors=10**exponent)
+    section = _sections(render_design_doc(journal))["lending"]
+    expected = "1" + "0" * exponent
+    assert f"Tests: 0/0 passed, {expected} errors" in [line.strip() for line in section]
+
+
 def test_interrupted_run_differs_from_skipped_examples(journal):
     node = journal.decomposition_tree.nodes["lending"]
     node.test_results = TestResults(total=0, errors=0)
