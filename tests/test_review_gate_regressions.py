@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -26,7 +27,6 @@ def reviewer_processes():
     [
         pytest.param(None, "did not write a JSON report", id="missing"),
         pytest.param('{"findings":', "unreadable JSON report", id="malformed"),
-        pytest.param("9" * 4301, "unreadable JSON report", id="oversized-integer"),
         pytest.param("[]", "must be an object", id="non-object"),
         pytest.param(
             '{"persona_reports":[{"persona":"sage","ok":false,"error":"",'
@@ -63,6 +63,30 @@ def reviewer_processes():
 def test_advocate_rejects_report_after_zero_exit(
     tmp_path: Path, reviewer_processes, contents, diagnostic
 ):
+    _assert_rejected_report(tmp_path, reviewer_processes, contents, diagnostic)
+
+
+@pytest.mark.parametrize("limit", [None, 5000, 0], ids=["current", "raised", "unlimited"])
+def test_advocate_rejects_oversized_integer(tmp_path: Path, reviewer_processes, limit):
+    original = sys.get_int_max_str_digits()
+    try:
+        if limit is not None:
+            sys.set_int_max_str_digits(limit)
+        if limit == 5000:
+            _assert_rejected_report(
+                tmp_path, reviewer_processes, "9" * 4301, "must be an object"
+            )
+        if sys.get_int_max_str_digits() == 0:
+            sys.set_int_max_str_digits(sys.int_info.default_max_str_digits)
+        contents = "9" * (sys.get_int_max_str_digits() + 1)
+        _assert_rejected_report(
+            tmp_path, reviewer_processes, contents, "unreadable JSON report"
+        )
+    finally:
+        sys.set_int_max_str_digits(original)
+
+
+def _assert_rejected_report(tmp_path: Path, reviewer_processes, contents, diagnostic):
     def fake_run(command, **kwargs):
         if contents is not None:
             artifact = Path(command[command.index("--output") + 1])
