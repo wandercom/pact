@@ -1,0 +1,172 @@
+"""Regression tests for review decisions, diagnostics, and saved reports."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from pact.review import render_review_summary, run_reviews
+
+
+@pytest.fixture
+def reviewer_processes():
+    with patch.dict("os.environ", {}, clear=True), \
+         patch("pact.review.shutil.which", return_value="/usr/local/bin/advocate"), \
+         patch("pact.review.find_simulacrum_command", return_value=["/tmp/sim.py"]), \
+         patch("pact.review.subprocess.run") as run:
+        yield run
+
+
+@pytest.mark.parametrize(
+    ("contents", "diagnostic"),
+    [
+        pytest.param(None, "did not write a JSON report", id="missing"),
+        pytest.param('{"findings":', "unreadable JSON report", id="malformed"),
+        pytest.param("[]", "must be an object", id="non-object"),
+        pytest.param(
+            '{"persona_reports": [{"persona": "boundary_check", '
+            '"summary": "Review finished", "error": "Input unavailable"}]}',
+            "boundary_check",
+            id="explicit-persona-error",
+        ),
+        pytest.param(
+            '{"persona_reports": [{"summary": "Reviewed", "findings": ['
+            '{"severity": "critical", "title": "Missing validation"}]}]}',
+            "Missing validation",
+            id="critical-finding",
+        ),
+    ],
+)
+def test_advocate_rejects_report_after_zero_exit(
+    tmp_path: Path, reviewer_processes, contents, diagnostic
+):
+    def fake_run(command, **kwargs):
+        if contents is not None:
+            artifact = Path(command[command.index("--output") + 1])
+            artifact.write_text(contents)
+        return subprocess.CompletedProcess(command, 0, "reviewed", "")
+
+    reviewer_processes.side_effect = fake_run
+    report = run_reviews(
+        tmp_path,
+        run_simulacrum=False,
+        output_dir=tmp_path / "reviews",
+    )
+
+    assert report["ok"] is False
+    assert report["advocate"]["status"] == "failed"
+    assert report["advocate"]["returncode"] == 0
+    assert diagnostic in report["advocate"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("reviewer", "code"),
+    [("advocate", 17), ("simulacrum", 23)],
+)
+def test_nonzero_exit_preserves_code_and_stderr(
+    tmp_path: Path, reviewer_processes, reviewer, code
+):
+    def fake_run(command, **kwargs):
+        if reviewer == "advocate":
+            artifact = Path(command[command.index("--output") + 1])
+            artifact.write_text('{"persona_reports": []}')
+        return subprocess.CompletedProcess(command, code, "reviewed", "Input failed")
+
+    reviewer_processes.side_effect = fake_run
+    report = run_reviews(
+        tmp_path,
+        claim="All inputs are checked.",
+        run_advocate=reviewer == "advocate",
+        run_simulacrum=reviewer == "simulacrum",
+        output_dir=tmp_path / "reviews",
+    )
+
+    assert report["ok"] is False
+    assert report[reviewer]["status"] == "failed"
+    assert report[reviewer]["returncode"] == code
+    assert "Input failed" in report[reviewer]["message"]
+
+
+def test_blank_claim_prevents_simulacrum_launch(tmp_path: Path, reviewer_processes):
+    report = run_reviews(
+        tmp_path,
+        claim=" \t\n ",
+        run_advocate=False,
+        output_dir=tmp_path / "reviews",
+    )
+
+    reviewer_processes.assert_not_called()
+    assert report["ok"] is False
+    assert report["simulacrum"]["status"] == "failed"
+    assert "--claim is required" in report["simulacrum"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("advocate_code", "simulacrum_code", "advocate_status", "simulacrum_status"),
+    [
+        (0, 23, "passed", "failed"),
+        (17, 0, "failed", "completed"),
+    ],
+)
+def test_one_success_cannot_approve_both_reviews(
+    tmp_path: Path,
+    reviewer_processes,
+    advocate_code,
+    simulacrum_code,
+    advocate_status,
+    simulacrum_status,
+):
+    def fake_run(command, **kwargs):
+        if command[0] == "/usr/local/bin/advocate":
+            artifact = Path(command[command.index("--output") + 1])
+            artifact.write_text('{"persona_reports": []}')
+            return subprocess.CompletedProcess(command, advocate_code, "", "")
+        return subprocess.CompletedProcess(command, simulacrum_code, "reviewed", "")
+
+    reviewer_processes.side_effect = fake_run
+    report = run_reviews(
+        tmp_path,
+        claim="All inputs are checked.",
+        output_dir=tmp_path / "reviews",
+    )
+
+    assert report["advocate"]["status"] == advocate_status
+    assert report["simulacrum"]["status"] == simulacrum_status
+    assert report["ok"] is False
+
+
+def test_no_requested_reviewers_cannot_approve(tmp_path: Path, reviewer_processes):
+    report = run_reviews(
+        tmp_path,
+        run_advocate=False,
+        run_simulacrum=False,
+        output_dir=tmp_path / "reviews",
+    )
+
+    reviewer_processes.assert_not_called()
+    assert report["advocate"]["status"] == "not_requested"
+    assert report["simulacrum"]["status"] == "not_requested"
+    assert report["ok"] is False
+
+
+def test_saved_report_and_summary_include_both_failures(
+    tmp_path: Path, reviewer_processes
+):
+    def fake_run(command, **kwargs):
+        if command[0] == "/usr/local/bin/advocate":
+            return subprocess.CompletedProcess(command, 17, "", "Cannot read target")
+        return subprocess.CompletedProcess(command, 23, "", "Cannot evaluate claim")
+
+    reviewer_processes.side_effect = fake_run
+    output = tmp_path / "reviews"
+    report = run_reviews(tmp_path, claim="All inputs are checked.", output_dir=output)
+
+    assert report["ok"] is False
+    assert json.loads((output / "review.json").read_text()) == report
+    lines = render_review_summary(report).splitlines()
+    assert "  Advocate: failed - Cannot read target" in lines
+    assert "  Simulacrum: failed - Cannot evaluate claim" in lines

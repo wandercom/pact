@@ -128,13 +128,19 @@ def _advocate_report_error(artifact: Path) -> str:
         return "advocate exited successfully but did not write a JSON report"
     try:
         data = json.loads(artifact.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return f"advocate wrote an unreadable JSON report: {exc}"
     if not isinstance(data, dict):
         return "advocate JSON report must be an object"
 
+    persona_reports = data.get("persona_reports", [])
+    if not isinstance(persona_reports, list):
+        return "advocate JSON report persona_reports must be a list"
+
     failed_personas = []
-    for report in data.get("persona_reports", []):
+    for report in persona_reports:
+        if not isinstance(report, dict):
+            return "advocate JSON report persona_reports entries must be objects"
         summary = str(report.get("summary", "")).strip()
         if report.get("error") or summary.lower().startswith("error:"):
             failed_personas.append(str(report.get("persona", "unknown")))
@@ -145,9 +151,14 @@ def _advocate_report_error(artifact: Path) -> str:
         )
 
     blocking = []
-    for report in data.get("persona_reports", []):
-        for finding in report.get("findings", []):
-            severity = str(finding.get("severity", "")).lower()
+    for report in [data, *persona_reports]:
+        findings = report.get("findings", [])
+        if not isinstance(findings, list):
+            return "advocate JSON report findings must be a list"
+        for finding in findings:
+            if not isinstance(finding, dict):
+                return "advocate JSON report findings entries must be objects"
+            severity = str(finding.get("severity", "")).strip().lower()
             if severity in {"critical", "high"}:
                 blocking.append(str(finding.get("title", "untitled finding")))
     if blocking:
