@@ -155,6 +155,48 @@ def test_retry_cannot_reuse_previous_success(tmp_path, reviewers):
     _check_report(retry)
 
 
+@pytest.mark.parametrize("limit", [16384, 4096])
+def test_simulacrum_artifact_size_limit(tmp_path, limit):
+    # Isolate the process-wide file limit and run the configured reviewer for real.
+    script = """
+import json
+import os
+import resource
+import shlex
+import sys
+from pathlib import Path
+
+from pact.review import run_reviews
+
+d = Path(sys.argv[1])
+_, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+resource.setrlimit(resource.RLIMIT_FSIZE, (int(sys.argv[2]), hard))
+os.environ["PACT_SIMULACRUM_CMD"] = shlex.join([
+    sys.executable, "-c", "print('x'*8192); print('Reject')",
+])
+print(json.dumps(run_reviews(d, claim="Ready", output_dir=d, run_advocate=False)))
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", script, str(tmp_path), str(limit)],
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as process:
+        stdout, _ = process.communicate(timeout=30)
+        assert process.returncode == 0
+    report = json.loads(stdout)
+    _check_report(report)
+    result = report["simulacrum"]
+    assert result["returncode"] == 0
+    if limit == 4096:
+        assert report["ok"] is False
+        assert result["status"] == "failed"
+        assert "Errno 27" in result["message"]
+    else:
+        assert report["ok"] is True
+        assert result["status"] == "completed"
+        assert Path(result["artifact"]).read_text() == "x" * 8192 + "\nReject\n"
+
+
 def test_failed_retry_refreshes_both_artifacts(tmp_path, reviewers):
     output = tmp_path / "reviews"
     reviewers.side_effect = _reviewers_with(CLEAN)

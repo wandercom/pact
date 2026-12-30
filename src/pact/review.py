@@ -58,7 +58,6 @@ def _run(
     command: list[str],
     *,
     cwd: Path,
-    stdout_path: Path,
     stderr_path: Path,
     timeout: int,
 ) -> subprocess.CompletedProcess[str]:
@@ -71,9 +70,8 @@ def _run(
         env=_tool_env(),
     )
     # Logging failures must not turn a completed process into a startup error.
-    for path, text in ((stdout_path, completed.stdout), (stderr_path, completed.stderr)):
-        with suppress(OSError):
-            path.write_text(text, encoding="utf-8")
+    with suppress(OSError):
+        stderr_path.write_text(completed.stderr, encoding="utf-8")
     return completed
 
 
@@ -272,10 +270,11 @@ def run_reviews(
                 completed = _run(
                     command,
                     cwd=cwd,
-                    stdout_path=stdout,
                     stderr_path=stderr,
                     timeout=timeout,
                 )
+                with suppress(OSError):
+                    stdout.write_text(completed.stdout, encoding="utf-8")
                 titles: list[str] = []
                 try:
                     content = artifact.read_text(encoding="utf-8")
@@ -346,13 +345,19 @@ def run_reviews(
                 completed = _run(
                     command,
                     cwd=cwd,
-                    stdout_path=artifact,
                     stderr_path=stderr,
                     timeout=timeout,
                 )
+                # Simulacrum stdout is the report itself, not a diagnostic log.
+                artifact_error = ""
+                try:
+                    artifact.write_text(completed.stdout, encoding="utf-8")
+                except OSError as exc:
+                    artifact_error = f"Could not save Simulacrum report: {exc}"
                 copies["simulacrum.md"] = completed.stdout
+                passed = completed.returncode == 0 and not artifact_error
                 report["simulacrum"] = _result(
-                    status="completed" if completed.returncode == 0 else "failed",
+                    status="completed" if passed else "failed",
                     command=command,
                     returncode=completed.returncode,
                     artifact=artifact,
@@ -360,7 +365,7 @@ def run_reviews(
                     stderr=stderr,
                     message=(
                         _failure_message(completed.stderr)
-                        if completed.returncode != 0 else ""
+                        if completed.returncode != 0 else artifact_error
                     ),
                 )
             except subprocess.TimeoutExpired:
