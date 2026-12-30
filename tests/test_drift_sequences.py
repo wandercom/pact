@@ -1,0 +1,119 @@
+"""Rerun selection must track the last passing artifacts even without drift warnings."""
+
+import json
+import random
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from pact.drift import (
+    build_dependency_graph_from_contracts,
+    capture_baseline,
+    detect_changed_components,
+    select_affected_tests,
+)
+
+
+def artifacts(root, component):
+    return {
+        "contract": root / "contracts" / component / "interface.json",
+        "tests": root / "tests" / component / "contract_test.py",
+        "implementation": root / "src" / component / "reading.py",
+    }
+
+
+def snapshot(files):
+    """Compare raw bytes and missing files independently of Pact's hash logic."""
+    return {key: path.read_bytes() if path.exists() else None for key, path in files.items()}
+
+
+def selection(root):
+    graph = build_dependency_graph_from_contracts(root / "contracts")
+    changed = detect_changed_components(root)
+    return changed, select_affected_tests(changed, graph)
+
+
+class DriftSequences(unittest.TestCase):
+    def check_sequence(self, actions, label):
+        with TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=2) as pool:
+            root = Path(directory)
+            for component, dependencies in (("meter", []), ("display", ["meter"])):
+                files = artifacts(root, component)
+                for path in files.values():
+                    path.parent.mkdir(parents=True)
+                files["contract"].write_text(json.dumps({"dependencies": dependencies}))
+                files["tests"].write_text("def test_reading(): assert 0 == 0\n")
+                files["implementation"].write_text("reading = 0\n")
+                capture_baseline(component, root, test_passed=True)
+
+            files = artifacts(root, "meter")
+            baseline = root / ".pact/baselines/meter.json"
+            passing = snapshot(files)
+            saved = baseline.read_bytes()
+            errors = []
+            # Finish every trace so an early omission cannot hide recapture failures.
+            for step, action in enumerate(["initial", *actions]):
+                context = f"{label} step {step} ({action})"
+                if action == "contract":
+                    files[action].write_text(json.dumps({"dependencies": [], "version": step}))
+                elif action == "tests":
+                    files[action].write_text(f"def test_reading(): assert {step} >= 0\n")
+                elif action == "implementation":
+                    files[action].write_text(f"reading = {step}\n")
+                elif action == "remove":
+                    files["contract"].unlink(missing_ok=True)
+                elif action == "truncate":
+                    saved = b"{"
+                    baseline.write_bytes(saved)
+                    passing = None
+                elif action == "fail":
+                    capture_baseline("meter", root, test_passed=False)
+                elif action == "pass":
+                    passing = snapshot(files)
+                    capture_baseline("meter", root, test_passed=True)
+                    saved = baseline.read_bytes()
+                    self.assertTrue(json.loads(saved)["test_passed"], context)
+                else:
+                    self.assertEqual(action, "initial")
+
+                current = snapshot(files)
+                expected = ([], []) if current == passing else (["meter"], ["display", "meter"])
+                actual = selection(root)
+                self.assertEqual(selection(root), actual, context)
+                readers = [pool.submit(selection, root) for _ in range(2)]
+                for reader in readers:
+                    self.assertEqual(reader.result(), actual, context)
+                self.assertEqual(snapshot(files), current, context)
+                if baseline.read_bytes() != saved:
+                    errors.append(f"{context} changed the saved meter baseline")
+                if actual != expected:
+                    errors.append(f"{context} expected {expected}, got {actual}")
+
+            if errors:
+                self.fail("\n".join(errors))
+
+    def test_tests_only(self):
+        self.check_sequence(["tests", "pass"], "tests only")
+
+    def test_removed_contract(self):
+        self.check_sequence(["remove", "pass"], "removed contract")
+
+    def test_truncated_baseline(self):
+        self.check_sequence(["truncate", "pass"], "truncated baseline")
+
+    def test_coordinated_update(self):
+        self.check_sequence(["contract", "tests", "implementation", "pass"], "coordinated")
+
+    def test_failed_rerun_preserves_passing_baseline(self):
+        self.check_sequence(["implementation", "fail", "pass"], "failed rerun")
+
+    def test_seeded_sequences(self):
+        for seed in range(10):
+            with self.subTest(seed=seed):
+                actions = random.Random(seed).choices(
+                    ["contract", "tests", "implementation", "remove", "truncate", "fail", "pass"],
+                    weights=[3, 4, 3, 2, 1, 2, 4],
+                    k=50,
+                )
+                self.check_sequence(actions, f"seed {seed}")
