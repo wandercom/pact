@@ -12,7 +12,7 @@ from pathlib import Path
 
 import yaml
 
-from pact.component_name import canonical_component_name
+from pact.component_name import canonical_component_name, component_name_cache
 
 
 def _load_tree(project_dir: Path) -> dict | None:
@@ -21,6 +21,8 @@ def _load_tree(project_dir: Path) -> dict | None:
     if tree_path.exists():
         with open(tree_path) as f:
             tree = json.load(f)
+        if "root_id" in tree:
+            tree["root_id"] = canonical_component_name(tree["root_id"], project_dir)
         for node in tree.get("nodes", {}).values():
             node["component_id"] = canonical_component_name(node["component_id"], project_dir)
             if node.get("parent_id"):
@@ -177,6 +179,7 @@ def _sanitize_name(name: str) -> str:
     return sanitized
 
 
+@component_name_cache()
 def generate_baton_yaml(
     project_dir: str | Path,
     output_path: str | None = None,

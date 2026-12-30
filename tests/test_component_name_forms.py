@@ -1,4 +1,5 @@
 """Component names at project, capture, and dependency boundaries."""
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -18,8 +19,10 @@ from pact.drift import (
     load_baseline,
     select_affected_tests,
 )
+from pact.ledger import load_all_ledger_assertions
 from pact.mcp_server import _create_mcp_app
 from pact.project import ProjectManager
+from pact.schemas import ContractTestSuite
 from tests.test_mcp_server import _add_contract, _setup_project
 
 
@@ -256,7 +259,13 @@ def test_mcp_contract_lookup(tmp_path, name, handler, monkeypatch):
     app = Mock()
     app.tool.return_value = register
     app.resource.return_value = register
-    module = SimpleNamespace(FastMCP=Mock(return_value=app))
+
+    class FakeMCP:
+        def __init__(self, *args, **kwargs):
+            self.tool = app.tool
+            self.resource = app.resource
+
+    module = SimpleNamespace(FastMCP=FakeMCP)
     monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", module)
     monkeypatch.setenv("PACT_PROJECT_DIR", str(tmp_path))
     _create_mcp_app()
@@ -300,3 +309,144 @@ def test_cli(tmp_path, name, command, monkeypatch, capsys):
         attempts.assert_called_once_with(cid)
     else:
         assert "starting fresh" in output
+
+
+def test_misplaced_contract(tmp_path):
+    _add_contract(tmp_path, "meter")
+    path = tmp_path / "contracts/meter/interface.json"
+    data = json.loads(path.read_text())
+    data["component_id"] = "display"
+    path.write_text(json.dumps(data))
+    project = ProjectManager(tmp_path)
+    with pytest.raises(ValueError, match="display"):
+        project.load_contract("meter")
+    with pytest.raises(ValueError, match="display"):
+        project.load_all_contracts()
+
+
+def test_legacy_baseline_and_recapture(tmp_path):
+    _add_contract(tmp_path, "meter")
+    src = tmp_path / "src/meter"
+    src.mkdir(parents=True)
+    reading = src / "reading.py"
+    reading.write_text("reading = 0\n")
+    original = capture_baseline("meter", tmp_path)
+    directory = tmp_path / ".pact/baselines"
+    (directory / "meter").mkdir()
+    (directory / "meter.json").rename(directory / "meter/.json")
+    assert load_baseline("meter", tmp_path) == original
+    assert detect_changed_components(tmp_path) == []
+    reading.write_text("reading = 1\n")
+    assert detect_changed_components(tmp_path) == ["meter"]
+    current = capture_baseline("meter/", tmp_path)
+    assert load_baseline("meter", tmp_path) == current
+    assert detect_changed_components(tmp_path) == []
+
+
+@pytest.mark.parametrize("alias", ["meter/", ".//meter", ".%2Fmeter", "group//meter", "group%2Fmeter"])
+def test_resource_routing(tmp_path, monkeypatch, alias):
+    _setup_project(tmp_path)
+    cid = "group/meter" if alias.startswith("group") else "meter"
+    _add_contract(tmp_path, cid)
+    monkeypatch.setenv("PACT_PROJECT_DIR", str(tmp_path))
+    app = _create_mcp_app()
+    result, = asyncio.run(app.read_resource(f"pact://contract/{alias}"))
+    assert json.loads(result.content)["component_id"] == cid
+
+
+def test_repository_case(tmp_path):
+    root = tmp_path / "Project"
+    root.mkdir()
+    alias = tmp_path / "project"
+    if alias.exists():
+        assert capture_baseline(str(alias / "meter"), root).component_id == "meter"
+    else:
+        alias.mkdir()
+        with pytest.raises(ValueError, match="outside"):
+            capture_baseline(str(alias / "meter"), root)
+
+
+@pytest.mark.parametrize("kind", ["test", "goodhart"])
+def test_nested_suite_save_and_index(tmp_path, kind):
+    project = ProjectManager(tmp_path)
+    suite = ContractTestSuite(component_id="./group//meter/", contract_version=1)
+    path = getattr(project, f"save_{kind}_suite")(suite)
+    assert json.loads(path.read_text())["component_id"] == "group/meter"
+    assert getattr(project, f"load_all_{kind}_suites")() == {"group/meter": suite}
+
+
+def test_production_map(tmp_path):
+    directory = tmp_path / "production"
+    directory.mkdir()
+    settings = {
+        "components": [{"id": str(tmp_path / "meter")}],
+        "edges": [{"from": "./display", "to": "meter/"}],
+    }
+    (directory / "component_map.yaml").write_text(yaml.safe_dump(settings))
+    ctx = load_constrain_artifacts(directory)
+    assert get_seeded_component_names(ctx) == ["meter"]
+    assert ctx.component_map["edges"] == [{"from": "display", "to": "meter"}]
+
+
+def test_ledger_project_spelling(tmp_path, monkeypatch):
+    exports = tmp_path / "exports"
+    exports.mkdir()
+    (exports / "ledger_assertions_Meter.yaml").write_text("assertions: [{method: read}]")
+    (tmp_path / "src/meter").mkdir(parents=True)
+    expected = "meter" if (tmp_path / "src/Meter").exists() else "Meter"
+    from pact import ledger
+
+    normalize = Mock(wraps=ledger.canonical_component_name)
+    monkeypatch.setattr(ledger, "canonical_component_name", normalize)
+    assert load_all_ledger_assertions(exports, tmp_path) == {expected: [{"method": "read"}]}
+    normalize.assert_called_once_with("Meter", tmp_path)
+
+
+def test_conflicting_tree_keys(tmp_path):
+    _tree(tmp_path, "meter", "./meter")
+    with pytest.raises(ValueError, match="Conflicting"):
+        ProjectManager(tmp_path).load_tree()
+
+
+def test_dependency_methods(tmp_path):
+    _add_contract(tmp_path, "display")
+    path = tmp_path / "contracts/display/interface.json"
+    data = json.loads(path.read_text())
+    data["dependency_contracts"] = {"meter": ["read"], "./meter": ["reset"]}
+    path.write_text(json.dumps(data))
+    contract = ProjectManager(tmp_path).load_contract("display")
+    assert contract.dependency_contracts == {"meter": ["read", "reset"]}
+
+
+def test_persisted_tasks(tmp_path):
+    _setup_project(tmp_path)
+    project = ProjectManager(tmp_path)
+    state = json.loads(project.state_path.read_text())
+    state["component_tasks"][0]["component_id"] = "./meter/"
+    project.state_path.write_text(json.dumps(state))
+    assert project.load_state().component_tasks[0].component_id == "meter"
+    task = {"id": "T1", "component_id": ".//meter", "phase": "component", "description": "Read"}
+    project.tasks_json_path.write_text(json.dumps({"project_id": "demo", "tasks": [task]}))
+    assert project.load_task_list().tasks[0].component_id == "meter"
+
+
+def test_topology_root(tmp_path):
+    _tree(tmp_path, "./meter/")
+    generate_baton_yaml(tmp_path)
+    assert yaml.safe_load((tmp_path / "baton.yaml").read_text())["name"] == "meter"
+
+
+def test_bulk_directory_scan(tmp_path, monkeypatch):
+    for cid in ("meter", "display", "reader"):
+        _add_contract(tmp_path, cid)
+    original = Path.iterdir
+    scans = []
+
+    def track(path):
+        if path == tmp_path / "contracts":
+            scans.append(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", track)
+    assert len(ProjectManager(tmp_path).load_all_contracts()) == 3
+    assert len(scans) <= 1

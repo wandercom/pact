@@ -1,6 +1,23 @@
 """Repository-relative names shared by component inputs."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
+
+
+_entries: ContextVar[dict[Path, dict[str, list[Path]]] | None] = ContextVar(
+    "component_entries", default=None,
+)
+
+
+@contextmanager
+def component_name_cache():
+    """Share directory listings only during a bulk read."""
+    token = _entries.set({})
+    try:
+        yield
+    finally:
+        _entries.reset(token)
 
 
 def canonical_component_name(component_id: str, project_dir: Path) -> str:
@@ -17,9 +34,10 @@ def canonical_component_name(component_id: str, project_dir: Path) -> str:
             if depth < 0:
                 raise ValueError(f"Component path outside repository: {component_id}")
     path = (root / supplied).resolve()
-    if not path.is_relative_to(root):
+    prefix = Path(*path.parts[:len(root.parts)])
+    if prefix != root and not (prefix.is_dir() and prefix.samefile(root)):
         raise ValueError(f"Component path outside repository: {component_id}")
-    relative = path.relative_to(root)
+    relative = path.relative_to(prefix)
     if not relative.parts:
         raise ValueError("Component name cannot be the repository root")
 
@@ -33,7 +51,17 @@ def canonical_component_name(component_id: str, project_dir: Path) -> str:
             if not candidate.resolve().is_relative_to(root):
                 raise ValueError(f"Component path outside repository: {component_id}")
             if spelling is None and candidate.is_dir():
-                for entry in candidate.parent.iterdir():
+                cache = _entries.get()
+                parent = candidate.parent
+                if cache is None:
+                    entries = parent.iterdir()
+                else:
+                    if parent not in cache:
+                        cache[parent] = {}
+                        for entry in parent.iterdir():
+                            cache[parent].setdefault(entry.name.casefold(), []).append(entry)
+                    entries = cache[parent].get(part.casefold(), [])
+                for entry in entries:
                     if entry.name.casefold() == part.casefold() and entry.samefile(candidate):
                         spelling = entry.name
                         break

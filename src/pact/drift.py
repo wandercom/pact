@@ -21,7 +21,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from pact.component_name import canonical_component_name
+from pact.component_name import canonical_component_name, component_name_cache
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +99,23 @@ def capture_baseline(component_id: str, project_dir: Path, test_passed: bool = T
 def load_baseline(component_id: str, project_dir: Path) -> ArtifactBaseline | None:
     """Load a saved baseline. Returns None if not found."""
     component_id = canonical_component_name(component_id, project_dir)
-    return _read_baseline(project_dir / ".pact" / "baselines" / f"{component_id}.json", project_dir)
+    return _read_baselines(project_dir).get(component_id)
+
+
+@component_name_cache()
+def _read_baselines(project_dir: Path) -> dict[str, ArtifactBaseline]:
+    directory = project_dir / ".pact" / "baselines"
+    baselines = {}
+    for path in sorted(directory.rglob("*.json")):
+        baseline = _read_baseline(path, project_dir)
+        if baseline is None:
+            continue
+        cid = baseline.component_id
+        # Legacy trailing slashes produced <id>/.json alongside <id>.json.
+        current = directory / f"{cid}.json"
+        if cid not in baselines or (current.exists() and path.samefile(current)):
+            baselines[cid] = baseline
+    return baselines
 
 
 def _read_baseline(path: Path, project_dir: Path) -> ArtifactBaseline | None:
@@ -257,6 +273,7 @@ def _contract_components(contracts_dir: Path) -> dict[str, Path]:
     return components
 
 
+@component_name_cache()
 def detect_changed_components(project_dir: Path) -> list[str]:
     """Detect which components have changed since their last baseline.
 
@@ -266,21 +283,17 @@ def detect_changed_components(project_dir: Path) -> list[str]:
 
     Components with no saved baseline are always included (first run).
     """
-    baselines_dir = project_dir / ".pact" / "baselines"
+    baselines = _read_baselines(project_dir)
     components = _contract_components(project_dir / "contracts")
     changed = []
-    # Check all components that have baselines
-    for baseline_path in baselines_dir.rglob("*.json"):
-        baseline = _read_baseline(baseline_path, project_dir)
-        if baseline is None:
-            continue
+    for baseline in baselines.values():
         drifts = detect_drift(baseline, project_dir)
         if drifts:
             changed.append(baseline.component_id)
 
     # Also include components WITHOUT baselines (new or never verified)
     for cid in components:
-        if cid not in changed and not (baselines_dir / f"{cid}.json").exists():
+        if cid not in baselines:
             changed.append(cid)
 
     return sorted(changed)
@@ -325,6 +338,7 @@ def select_affected_tests(
     return sorted(affected)
 
 
+@component_name_cache()
 def build_dependency_graph_from_contracts(
     contracts_dir: Path,
 ) -> dict[str, list[str]]:

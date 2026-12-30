@@ -67,7 +67,7 @@ import yaml
 if TYPE_CHECKING:
     from pact.schemas import ArtifactMetadata
 
-from pact.component_name import canonical_component_name
+from pact.component_name import canonical_component_name, component_name_cache
 from pact.config import (
     EnvironmentSpec,
     ProjectConfig,
@@ -469,6 +469,7 @@ class ProjectManager:
     def has_state(self) -> bool:
         return self.state_path.exists()
 
+    @component_name_cache()
     def load_state(self) -> RunState:
         if not self.state_path.exists():
             raise FileNotFoundError(f"No state file: {self.state_path}")
@@ -601,6 +602,7 @@ class ProjectManager:
                 document["nodes"][component_id]["test_results"] = recorded
         self.tree_path.write_text(json.dumps(document, indent=2, ensure_ascii=False))
 
+    @component_name_cache()
     def load_tree(self) -> DecompositionTree | None:
         if not self.tree_path.exists():
             return None
@@ -631,9 +633,13 @@ class ProjectManager:
                     field for field in ("total", "passed", "failed", "errors")
                     if getattr(results, field) == 0
                 )
-        tree.nodes = {
-            canonical_component_name(cid, self.project_dir): node for cid, node in tree.nodes.items()
-        }
+        nodes = {}
+        for cid, node in tree.nodes.items():
+            key = canonical_component_name(cid, self.project_dir)
+            if key in nodes and nodes[key] != node:
+                raise ValueError(f"Conflicting component nodes for {key}")
+            nodes[key] = node
+        tree.nodes = nodes
         return tree
 
     def save_interview(self, result: InterviewResult) -> None:
@@ -679,10 +685,11 @@ class ProjectManager:
         contract.dependencies = [
             canonical_component_name(dep, self.project_dir) for dep in contract.dependencies
         ]
-        contract.dependency_contracts = {
-            canonical_component_name(dep, self.project_dir): functions
-            for dep, functions in contract.dependency_contracts.items()
-        }
+        methods: dict[str, list[str]] = {}
+        for dep, functions in contract.dependency_contracts.items():
+            key = canonical_component_name(dep, self.project_dir)
+            methods.setdefault(key, []).extend(functions)
+        contract.dependency_contracts = methods
 
     def save_contract(self, contract: ComponentContract) -> Path:
         self._normalize_contract(contract)
@@ -715,8 +722,11 @@ class ProjectManager:
             return None
 
         self._normalize_contract(contract)
+        if contract.component_id != component_id:
+            raise ValueError(f"Contract ID {contract.component_id} does not match directory {component_id}")
         return contract
 
+    @component_name_cache()
     def load_all_contracts(self) -> dict[str, ComponentContract]:
         contracts = {}
         if not self._visible_contracts_dir.exists():
@@ -759,15 +769,17 @@ class ProjectManager:
         suite.component_id = canonical_component_name(suite.component_id, self.project_dir)
         return suite
 
+    @component_name_cache()
     def load_all_test_suites(self) -> dict[str, ContractTestSuite]:
         suites = {}
         if not self._visible_tests_dir.exists():
             return suites
-        for d in self._visible_tests_dir.iterdir():
-            if d.is_dir():
-                s = self.load_test_suite(d.name)
-                if s:
-                    suites[canonical_component_name(d.name, self.project_dir)] = s
+        for path in self._visible_tests_dir.rglob("contract_test_suite.json"):
+            name = path.parent.relative_to(self._visible_tests_dir).as_posix()
+            key = canonical_component_name(name, self.project_dir)
+            s = self.load_test_suite(key)
+            if s:
+                suites[key] = s
         return suites
 
     def test_code_path(self, component_id: str) -> Path:
@@ -797,15 +809,17 @@ class ProjectManager:
         suite.component_id = canonical_component_name(suite.component_id, self.project_dir)
         return suite
 
+    @component_name_cache()
     def load_all_goodhart_suites(self) -> dict[str, ContractTestSuite]:
         suites = {}
         if not self._visible_tests_dir.exists():
             return suites
-        for d in self._visible_tests_dir.iterdir():
-            if d.is_dir():
-                s = self.load_goodhart_suite(d.name)
-                if s:
-                    suites[canonical_component_name(d.name, self.project_dir)] = s
+        for path in self._visible_tests_dir.rglob("goodhart/goodhart_test_suite.json"):
+            name = path.parent.parent.relative_to(self._visible_tests_dir).as_posix()
+            key = canonical_component_name(name, self.project_dir)
+            s = self.load_goodhart_suite(key)
+            if s:
+                suites[key] = s
         return suites
 
     def goodhart_test_code_path(self, component_id: str) -> Path:
@@ -1048,6 +1062,7 @@ class ProjectManager:
         md = render_task_list_markdown(task_list)
         self.tasks_md_path.write_text(md)
 
+    @component_name_cache()
     def load_task_list(self) -> object | None:
         """Load a TaskList from tasks.json."""
         if not self.tasks_json_path.exists():

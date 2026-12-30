@@ -1356,7 +1356,7 @@ class Scheduler:
         if ledger_dir:
             from pact.ledger import load_all_ledger_assertions, validate_contract_against_ledger
 
-            all_assertions = load_all_ledger_assertions(ledger_dir)
+            all_assertions = load_all_ledger_assertions(ledger_dir, self.project.project_dir)
             contracts = self.project.load_all_contracts()
             all_violations: list[str] = []
 
