@@ -51,13 +51,13 @@ def _check_report(report):
             assert result["message"] in summary
 
 
-def _reviewers_with(body, advocate_code=0, sim_code=0):
+def _reviewers_with(body, advocate_code=0, sim_code=0, sim_output="Checked"):
     def fake_run(command, **kwargs):
         if "--output" in command:
             if body is not None:
                 _output(command).write_text(body)
             return subprocess.CompletedProcess(command, advocate_code, "", "Input failed")
-        return subprocess.CompletedProcess(command, sim_code, "Checked", "Claim failed")
+        return subprocess.CompletedProcess(command, sim_code, sim_output, "Claim failed")
 
     return fake_run
 
@@ -155,6 +155,18 @@ def test_retry_cannot_reuse_previous_success(tmp_path, reviewers):
     _check_report(retry)
 
 
+def test_failed_retry_refreshes_both_artifacts(tmp_path, reviewers):
+    output = tmp_path / "reviews"
+    reviewers.side_effect = _reviewers_with(CLEAN)
+    assert run_reviews(tmp_path, claim="Ready", output_dir=output)["ok"] is True
+    reviewers.side_effect = _reviewers_with(CRITICAL, 17, 23, "Retry failed")
+    retry = run_reviews(tmp_path, claim="Ready", output_dir=output)
+    assert retry["ok"] is False
+    assert (output / "advocate.json").read_text() == CRITICAL
+    assert (output / "simulacrum.md").read_text() == "Retry failed"
+    _check_report(retry)
+
+
 def _check_input_failure(report):
     assert report["ok"] is False
     assert report["advocate"]["status"] == "failed"
@@ -207,6 +219,45 @@ def test_long_absolute_output_path_preserves_exit(tmp_path, reviewers):
     _check_input_failure(report)
 
 
+def test_log_path_too_long_preserves_exit(tmp_path, reviewers, monkeypatch):
+    write_text = Path.write_text
+
+    def limited_write(path, *args, **kwargs):
+        if path.name.endswith(".txt"):
+            raise OSError("File name too long")
+        return write_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", limited_write)
+    reviewers.side_effect = _reviewers_with(None, 17, 23)
+    report = run_reviews(tmp_path, claim="Ready")
+    _check_input_failure(report)
+    assert report["simulacrum"]["returncode"] == 23
+    assert report["simulacrum"]["message"] == "Claim failed"
+
+
+def test_distinct_titles_in_blocking_message(tmp_path, reviewers):
+    reviewers.side_effect = _reviewers_with(
+        '{"findings":[{"severity":"critical","title":"Missing input"},'
+        '{"title":"input"}]}'
+    )
+    report = run_reviews(tmp_path, run_simulacrum=False)
+    assert "    - input" in render_review_summary(report).splitlines()
+
+
+def test_ascii_stdout_escapes_unicode_finding(tmp_path, reviewers, monkeypatch):
+    reviewers.side_effect = _reviewers_with('{"findings":[{"title":"café"}]}')
+    stream = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+    monkeypatch.setattr(sys, "stdout", stream)
+    cmd_review(argparse.Namespace(
+        target=str(tmp_path), claim="", output_dir=str(tmp_path),
+        sim_only=False, advocate_only=True, provider="", timeout=600,
+        json_output=False,
+    ))
+    stream.flush()
+    assert br"caf\xe9" in stream.buffer.getvalue()
+    assert _saved(tmp_path)["advocate"]["finding_titles"] == ["café"]
+
+
 @pytest.fixture
 def review_cli(tmp_path):
     """Capture each concurrent command's return value and JSON independently."""
@@ -220,7 +271,7 @@ def review_cli(tmp_path):
     def capture_print(text):
         current.printed = json.loads(text)
 
-    def invoke(label, both=False):
+    def invoke(label, both=False, body_a=CRITICAL):
         current.label = label
         args = argparse.Namespace(
             target=str(tmp_path), claim="Ready", output_dir=str(output),
@@ -235,6 +286,15 @@ def review_cli(tmp_path):
         else:
             assert current.report["ok"] is True
         assert current.printed == current.report
+        summary = render_review_summary(current.report)
+        for name in ("advocate", "simulacrum"):
+            artifact = current.printed[name]["artifact"]
+            if artifact:
+                assert Path(artifact).parent != output.resolve()
+                assert artifact in summary
+        titles = ["A"] if label == "A" and body_a == CRITICAL else []
+        assert current.printed["advocate"].get("finding_titles", []) == titles
+        assert ("    - A" in summary.splitlines()) == bool(titles)
         return current.report
 
     with patch("pact.review.run_reviews", side_effect=capture_report), \
@@ -348,10 +408,10 @@ def test_diagnostics_during_publication(
     monkeypatch.setattr(os, "rename", intercept(os.rename))
     monkeypatch.setattr(Path, "write_text", direct_write)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(invoke, last, both)
+        pending = pool.submit(invoke, last, both, body_a)
         try:
             assert publishing.wait(10)
-            reports = {first: invoke(first, both)}
+            reports = {first: invoke(first, both, body_a)}
             _check_report(reports[first])
         finally:
             resume.set()

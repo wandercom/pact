@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -69,8 +70,10 @@ def _run(
         timeout=timeout,
         env=_tool_env(),
     )
-    stdout_path.write_text(completed.stdout)
-    stderr_path.write_text(completed.stderr)
+    # Logging failures must not turn a completed process into a startup error.
+    for path, text in ((stdout_path, completed.stdout), (stderr_path, completed.stderr)):
+        with suppress(OSError):
+            path.write_text(text, encoding="utf-8")
     return completed
 
 
@@ -91,7 +94,8 @@ def _publish_artifact(artifact: Path, content: str, target: Path) -> None:
         pending.replace(destination)
     except OSError:
         # A conflicting directory must not obscure the reviewer's result.
-        pending.unlink(missing_ok=True)
+        with suppress(OSError):
+            pending.unlink(missing_ok=True)
 
 
 def _tool_env() -> dict[str, str]:
@@ -277,8 +281,7 @@ def run_reviews(
                     artifact_error = f"advocate wrote an unreadable JSON report: {exc}"
                 else:
                     artifact_error = _advocate_report_error(content, titles)
-                    if completed.returncode == 0:
-                        copies[artifact] = content
+                    copies[artifact] = content
                 passed = completed.returncode == 0 and not artifact_error
                 report["advocate"] = _result(
                     status="passed" if passed else "failed",
@@ -341,8 +344,7 @@ def run_reviews(
                     stderr_path=stderr,
                     timeout=timeout,
                 )
-                if completed.returncode == 0:
-                    copies[artifact] = completed.stdout
+                copies[artifact] = completed.stdout
                 report["simulacrum"] = _result(
                     status="completed" if completed.returncode == 0 else "failed",
                     command=command,
@@ -398,7 +400,10 @@ def render_review_summary(report: dict[str, Any]) -> str:
         message = result.get("message", "")
         suffix = f" - {message}" if message else ""
         lines.append(f"  {name.capitalize()}: {status}{suffix}")
+        if result.get("artifact"):
+            lines.append(f"    Artifact: {result['artifact']}")
         for title in result.get("finding_titles", []):
-            if result.get("returncode") or title not in message:
-                lines.append(f"    - {title}")
-    return "\n".join(lines)
+            lines.append(f"    - {title}")
+    summary = "\n".join(lines)
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    return summary.encode(encoding, errors="backslashreplace").decode(encoding)
