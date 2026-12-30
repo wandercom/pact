@@ -229,7 +229,7 @@ def _check_consistency(
                 # Only individual names matter, regardless of union or generic depth.
                 for part in re.split(r"[\[\](),|]", inp.type_ref):
                     ref = part.strip()
-                    ref_component, separator, ref_type = ref.partition(".")
+                    ref_component, separator, ref_type = ref.rpartition(".")
                     if not separator:
                         continue
                     if ref_component not in declared_types:

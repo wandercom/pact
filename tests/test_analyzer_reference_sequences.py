@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from pact.analyzer import analyze_project
+from pact.contracts import auto_stub_undefined_types
 from pact.drift import build_dependency_graph_from_contracts, select_affected_tests
 from pact.project import ProjectManager
 from pact.schemas import (
@@ -160,6 +161,49 @@ def test_missing_input_type(tmp_project: ProjectManager, cid: str, index: int):
 def test_compound_input(tmp_project: ProjectManager, ref: str, expected: set[str]):
     _set_input(tmp_project, "ridge", 0, ref)
     assert _consumers(tmp_project) == expected
+
+
+@pytest.mark.parametrize("ref", ["shell.v2.Outline", "shell.Legacy", "shell.v2.Outlinex"])
+def test_dotted_component_id(tmp_path: Path, ref: str):
+    pm = ProjectManager(tmp_path / "test-project")
+    pm.init()
+    nodes = {}
+    for cid, output in [("shell", "Legacy"), ("shell.v2", "Outline"), ("root", "Result")]:
+        deps = ["shell", "shell.v2"] if cid == "root" else []
+        description = f"Build the {cid} geometry from the supplied dimensions and return its final shape."
+        name = "do_work" if deps else f"build_{output.lower()}"
+        contract = ComponentContract(
+            component_id=cid, name=cid.title(), description=description,
+            dependencies=deps, types=[TypeSpec(name=output, kind="struct")],
+            functions=[FunctionContract(
+                name=name, description=description, output_type=output,
+                inputs=[FieldSpec(name="x", type_ref=ref)] if deps else [],
+            )],
+        )
+        if cid == "root":
+            contract, _ = auto_stub_undefined_types(contract)
+        pm.save_contract(contract)
+        pm.save_test_suite(ContractTestSuite(
+            component_id=cid, contract_version=contract.version,
+            test_cases=[TestCase(id="t0", description=description,
+                                 function=name, category="happy_path")],
+        ))
+        nodes[cid] = DecompositionNode(
+            component_id=cid, name=cid.title(), description=description,
+            depth=0 if deps else 1, parent_id="" if deps else "root", children=deps,
+        )
+    pm.save_tree(DecompositionTree(root_id="root", nodes=nodes))
+
+    reopened = ProjectManager(pm.project_dir)
+    tree = reopened.load_tree()
+    assert tree is not None
+    report = analyze_project(tree, reopened.load_all_contracts(), reopened.load_all_test_suites())
+    if ref == "shell.v2.Outlinex":
+        assert [(f.component_id, f.category, f.suggestion) for f in report.findings] == [
+            ("root", FindingCategory.consistency, "Ensure component 'shell.v2' defines type 'Outlinex'"),
+        ]
+    else:
+        assert report.findings == []
 
 
 def test_missing_component(tmp_project: ProjectManager):
