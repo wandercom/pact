@@ -12,22 +12,37 @@ from pathlib import Path
 
 import yaml
 
+from pact.component_name import canonical_component_name
+
 
 def _load_tree(project_dir: Path) -> dict | None:
     """Load decomposition tree from project."""
     tree_path = project_dir / "decomposition" / "tree.json"
     if tree_path.exists():
         with open(tree_path) as f:
-            return json.load(f)
+            tree = json.load(f)
+        for node in tree.get("nodes", {}).values():
+            node["component_id"] = canonical_component_name(node["component_id"], project_dir)
+            if node.get("parent_id"):
+                node["parent_id"] = canonical_component_name(node["parent_id"], project_dir)
+        return tree
     return None
 
 
 def _load_contract(project_dir: Path, component_id: str) -> dict | None:
     """Load a component's contract from the project."""
+    component_id = canonical_component_name(component_id, project_dir)
     contract_path = project_dir / "contracts" / component_id / "interface.json"
     if contract_path.exists():
         with open(contract_path) as f:
-            return json.load(f)
+            contract = json.load(f)
+        if "component_id" in contract:
+            contract["component_id"] = canonical_component_name(contract["component_id"], project_dir)
+        if "dependencies" in contract:
+            contract["dependencies"] = [
+                canonical_component_name(dep, project_dir) for dep in contract["dependencies"]
+            ]
+        return contract
     return None
 
 
@@ -93,8 +108,15 @@ def _build_edges(tree: dict, components: list[dict], project_dir: Path) -> list[
     # 1. Contract dependency declarations
     for comp in components:
         comp_id = comp["component_id"]
-        contract = _load_contract(project_dir, comp_id) or comp.get("contract") or {}
-        for dep in contract.get("dependencies", []):
+        contract = _load_contract(project_dir, comp_id)
+        if contract:
+            dependencies = contract.get("dependencies", [])
+        else:
+            dependencies = [
+                canonical_component_name(dep, project_dir)
+                for dep in (comp.get("contract") or {}).get("dependencies", [])
+            ]
+        for dep in dependencies:
             if dep in component_ids and (comp_id, dep) not in seen:
                 edges.append({"source": comp_id, "target": dep})
                 seen.add((comp_id, dep))

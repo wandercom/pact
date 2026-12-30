@@ -14,6 +14,7 @@ from pathlib import Path
 
 import yaml
 
+from pact.component_name import canonical_component_name
 from pact.schemas import ConstrainContext
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,10 @@ def load_constrain_artifacts(constrain_dir: str | Path) -> ConstrainContext:
         if path.exists():
             with open(path) as f:
                 data = yaml.safe_load(f) or {}
+            if attr == "component_map":
+                for component in data.get("components", []):
+                    if isinstance(component, dict) and "id" in component:
+                        component["id"] = canonical_component_name(component["id"], d)
             setattr(ctx, attr, data)
             logger.info("Loaded constrain %s", name)
 

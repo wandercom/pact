@@ -12,6 +12,7 @@ from pathlib import Path
 
 import yaml
 
+from pact.component_name import canonical_component_name
 from pact.schemas import ComponentContract
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,7 @@ def load_ledger_assertions(ledger_dir: str | Path, component_id: str) -> list[di
     Looks for ledger_assertions_<component_id>.yaml in the ledger directory.
     Returns list of assertion dicts.
     """
+    component_id = canonical_component_name(component_id, Path(ledger_dir))
     path = Path(ledger_dir) / f"ledger_assertions_{component_id}.yaml"
     if not path.exists():
         return []
@@ -56,7 +58,7 @@ def load_all_ledger_assertions(ledger_dir: str | Path) -> dict[str, list[dict]]:
         if cid:
             assertions = load_ledger_assertions(d, cid)
             if assertions:
-                result[cid] = assertions
+                result[canonical_component_name(cid, d)] = assertions
 
     return result
 

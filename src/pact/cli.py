@@ -47,6 +47,7 @@ import os
 import sys
 from pathlib import Path
 
+from pact.component_name import canonical_component_name
 from pact.config import load_global_config, load_project_config
 from pact.lifecycle import format_run_summary
 from pact.project import ProjectManager
@@ -520,6 +521,13 @@ def main() -> None:
     p_sentinel_keys.add_argument("project_dir", help="Project directory path")
 
     args = parser.parse_args()
+    for field in ("component_id", "component"):
+        value = getattr(args, field, None)
+        if value is not None:
+            try:
+                setattr(args, field, canonical_component_name(value, Path(args.project_dir)))
+            except ValueError as exc:
+                parser.error(str(exc))
 
     if args.verbose:
         logging.basicConfig(level=logging.DEBUG, format="%(name)s: %(message)s")
@@ -1241,7 +1249,9 @@ def _kindex_publish_project(project_dir: str) -> None:
     if contracts_dir.exists():
         for iface in contracts_dir.rglob("interface.json"):
             try:
-                component_id = iface.parent.name
+                component_id = canonical_component_name(
+                    iface.parent.relative_to(contracts_dir).as_posix(), directory
+                )
                 kindex.publish_contract(
                     component_id,
                     iface.read_text(encoding="utf-8"),

@@ -67,6 +67,7 @@ import yaml
 if TYPE_CHECKING:
     from pact.schemas import ArtifactMetadata
 
+from pact.component_name import canonical_component_name
 from pact.config import (
     EnvironmentSpec,
     ProjectConfig,
@@ -471,7 +472,10 @@ class ProjectManager:
     def load_state(self) -> RunState:
         if not self.state_path.exists():
             raise FileNotFoundError(f"No state file: {self.state_path}")
-        return RunState.model_validate_json(self.state_path.read_text())
+        state = RunState.model_validate_json(self.state_path.read_text())
+        for task in state.component_tasks:
+            task.component_id = canonical_component_name(task.component_id, self.project_dir)
+        return state
 
     def save_state(self, state: RunState) -> None:
         """Save state with atomic write under a cross-process flock.
@@ -497,7 +501,7 @@ class ProjectManager:
         Returns the post-update state.
         """
         with self._file_lock("state"):
-            state = RunState.model_validate_json(self.state_path.read_text())
+            state = self.load_state()
             updater(state)
             self._atomic_write_text(
                 self.state_path, state.model_dump_json(indent=2),
@@ -602,6 +606,14 @@ class ProjectManager:
             return None
         raw = self.tree_path.read_text()
         tree = DecompositionTree.model_validate_json(raw)
+        tree.root_id = canonical_component_name(tree.root_id, self.project_dir)
+        for node in tree.nodes.values():
+            node.component_id = canonical_component_name(node.component_id, self.project_dir)
+            if node.parent_id:
+                node.parent_id = canonical_component_name(node.parent_id, self.project_dir)
+            node.children = [canonical_component_name(cid, self.project_dir) for cid in node.children]
+            if node.contract:
+                self._normalize_contract(node.contract)
         document = json.loads(raw)
         for component_id, node in tree.nodes.items():
             results = node.test_results
@@ -619,6 +631,9 @@ class ProjectManager:
                     field for field in ("total", "passed", "failed", "errors")
                     if getattr(results, field) == 0
                 )
+        tree.nodes = {
+            canonical_component_name(cid, self.project_dir): node for cid, node in tree.nodes.items()
+        }
         return tree
 
     def save_interview(self, result: InterviewResult) -> None:
@@ -659,7 +674,18 @@ class ProjectManager:
         d.mkdir(parents=True, exist_ok=True)
         return d
 
+    def _normalize_contract(self, contract: ComponentContract) -> None:
+        contract.component_id = canonical_component_name(contract.component_id, self.project_dir)
+        contract.dependencies = [
+            canonical_component_name(dep, self.project_dir) for dep in contract.dependencies
+        ]
+        contract.dependency_contracts = {
+            canonical_component_name(dep, self.project_dir): functions
+            for dep, functions in contract.dependency_contracts.items()
+        }
+
     def save_contract(self, contract: ComponentContract) -> Path:
+        self._normalize_contract(contract)
         d = self.contract_dir(contract.component_id)
         path = d / "interface.json"
         path.write_text(contract.model_dump_json(indent=2))
@@ -678,29 +704,34 @@ class ProjectManager:
         return path
 
     def load_contract(self, component_id: str) -> ComponentContract | None:
+        component_id = canonical_component_name(component_id, self.project_dir)
         path = self._visible_contracts_dir / component_id / "interface.json"
         if not path.exists():
             return None
         try:
-            return ComponentContract.model_validate_json(path.read_text())
+            contract = ComponentContract.model_validate_json(path.read_text())
         except Exception:
             # Corrupted (half-written) — treat as missing
             return None
+
+        self._normalize_contract(contract)
+        return contract
 
     def load_all_contracts(self) -> dict[str, ComponentContract]:
         contracts = {}
         if not self._visible_contracts_dir.exists():
             return contracts
-        for d in self._visible_contracts_dir.iterdir():
-            if d.is_dir():
-                c = self.load_contract(d.name)
-                if c:
-                    contracts[d.name] = c
+        for path in self._visible_contracts_dir.rglob("interface.json"):
+            name = path.parent.relative_to(self._visible_contracts_dir).as_posix()
+            contract = self.load_contract(name)
+            if contract:
+                contracts[contract.component_id] = contract
         return contracts
 
     # ── Test Suites ────────────────────────────────────────────────
 
     def save_test_suite(self, suite: ContractTestSuite) -> Path:
+        suite.component_id = canonical_component_name(suite.component_id, self.project_dir)
         visible_test_dir = self._visible_tests_dir / suite.component_id
         visible_test_dir.mkdir(parents=True, exist_ok=True)
         # JSON metadata alongside test code
@@ -715,14 +746,18 @@ class ProjectManager:
         return json_path
 
     def load_test_suite(self, component_id: str) -> ContractTestSuite | None:
+        component_id = canonical_component_name(component_id, self.project_dir)
         path = self._visible_tests_dir / component_id / "contract_test_suite.json"
         if not path.exists():
             return None
         try:
-            return ContractTestSuite.model_validate_json(path.read_text())
+            suite = ContractTestSuite.model_validate_json(path.read_text())
         except Exception:
             # Corrupted (half-written) — treat as missing
             return None
+
+        suite.component_id = canonical_component_name(suite.component_id, self.project_dir)
+        return suite
 
     def load_all_test_suites(self) -> dict[str, ContractTestSuite]:
         suites = {}
@@ -732,7 +767,7 @@ class ProjectManager:
             if d.is_dir():
                 s = self.load_test_suite(d.name)
                 if s:
-                    suites[d.name] = s
+                    suites[canonical_component_name(d.name, self.project_dir)] = s
         return suites
 
     def test_code_path(self, component_id: str) -> Path:
@@ -742,6 +777,7 @@ class ProjectManager:
     # ── Goodhart (Hidden) Test Suites ─────────────────────────────
 
     def save_goodhart_suite(self, suite: ContractTestSuite) -> Path:
+        suite.component_id = canonical_component_name(suite.component_id, self.project_dir)
         d = self._visible_tests_dir / suite.component_id / "goodhart"
         d.mkdir(parents=True, exist_ok=True)
         json_path = d / "goodhart_test_suite.json"
@@ -753,10 +789,13 @@ class ProjectManager:
         return json_path
 
     def load_goodhart_suite(self, component_id: str) -> ContractTestSuite | None:
+        component_id = canonical_component_name(component_id, self.project_dir)
         path = self._visible_tests_dir / component_id / "goodhart" / "goodhart_test_suite.json"
         if not path.exists():
             return None
-        return ContractTestSuite.model_validate_json(path.read_text())
+        suite = ContractTestSuite.model_validate_json(path.read_text())
+        suite.component_id = canonical_component_name(suite.component_id, self.project_dir)
+        return suite
 
     def load_all_goodhart_suites(self) -> dict[str, ContractTestSuite]:
         suites = {}
@@ -766,7 +805,7 @@ class ProjectManager:
             if d.is_dir():
                 s = self.load_goodhart_suite(d.name)
                 if s:
-                    suites[d.name] = s
+                    suites[canonical_component_name(d.name, self.project_dir)] = s
         return suites
 
     def goodhart_test_code_path(self, component_id: str) -> Path:
@@ -1014,7 +1053,11 @@ class ProjectManager:
         if not self.tasks_json_path.exists():
             return None
         from pact.schemas_tasks import TaskList
-        return TaskList.model_validate_json(self.tasks_json_path.read_text())
+        task_list = TaskList.model_validate_json(self.tasks_json_path.read_text())
+        for task in task_list.tasks:
+            if task.component_id:
+                task.component_id = canonical_component_name(task.component_id, self.project_dir)
+        return task_list
 
     # ── Analysis ──────────────────────────────────────────────────
 

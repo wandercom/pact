@@ -28,6 +28,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from pact.component_name import canonical_component_name
+
 logger = logging.getLogger(__name__)
 
 
@@ -137,6 +139,7 @@ class PactMCPServer:
             return {"error": "Could not load project"}
 
         try:
+            component_id = canonical_component_name(component_id, pm.project_dir)
             contract = pm.load_contract(component_id)
             if not contract:
                 return {"error": f"Contract not found: {component_id}"}
