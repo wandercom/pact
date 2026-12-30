@@ -74,7 +74,8 @@ def collect_standards(
             if t.name not in type_defs:
                 if t.fields:
                     fields_str = ", ".join(
-                        f"{f.name}: {f.type_ref}" for f in t.fields
+                        f"{f.name}: {f.type_ref}"
+                        for f in sorted(t.fields, key=lambda field: field.name)
                     )
                     type_defs[t.name] = f"struct({fields_str})"
                 elif t.kind == "enum" and t.variants:
