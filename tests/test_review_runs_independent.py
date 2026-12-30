@@ -219,6 +219,57 @@ def test_long_absolute_output_path_preserves_exit(tmp_path, reviewers):
     _check_input_failure(report)
 
 
+@pytest.fixture
+def bounded_output(tmp_path, monkeypatch):
+    """Exercise the 1024-byte path limit even on hosts with a larger limit."""
+    write_text = Path.write_text
+
+    def limited_write(path, *args, **kwargs):
+        if len(os.fsencode(path)) >= 1024:
+            raise OSError("File name too long")
+        return write_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", limited_write)
+
+    def make_output(size):
+        output = tmp_path.resolve()
+        while len(os.fsencode(output)) < size:
+            remaining = size - len(os.fsencode(output))
+            output /= "d" * (100 if remaining > 102 else remaining - 1)
+        output.mkdir(parents=True)
+        assert len(os.fsencode(output)) == size
+        return output
+
+    return make_output
+
+
+@pytest.mark.parametrize("size", [991, 1001])
+def test_long_output_keeps_both_artifacts(tmp_path, reviewers, bounded_output, size):
+    output = bounded_output(size)
+    artifacts = []
+    for text in ("Checked", "Other"):
+        reviewers.return_value = subprocess.CompletedProcess([], 0, text, "")
+        report = run_reviews(tmp_path, claim="Ready", run_advocate=False, output_dir=output)
+        _check_report(report)
+        assert report["ok"] is True
+        result = report["simulacrum"]
+        assert result["status"] == "completed"
+        assert result["returncode"] == 0
+        assert result["artifact"] in render_review_summary(report)
+        artifacts.append(Path(result["artifact"]))
+        assert (output / "simulacrum.md").read_text(encoding="utf-8") == text
+    assert [path.read_text(encoding="utf-8") for path in artifacts] == ["Checked", "Other"]
+
+
+def test_long_output_saves_empty_review(tmp_path, reviewers, bounded_output):
+    report = run_reviews(
+        tmp_path, run_advocate=False, run_simulacrum=False, output_dir=bounded_output(1008),
+    )
+    reviewers.assert_not_called()
+    assert report["ok"] is False
+    _check_report(report)
+
+
 def test_log_path_too_long_preserves_exit(tmp_path, reviewers, monkeypatch):
     write_text = Path.write_text
 

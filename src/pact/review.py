@@ -83,12 +83,12 @@ def _failure_message(stderr: str) -> str:
     return " ".join(lines[-3:])
 
 
-def _publish_artifact(artifact: Path, content: str, target: Path) -> None:
+def _publish_artifact(run_dir: Path, name: str, content: str, target: Path) -> None:
     """Keep the traditional output names as best-effort convenience copies."""
-    destination = artifact.parent.parent / artifact.name
+    destination = run_dir.parent / name
     if destination == target:
         return
-    pending = artifact.parent / "copy"
+    pending = run_dir / "c"
     try:
         pending.write_text(content, encoding="utf-8")
         pending.replace(destination)
@@ -225,6 +225,12 @@ def run_reviews(
 
     run_dir = Path(tempfile.mkdtemp(dir=review_dir, prefix=""))
 
+    def private_path(name: str, short: str) -> Path:
+        # On systems with a 1024-byte path limit, a one-byte name under
+        # mkdtemp's eight-byte directory fits wherever review.json fits.
+        path = run_dir / name
+        return path if len(os.fsencode(path)) < 1024 else run_dir / short
+
     report: dict[str, Any] = {
         "schema_version": 1,
         "target": str(target_path),
@@ -235,7 +241,7 @@ def run_reviews(
         "ok": False,
     }
     requested_statuses: list[str] = []
-    copies: dict[Path, str] = {}
+    copies: dict[str, str] = {}
 
     if run_advocate:
         advocate = shutil.which("advocate")
@@ -248,9 +254,9 @@ def run_reviews(
                 ),
             )
         else:
-            artifact = run_dir / "advocate.json"
-            stdout = run_dir / "advocate.stdout.txt"
-            stderr = run_dir / "advocate.stderr.txt"
+            artifact = private_path("advocate.json", "a")
+            stdout = private_path("advocate.stdout.txt", "o")
+            stderr = private_path("advocate.stderr.txt", "e")
             command = [
                 advocate,
                 "review",
@@ -281,7 +287,7 @@ def run_reviews(
                     artifact_error = f"advocate wrote an unreadable JSON report: {exc}"
                 else:
                     artifact_error = _advocate_report_error(content, titles)
-                    copies[artifact] = content
+                    copies["advocate.json"] = content
                 passed = completed.returncode == 0 and not artifact_error
                 report["advocate"] = _result(
                     status="passed" if passed else "failed",
@@ -333,8 +339,8 @@ def run_reviews(
                 ),
             )
         else:
-            artifact = run_dir / "simulacrum.md"
-            stderr = run_dir / "simulacrum.stderr.txt"
+            artifact = private_path("simulacrum.md", "s")
+            stderr = private_path("simulacrum.stderr.txt", "d")
             command = [*simulacrum, "--quiet", claim]
             try:
                 completed = _run(
@@ -344,7 +350,7 @@ def run_reviews(
                     stderr_path=stderr,
                     timeout=timeout,
                 )
-                copies[artifact] = completed.stdout
+                copies["simulacrum.md"] = completed.stdout
                 report["simulacrum"] = _result(
                     status="completed" if completed.returncode == 0 else "failed",
                     command=command,
@@ -378,10 +384,10 @@ def run_reviews(
     report["ok"] = bool(requested_statuses) and all(
         status in {"passed", "completed"} for status in requested_statuses
     )
-    for artifact, content in copies.items():
-        _publish_artifact(artifact, content, target_path)
+    for name, content in copies.items():
+        _publish_artifact(run_dir, name, content, target_path)
 
-    pending = run_dir / "report"
+    pending = run_dir / "r"
     pending.write_text(json.dumps(report, indent=2))
     pending.replace(review_dir / "review.json")
     return report
