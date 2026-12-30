@@ -95,6 +95,21 @@ def test_duplicate_contract_after_paired_tests():
     assert ws.compute_ready_set() == [("display", "implement")]
 
 
+@pytest.mark.parametrize("early_integration", [False, True])
+def test_leaf_test_after_early_integration(early_integration):
+    events = INITIAL.copy()
+    if early_integration:
+        events.append(("times", "integrate"))
+    events.extend([("times", "test"), ("display", "test")])
+
+    # Initial load and two replays must all keep display blocked.
+    for _ in range(3):
+        ws = _load(events)
+        assert ws.states["times"].current_phase == "test"
+        assert ws.compute_ready_set() == [("times", "implement")]
+        assert not ws.is_complete()
+
+
 def test_leaf_implementation_after_out_of_order_integration():
     ws = WavefrontScheduler(_make_tree([("only", "", [])]))
     for phase in ("contract", "test", "integrate", "implement", "implement"):
