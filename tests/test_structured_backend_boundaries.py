@@ -6,7 +6,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from pact.backends.openai import (
     OpenAIBackend,
@@ -29,6 +29,10 @@ class Attributes(BaseModel):
 
 class Variant(BaseModel):
     fields: str | dict[str, str]
+
+
+class Choice(BaseModel):
+    x: str = Field("a", json_schema_extra={"oneOf": [{"const": "a"}, {"const": "b"}]})
 
 
 class RecordingBudget:
@@ -64,6 +68,31 @@ def _backend(budget, *responses):
 
 
 class TestStructuredRequests:
+    def _assess_choice(self, arguments):
+        response = _response(None)
+        call = MagicMock()
+        call.function.arguments = arguments
+        response.choices[0].message.tool_calls = [call]
+        backend = _backend(RecordingBudget(), response)
+
+        result = asyncio.run(backend.assess(Choice, "Extract", "System"))
+
+        request = backend._client.chat.completions.create.await_args.kwargs
+        schema = request["tools"][0]["function"]["parameters"]
+        assert schema["required"] == ["x"]
+        return result, schema["properties"]["x"]
+
+    def test_defaulted_choice_accepts_null(self):
+        result, prop = self._assess_choice('{"x":null}')
+        assert result == (Choice(x="a"), 31, 7)
+        original = Choice.model_json_schema()["properties"]["x"]
+        original.pop("default")
+        assert prop == {"anyOf": [original, {"type": "null"}]}
+
+    def test_defaulted_choice_preserves_explicit_value(self):
+        result, _ = self._assess_choice('{"x":"b"}')
+        assert result == (Choice(x="b"), 31, 7)
+
     @pytest.mark.parametrize("requested, expected", [(512, 512), (32768, 4096)])
     def test_strict_token_limit(self, requested, expected):
         response = _response(None)
@@ -135,6 +164,7 @@ class TestStructuredRequests:
 
 class TestStrictSchemaBoundaries:
     def test_free_form_object_is_incompatible(self):
+        assert not _is_strict_compatible({"type": "object", "additionalProperties": True})
         assert not _is_strict_compatible({
             "type": "object",
             "additionalProperties": {"type": "string"},
@@ -177,6 +207,21 @@ class TestStrictSchemaBoundaries:
         _prepare_strict_schema(schema)
 
         assert prop["anyOf"] == variants + [{"type": "null"}]
+        _make_nullable(prop)
+        assert prop["anyOf"] == variants + [{"type": "null"}]
+
+    @pytest.mark.parametrize("keyword", ["anyOf", "oneOf"])
+    def test_constrained_null_variant_does_not_make_union_nullable(self, keyword):
+        variant = {"type": ["string", "null"], "enum": ["a", "b"]}
+        prop = {keyword: [variant], "default": "a"}
+
+        _make_nullable(prop)
+        _make_nullable(prop)
+
+        if keyword == "anyOf":
+            assert prop == {"anyOf": [variant, {"type": "null"}]}
+        else:
+            assert prop == {"anyOf": [{"oneOf": [variant]}, {"type": "null"}]}
 
     def test_type_list_accepts_null_once(self):
         prop = {"type": ["string", "integer"]}

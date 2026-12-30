@@ -299,14 +299,20 @@ def _prepare_strict_schema(schema: dict) -> None:
 def _allows_null(schema: dict) -> bool:
     """Recognize explicit null types in a union, including nested variants."""
     value_type = schema.get("type")
-    if value_type == "null" or (isinstance(value_type, list) and "null" in value_type):
-        return True
-    return any(
-        _allows_null(variant)
-        for key in ("anyOf", "oneOf")
-        for variant in schema.get(key, [])
-        if isinstance(variant, dict)
-    )
+    if isinstance(value_type, list):
+        if "null" not in value_type:
+            return False
+    elif value_type is not None and value_type != "null":
+        return False
+    if schema.get("const") is not None or ("enum" in schema and None not in schema["enum"]):
+        return False
+
+    for key in ("anyOf", "oneOf"):
+        if key in schema:
+            matches = sum(_allows_null(v) for v in schema[key] if isinstance(v, dict))
+            if not matches or (key == "oneOf" and matches != 1):
+                return False
+    return any(key in schema for key in ("type", "const", "enum", "anyOf", "oneOf"))
 
 
 def _make_nullable(prop: dict) -> None:
@@ -315,15 +321,13 @@ def _make_nullable(prop: dict) -> None:
     if _allows_null(prop):
         return
 
-    for key in ("anyOf", "oneOf"):
-        if key in prop:
-            prop[key].append({"type": "null"})
-            return
-
-    current_type = prop.get("type")
-    if isinstance(current_type, list):
-        current_type.append("null")
-    elif "type" in prop or "$ref" in prop:
+    # A sibling constraint can reject null even when a union branch accepts it.
+    constraints = prop.keys() - {"title", "description", "examples"}
+    if constraints == {"anyOf"}:
+        prop["anyOf"].append({"type": "null"})
+    elif constraints == {"type"} and isinstance(prop["type"], list):
+        prop["type"].append("null")
+    elif constraints:
         prop_copy = prop.copy()
         prop.clear()
         prop["anyOf"] = [prop_copy, {"type": "null"}]
