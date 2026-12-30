@@ -193,9 +193,11 @@ _QUOTED = re.compile(r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')""")
 _NAME_END = re.compile(r"\s*(?:$|[|,\])])")
 
 
-def _annotation_parts(text: str, prefixes: dict[str, str], names: list[str]) -> Iterator[str]:
-    """Find union members and arguments outside groups, strings and declared names."""
-    start = index = depth = 0
+def _annotation_marks(
+    text: str, prefixes: dict[str, str], names: list[str], marks: str,
+) -> Iterator[int]:
+    """Locate top-level punctuation outside strings and declared names."""
+    index = depth = 0
     at_name = True
     while index < len(text):
         char = text[index]
@@ -220,15 +222,21 @@ def _annotation_parts(text: str, prefixes: dict[str, str], names: list[str]) -> 
             index = quoted.end()
             at_name = False
             continue
+        if depth == 0 and char in marks:
+            yield index
         if char in "([":
             depth += 1
         elif char in ")]":
             depth -= 1
-        elif depth == 0 and char in "|,":
-            yield text[start:index].strip()
-            start = index + 1
         at_name = char in "([|,"
         index += 1
+
+
+def _annotation_parts(text: str, prefixes: dict[str, str], names: list[str]) -> Iterator[str]:
+    start = 0
+    for index in _annotation_marks(text, prefixes, names, "|,"):
+        yield text[start:index].strip()
+        start = index + 1
     yield text[start:].strip()
 
 
@@ -245,12 +253,26 @@ def _qualified_inputs(
         prefix = next((p for p in prefixes if ref.startswith(p)), None)
         if prefix is not None:
             yield ref, prefixes[prefix]
-        elif _QUOTED.fullmatch(ref) or (ref.startswith("(") and ref.endswith(")")):
+        elif _QUOTED.fullmatch(ref):
             yield from _qualified_inputs(ref[1:-1], prefixes, names)
-        elif ref.endswith("]") and (container := re.match(r"(\w*)\s*\[", ref)):
-            # Literal arguments are values, not forward type annotations.
-            if container.group(1) != "Literal":
-                yield from _qualified_inputs(ref[container.end():-1], prefixes, names)
+        elif wrapper := re.match(r"(\w*)\s*\[|\(", ref):
+            # Only unwrap a group if its matching close ends the expression.
+            # An unknown component and its export can each contain brackets.
+            close = ")" if ref.startswith("(") else "]"
+            body = ref[wrapper.end():-1]
+            inner_closes = _annotation_marks(body, prefixes, names, ")]")
+            if not ref.endswith(close) or next(inner_closes, None) is not None:
+                yield ref, None
+                continue
+
+            # Literal values and Annotated metadata are not type expressions.
+            container = wrapper.group(1)
+            if container == "Literal":
+                continue
+            if container == "Annotated":
+                comma = next(_annotation_marks(body, prefixes, names, ","), None)
+                body = body[:comma]
+            yield from _qualified_inputs(body, prefixes, names)
         else:
             yield ref, None
 

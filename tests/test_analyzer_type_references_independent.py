@@ -122,6 +122,7 @@ def test_saved_dependencies_select_transitive_tests(tmp_path, contracts):
     "shell.Outline | (tuple[str, ...] | list[str])",
     'shell.Outline | list["shell.Outline"]',
     'shell.Outline | Literal["shell.Outlinex"]',
+    'shell.Outline | Annotated[str, "shell.Outlinex"]',
 ])
 def test_valid_input(tmp_path, contracts, ref):
     contracts["ridge"].functions[0].inputs[0].type_ref = ref
@@ -149,6 +150,8 @@ def test_union_with_bracket_in_export(tmp_path, contracts):
 @pytest.mark.parametrize("ref", [
     "shell.Outline | (tuple[str, ...] | shell.Outlinex)",
     'shell.Outline | list["shell.Outlinex"]',
+    'shell.Outline | Annotated["shell.Outlinex", "label"]',
+    "shell.Outline | list[dict[str, shell.Outlinex]]",
 ])
 def test_missing_nested_export(tmp_path, contracts, ref):
     contracts["ridge"].functions[0].inputs[0].type_ref = ref
@@ -248,3 +251,15 @@ def test_unknown_reference_is_not_shortened(tmp_path, contracts):
     assert ref in finding.description
     assert "'shellfish'" not in finding.suggestion
     assert "'shellfish.(admin)_[id]'" not in finding.suggestion
+
+
+@pytest.mark.parametrize("ref", ["app_[id]_shell.Outline[v2]", "app_[id]_shell.Outline"])
+def test_unknown_bracketed_component(tmp_path, contracts, ref):
+    contracts["ridge"].functions[0].inputs[0].type_ref = ref
+    for cid, contract in contracts.items():
+        contracts[cid], _ = auto_stub_undefined_types(contract)
+    finding, = _analyze(tmp_path, contracts, validate=True).findings
+    assert finding.category == FindingCategory.consistency
+    assert finding.component_id == "ridge"
+    assert f"'{ref}'" in finding.description
+    assert "unknown component" in finding.description.lower()
