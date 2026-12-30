@@ -338,24 +338,33 @@ class LinearClient:
         """
 
         # Note: status must be a state ID in Linear's API
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(
-                self._base_url,
-                json={
-                    "query": mutation,
-                    "variables": {
-                        "id": issue_id,
-                        "input": {"stateId": status},
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    self._base_url,
+                    json={
+                        "query": mutation,
+                        "variables": {
+                            "id": issue_id,
+                            "input": {"stateId": status},
+                        },
                     },
-                },
-                headers={
-                    "Authorization": self._api_key,
-                    "Content-Type": "application/json",
-                },
-            )
-            data = resp.json()
+                    headers={
+                        "Authorization": self._api_key,
+                        "Content-Type": "application/json",
+                    },
+                )
+                if getattr(resp, "is_error", False) is True:
+                    return False
+                data = resp.json()
+        except Exception:
+            logger.debug("Failed to update issue status for %s", issue_id)
+            return False
 
-        return data.get("data", {}).get("issueUpdate", {}).get("success", False)
+        try:
+            return data["data"]["issueUpdate"]["success"] is True
+        except (KeyError, TypeError):
+            return False
 
 
 async def sync_tree_to_linear(
@@ -379,6 +388,9 @@ async def sync_tree_to_linear(
     root_id = tree_data.get("root_id", "")
 
     async def create_subtree(node_id: str, parent_issue_id: str = "") -> None:
+        if node_id in issue_map:
+            return
+
         node = nodes.get(node_id, {})
         result = await client.create_issue(
             title=f"[CF] {node.get('name', node_id)}",
