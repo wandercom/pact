@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 import pytest
@@ -173,6 +175,47 @@ def test_written_report_stays_separate_from_target(
     assert report["ok"] is (not timeout)
     assert target.read_text() == '{"example":1}'
     assert Path(report["advocate"]["artifact"]).read_text() == '{"findings":[]}'
+
+
+@pytest.mark.parametrize("overlap", [False, True], ids=["sequential", "overlap"])
+def test_saved_review_references_its_own_report(tmp_path: Path, reviewer_processes, overlap):
+    output = tmp_path / "reviews"
+    first_written = Event()
+    second_validated = Event()
+    critical = '{"persona_reports":[{"findings":[{"severity":"critical","title":"A"}]}]}'
+    clean = '{"findings":[]}'
+
+    def fake_run(command, **kwargs):
+        if "--output" in command:
+            artifact = Path(command[command.index("--output") + 1])
+            if not first_written.is_set():
+                artifact.write_text(critical)
+                first_written.set()
+                if overlap:
+                    assert second_validated.wait(10)
+                return subprocess.CompletedProcess(command, 17, "", "Input failed")
+            artifact.write_text(clean)
+        else:
+            second_validated.set()
+            first.result(timeout=10)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    reviewer_processes.side_effect = fake_run
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = executor.submit(
+            run_reviews, tmp_path, output_dir=output, run_simulacrum=False
+        )
+        assert first_written.wait(10)
+        if not overlap:
+            first.result(timeout=10)
+        second = run_reviews(tmp_path, claim="Ready", output_dir=output)
+
+    assert first.result()["ok"] is False
+    assert first.result()["advocate"]["returncode"] == 17
+    assert second["ok"] is True
+    saved = json.loads((output / "review.json").read_text())
+    assert saved == second
+    assert Path(saved["advocate"]["artifact"]).read_text() == clean
 
 
 @pytest.mark.parametrize("write_retry", [False, True], ids=["missing", "fresh"])

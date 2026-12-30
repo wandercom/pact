@@ -230,9 +230,9 @@ def run_reviews(
                 ),
             )
         else:
-            artifact = review_dir / "advocate.json"
-            # Validate only this invocation's output, even on overlapping retries.
-            pending = review_dir / f"advocate-{uuid4().hex}.json"
+            latest = review_dir / "advocate.json"
+            # Persist the exact file validated by this run, even on overlapping retries.
+            artifact = review_dir / f"advocate-{uuid4().hex}.json"
             stdout = review_dir / "advocate.stdout.txt"
             stderr = review_dir / "advocate.stderr.txt"
             command = [
@@ -240,7 +240,7 @@ def run_reviews(
                 "review",
                 str(target_path),
                 "--output",
-                str(pending),
+                str(artifact),
                 "--no-color",
             ]
             provider = select_advocate_provider(advocate_provider)
@@ -255,16 +255,21 @@ def run_reviews(
                     timeout=timeout,
                 )
                 artifact_error = (
-                    _advocate_report_error(pending)
+                    _advocate_report_error(artifact)
                     if completed.returncode == 0 else ""
                 )
-                # Never replace the review input or claim a previous run's report.
-                written = pending if pending.exists() else None
+                written = artifact if artifact.exists() else None
                 try:
-                    if written and not (artifact.exists() and artifact.samefile(target_path)):
-                        written = pending.replace(artifact)
+                    if written and not (latest.exists() and latest.samefile(target_path)):
+                        # Publish a separate copy for readers using the fixed filename.
+                        pending = artifact.with_suffix(".tmp")
+                        try:
+                            shutil.copyfile(artifact, pending)
+                            pending.replace(latest)
+                        finally:
+                            pending.unlink(missing_ok=True)
                 except OSError as exc:
-                    # Keep the pending report and prioritize the reviewer's failure.
+                    # Prioritize the reviewer's failure over a publication error.
                     if completed.returncode == 0 and not artifact_error:
                         artifact_error = f"could not save advocate report: {exc}"
                 passed = completed.returncode == 0 and not artifact_error
@@ -284,7 +289,7 @@ def run_reviews(
                 report["advocate"] = _result(
                     status="failed",
                     command=command,
-                    artifact=pending if pending.exists() else None,
+                    artifact=artifact if artifact.exists() else None,
                     stdout=stdout,
                     stderr=stderr,
                     message=f"advocate timed out after {timeout}s",
@@ -293,7 +298,7 @@ def run_reviews(
                 report["advocate"] = _result(
                     status="failed",
                     command=command,
-                    artifact=pending if pending.exists() else None,
+                    artifact=artifact if artifact.exists() else None,
                     stdout=stdout,
                     stderr=stderr,
                     message=f"advocate could not start: {exc}",
