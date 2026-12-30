@@ -1,0 +1,239 @@
+"""Offline checks for issue creation, recovery, and completion."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
+
+from pact.config import GlobalConfig, ProjectConfig
+from pact.events import EventBus, PactEvent
+from pact.human.linear import LinearClient, sync_tree_to_linear
+from pact.project import ProjectManager
+from pact.schemas import DecompositionTree
+
+
+def _node(key, name, description, children, **fields):
+    return {
+        "component_id": key,
+        "name": name,
+        "description": description,
+        "children": children,
+        **fields,
+    }
+
+
+def _pair():
+    return {
+        "r": _node("r", "R", "Root", ["c", "c"]),
+        "c": _node("c", "C", "Child", [], parent_id="r"),
+    }
+
+
+def _shared():
+    return {
+        "r": _node("r", "r", "r", ["c", "p"], depth=0, parent_id=""),
+        "p": _node("p", "p", "p", ["c"], depth=1, parent_id="r"),
+        "c": _node("c", "c", "c", [], depth=2, parent_id="p"),
+    }
+
+
+class _Tracker:
+    def __init__(self):
+        self.ids = iter(["R", "C"])
+        self.outcomes = {}
+        self.requests = []
+        self.created = []
+        self.events = []
+        self.updates = []
+        self.status_response = {"data": {"issueUpdate": {"success": True}}}
+
+    def post(self, url, *, json, **kwargs):
+        query = json["query"]
+        variables = json["variables"]
+        response = MagicMock()
+        if "issueCreate" in query:
+            data = self.create(variables["input"])
+        elif "issueUpdate" in query:
+            self.updates.append((variables["id"], variables["input"]["stateId"]))
+            data = self.status_response
+        else:
+            self.events.append("lookup")
+            search = str(variables)
+            assert "[CF] C" in search
+            # A title search alone also finds a child of another parent.
+            matches = [issue for issue in self.created if issue["title"] == "[CF] C"]
+            if "parent" not in search and "parent:" not in query:
+                matches.insert(0, {"id": "other", "title": "[CF] C", "parent": {"id": "X"}})
+            field = "issueSearch" if "issueSearch" in query else "issues"
+            data = {"data": {field: {"nodes": matches}}}
+        response.json.return_value = data
+        return response
+
+    def create(self, fields):
+        title = fields["title"]
+        self.events.append(title)
+        self.requests.append(fields.copy())
+        outcomes = self.outcomes.get(title, [])
+        outcome = outcomes.pop(0) if outcomes else "ok"
+        if outcome == "refused":
+            return {"errors": [{"message": "Try again"}]}
+        if outcome == "timeout":
+            raise httpx.ReadTimeout("No answer")
+
+        assert title not in [issue["title"] for issue in self.created]
+        issue_id = next(self.ids)
+        parent = {"id": fields["parentId"]} if "parentId" in fields else None
+        self.created.append({"id": issue_id, "title": title, "parent": parent})
+        if outcome == "lost":
+            raise httpx.ReadTimeout("No answer")
+        return {"data": {"issueCreate": {"success": True, "issue": {"id": issue_id}}}}
+
+
+@pytest.fixture
+def tracker():
+    tracker = _Tracker()
+    with patch("httpx.AsyncClient") as client:
+        http = AsyncMock()
+        http.post.side_effect = tracker.post
+        client.return_value.__aenter__.return_value = http
+        yield tracker
+
+
+def _sync(tmp_path, nodes):
+    path = tmp_path / "tree.json"
+    path.write_text(json.dumps({"root_id": "r", "nodes": nodes}))
+    return asyncio.run(sync_tree_to_linear(LinearClient(api_key="test"), path, "T"))
+
+
+def _complete(tmp_path, nodes):
+    project = ProjectManager(tmp_path, audit_dir=tmp_path / ".pact")
+    project.save_tree(DecompositionTree(root_id="r", nodes=nodes))
+    config = ProjectConfig(linear_api_key="test", linear_team_id="T")
+    with patch.dict("os.environ", {}, clear=True), patch("pact.events._is_git_repo", return_value=False):
+        bus = EventBus(tmp_path, GlobalConfig(), config)
+        asyncio.run(bus.emit(PactEvent("phase_complete", "test", detail="decompose")))
+        for key in nodes:
+            asyncio.run(bus.emit(PactEvent("component_complete", "test", component_id=key)))
+    return bus._linear_issue_map
+
+
+def test_tree_preserves_fields_and_creates_parents_first(tmp_path, tracker):
+    nodes = _pair()
+    nodes["r"]["children"] = ["c", "s"]
+    nodes["c"]["children"] = ["g"]
+    nodes["s"] = _node("s", "S", "Sibling", [], parent_id="r")
+    nodes["g"] = _node("g", "G", "Grandchild", [], parent_id="c")
+    tracker.ids = iter(["I0", "I1", "I2", "I3"])
+    mapping = _sync(tmp_path, nodes)
+
+    assert set(mapping) == set(nodes)
+    assert len(tracker.requests) == 4
+    seen = set()
+    for index, fields in enumerate(tracker.requests):
+        key = fields["title"].removeprefix("[CF] ").lower()
+        node = nodes[key]
+        assert fields["title"] == f"[CF] {node['name']}"
+        assert fields["description"] == node["description"]
+        assert fields["teamId"] == "T"
+        assert mapping[key] == f"I{index}"
+        if key == "r":
+            assert not fields.get("parentId")
+        else:
+            assert node["parent_id"] in seen
+            assert fields["parentId"] == mapping[node["parent_id"]]
+        seen.add(key)
+    assert seen == set(nodes)
+
+
+def test_duplicate_child(tmp_path, tracker):
+    tracker.ids = iter(["R", "C", "duplicate"])
+    assert _sync(tmp_path, _pair()) == {"r": "R", "c": "C"}
+    assert tracker.events == ["[CF] R", "[CF] C"]
+
+
+def test_duplicate_child_refused_once(tmp_path, tracker):
+    tracker.outcomes["[CF] C"] = ["refused"]
+    assert _sync(tmp_path, _pair()) == {"r": "R", "c": "C"}
+    assert tracker.events == ["[CF] R", "[CF] C", "[CF] C"]
+    assert [req["parentId"] for req in tracker.requests[1:]] == ["R", "R"]
+
+
+def test_shared_child_uses_recorded_parent(tmp_path, tracker):
+    tracker.ids = iter(["I0", "I1", "I2", "I3"])
+    assert _sync(tmp_path, _shared()) == {"r": "I0", "p": "I1", "c": "I2"}
+    assert tracker.events == ["[CF] r", "[CF] p", "[CF] c"]
+    assert [req["parentId"] for req in tracker.requests[1:]] == ["I0", "I1"]
+
+
+def test_shared_child_retry_reaches_completion(tmp_path, tracker):
+    tracker.ids = iter(["R1", "P1", "C1"])
+    tracker.outcomes["[CF] c"] = ["refused"]
+    assert _complete(tmp_path, _shared()) == {"r": "R1", "p": "P1", "c": "C1"}
+    assert tracker.events == ["[CF] r", "[CF] p", "[CF] c", "[CF] c"]
+    assert [req["parentId"] for req in tracker.requests[2:]] == ["P1", "P1"]
+    assert sorted(tracker.updates) == [("C1", "Done"), ("P1", "Done"), ("R1", "Done")]
+
+
+def test_refusal_retried_after_sibling_then_visits_descendants(tmp_path, tracker):
+    nodes = _pair()
+    nodes["r"]["children"] = ["c", "s"]
+    nodes["s"] = _node("s", "S", "Sibling", [], parent_id="r")
+    nodes["c"]["children"] = ["g"]
+    nodes["g"] = _node("g", "G", "Grandchild", [], parent_id="c")
+    tracker.ids = iter(["R", "S", "C", "G"])
+    tracker.outcomes["[CF] C"] = ["refused"]
+    assert _complete(tmp_path, nodes) == {"r": "R", "s": "S", "c": "C", "g": "G"}
+    assert tracker.events == ["[CF] R", "[CF] C", "[CF] S", "[CF] C", "[CF] G"]
+    assert tracker.requests[3]["parentId"] == "R"
+    assert tracker.requests[4]["parentId"] == "C"
+    assert sorted(tracker.updates) == [(key, "Done") for key in "CGRS"]
+
+
+def test_lost_answer_adopts_existing_child(tmp_path, tracker):
+    nodes = _pair()
+    nodes["r"]["children"] = ["c"]
+    tracker.outcomes["[CF] C"] = ["lost"]
+    tracker.ids = iter(["R", "C", "duplicate"])
+    assert _sync(tmp_path, nodes) == {"r": "R", "c": "C"}
+    assert tracker.events == ["[CF] R", "[CF] C", "lookup"]
+
+
+def test_timeout_without_matching_child_checks_before_retry(tmp_path, tracker):
+    nodes = _pair()
+    nodes["r"]["children"] = ["c"]
+    tracker.outcomes["[CF] C"] = ["timeout"]
+    assert _sync(tmp_path, nodes) == {"r": "R", "c": "C"}
+    assert tracker.events == ["[CF] R", "[CF] C", "lookup", "[CF] C"]
+    assert tracker.requests[2] == tracker.requests[1]
+    assert tracker.requests[2]["parentId"] == "R"
+
+
+def test_twice_refused_component_reported_while_rest_complete(tmp_path, tracker, caplog):
+    nodes = _pair()
+    nodes["r"]["children"] = ["missing_key", "missing_key", "c"]
+    nodes["missing_key"] = _node("missing_key", "Unavailable", "Unavailable", [], parent_id="r")
+    tracker.outcomes["[CF] Unavailable"] = ["refused", "refused"]
+    assert _complete(tmp_path, nodes) == {"r": "R", "c": "C"}
+    assert tracker.events == ["[CF] R", "[CF] Unavailable", "[CF] C", "[CF] Unavailable"]
+    assert re.search(r"\bmissing_key\b", caplog.text)
+    assert sorted(tracker.updates) == [("C", "Done"), ("R", "Done")]
+
+
+@pytest.mark.parametrize("response", [
+    {"errors": [{"message": "Refused"}]},
+    {"data": {"issueUpdate": {}}},
+    {"data": {"issueUpdate": {"success": False}}},
+    {"data": {"issueUpdate": {"success": None}}},
+    {"data": {"issueUpdate": None}},
+    {"data": None},
+])
+def test_status_without_success_returns_false(tracker, response):
+    tracker.status_response = response
+    client = LinearClient(api_key="test")
+    assert asyncio.run(client.update_issue_status("C", "Done")) is False
+    assert tracker.updates == [("C", "Done")]

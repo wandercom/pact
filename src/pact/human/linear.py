@@ -79,12 +79,61 @@ class LinearClient:
             )
             data = resp.json()
 
-        result = data.get("data", {}).get("issueCreate", {}).get("issue", {})
+        creation = ((data or {}).get("data") or {}).get("issueCreate") or {}
+        result = creation.get("issue") or {}
+        if not result.get("id") and not (
+            (data or {}).get("errors") or creation.get("success") is False
+        ):
+            raise ValueError("Issue creation returned no confirmation")
         return {
             "id": result.get("id", ""),
             "identifier": result.get("identifier", ""),
             "url": result.get("url", ""),
         }
+
+    async def find_issue_id(
+        self, title: str, parent_id: str, team_id: str,
+    ) -> str:
+        """Return the matching ID or an empty string on confirmed absence."""
+        if not self.configured:
+            raise ValueError("Issue lookup requires a configured client")
+
+        import httpx
+
+        query = """
+        query FindIssue($filter: IssueFilter!) {
+            issues(filter: $filter, first: 1) {
+                nodes { id }
+            }
+        }
+        """
+        filters: dict = {
+            "title": {"eq": title},
+            "parent": {"id": {"eq": parent_id}} if parent_id else {"null": True},
+        }
+        if team_id:
+            filters["team"] = {"id": {"eq": team_id}}
+
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                self._base_url,
+                json={"query": query, "variables": {"filter": filters}},
+                headers={
+                    "Authorization": self._api_key,
+                    "Content-Type": "application/json",
+                },
+            )
+            data = resp.json()
+
+        if data.get("errors"):
+            raise ValueError("Issue lookup failed")
+        matches = data["data"]["issues"]["nodes"]
+        if matches == []:
+            return ""
+        issue_id = matches[0]["id"]
+        if not issue_id:
+            raise ValueError("Issue lookup returned an empty ID")
+        return issue_id
 
     async def get_issue(self, issue_id: str) -> dict:
         """Get a Linear issue by ID. Returns {id, title, description, state, comments}."""
@@ -338,24 +387,28 @@ class LinearClient:
         """
 
         # Note: status must be a state ID in Linear's API
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(
-                self._base_url,
-                json={
-                    "query": mutation,
-                    "variables": {
-                        "id": issue_id,
-                        "input": {"stateId": status},
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    self._base_url,
+                    json={
+                        "query": mutation,
+                        "variables": {
+                            "id": issue_id,
+                            "input": {"stateId": status},
+                        },
                     },
-                },
-                headers={
-                    "Authorization": self._api_key,
-                    "Content-Type": "application/json",
-                },
-            )
-            data = resp.json()
-
-        return data.get("data", {}).get("issueUpdate", {}).get("success", False)
+                    headers={
+                        "Authorization": self._api_key,
+                        "Content-Type": "application/json",
+                    },
+                )
+                data = resp.json()
+            update = (data.get("data") or {}).get("issueUpdate") or {}
+            return update.get("success") is True
+        except Exception:
+            logger.debug("Failed to update issue %s", issue_id)
+            return False
 
 
 async def sync_tree_to_linear(
@@ -375,23 +428,70 @@ async def sync_tree_to_linear(
     nodes = tree_data.get("nodes", {})
     issue_map: dict[str, str] = {}
 
-    # Create issues in topological order (roots first)
     root_id = tree_data.get("root_id", "")
+    if not root_id:
+        return {}
 
-    async def create_subtree(node_id: str, parent_issue_id: str = "") -> None:
-        node = nodes.get(node_id, {})
-        result = await client.create_issue(
-            title=f"[CF] {node.get('name', node_id)}",
-            description=node.get("description", ""),
-            team_id=team_id,
-            parent_id=parent_issue_id,
-        )
-        issue_map[node_id] = result["id"]
+    # Discover reachable nodes independently of creation. A cross-edge can
+    # precede the edge from the recorded parent, or be the only path in.
+    children: dict[str, list[str]] = {}
+    parents = {root_id: ""}
+    pending = [root_id]
+    while pending:
+        node_id = pending.pop()
+        for child_id in nodes.get(node_id, {}).get("children", []):
+            if child_id in parents:
+                continue
+            parent = nodes.get(child_id, {}).get("parent_id") or node_id
+            parents[child_id] = parent
+            children.setdefault(parent, []).append(child_id)
+            pending.append(child_id)
 
-        for child_id in node.get("children", []):
-            await create_subtree(child_id, result["id"])
+    async def create(node_id: str, parent_issue_id: str) -> str | None:
+        """Return an ID, an empty string for refusal, or None if uncertain."""
+        node = nodes[node_id]
+        title = f"[CF] {node.get('name', node_id)}"
+        try:
+            result = await client.create_issue(
+                title=title,
+                description=node.get("description", ""),
+                team_id=team_id,
+                parent_id=parent_issue_id,
+            )
+            if result and "id" in result:
+                return result["id"] or ""
+            if result and result.get("errors"):
+                return ""
+        except Exception:
+            logger.debug("Lost creation response for %s", node_id)
 
-    if root_id:
-        await create_subtree(root_id)
+        # Only a confirmed absence makes another creation safe.
+        try:
+            return await client.find_issue_id(title, parent_issue_id, team_id)
+        except Exception:
+            logger.warning("Could not verify issue for component %s", node_id)
+            return None
 
+    # Defer refusals until all other ready nodes have had their first try.
+    # A recovered parent unlocks fresh children with their own retry budget.
+    retries: dict[str, str] = {}
+    ready = [(root_id, "", False)]
+    while ready or retries:
+        if not ready:
+            ready = [(child, parent, True) for child, parent in reversed(retries.items())]
+            retries.clear()
+        node_id, parent_issue_id, retry = ready.pop()
+        if node_id not in nodes:
+            continue
+        issue_id = await create(node_id, parent_issue_id)
+        if issue_id:
+            issue_map[node_id] = issue_id
+            for child_id in reversed(children.get(node_id, [])):
+                ready.append((child_id, issue_id, False))
+        elif issue_id == "" and not retry:
+            retries[node_id] = parent_issue_id
+
+    for node_id in parents:
+        if node_id not in issue_map:
+            logger.warning("Missing issue for component %s", node_id)
     return issue_map
