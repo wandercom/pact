@@ -2396,31 +2396,42 @@ def cmd_diff(args: argparse.Namespace) -> None:
     attempts = project.list_attempts(component_id)
     main_src = project.impl_src_dir(component_id)
 
-    has_current = any(f.is_file() for f in main_src.rglob("*"))
-    if not attempts and not has_current:
+    def raise_scan_error(error: OSError) -> None:
+        raise error
+
+    def collect_files(src: Path) -> dict[Path, Path]:
+        if not src.is_dir():
+            return {}
+        return {
+            path.relative_to(src): path
+            for directory, _, names in src.walk(on_error=raise_scan_error)
+            for name in names
+            if (path := directory / name).is_file()
+        }
+
+    current = collect_files(main_src)
+    if not attempts and not current:
         print(f"No implementations found for component: {component_id}")
         return
 
     # Collect all available sources
-    sources: list[tuple[str, Path]] = []
+    sources: list[tuple[str, dict[Path, Path]]] = []
 
-    if has_current:
-        sources.append(("current", main_src))
+    if current:
+        sources.append(("current", current))
 
     for attempt in attempts:
-        attempt_src = Path(attempt["path"]) / "src"
-        if any(f.is_file() for f in attempt_src.rglob("*")):
+        files = collect_files(Path(attempt["path"]) / "src")
+        if files:
             label = attempt["attempt_id"]
             attempt_type = attempt.get("type", "competitive")
-            sources.append((f"{label} ({attempt_type})", attempt_src))
+            sources.append((f"{label} ({attempt_type})", files))
 
     if len(sources) < 2:
         if len(sources) == 1:
             print(f"Only one implementation found: {sources[0][0]}")
-            src_dir = sources[0][1]
-            for f in sorted(src_dir.rglob("*")):
-                if f.is_file():
-                    print(f"  {f.relative_to(src_dir)}")
+            for rel_path in sorted(sources[0][1]):
+                print(f"  {rel_path}")
         else:
             print("No implementation sources found.")
         return
@@ -2430,15 +2441,12 @@ def cmd_diff(args: argparse.Namespace) -> None:
         print(f"  [{i}] {label}")
 
     # Diff first two by default
-    label_a, src_a = sources[0]
-    label_b, src_b = sources[1]
+    label_a, files_a = sources[0]
+    label_b, files_b = sources[1]
 
     print(f"\nDiff: {label_a} vs {label_b}")
     print("=" * 60)
 
-    # Collect files from both
-    files_a = {f.relative_to(src_a): f for f in src_a.rglob("*") if f.is_file()}
-    files_b = {f.relative_to(src_b): f for f in src_b.rglob("*") if f.is_file()}
     all_files = sorted(set(files_a.keys()) | set(files_b.keys()))
 
     for rel_path in all_files:

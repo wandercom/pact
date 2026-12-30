@@ -294,6 +294,30 @@ def test_seeded_attempt_diffs(tmp_path: Path, same_second):
     assert elapsed < 30, f"500 actions took {elapsed:.2f}s"
 
 
+@pytest.mark.parametrize("readable", [True, False])
+def test_diff_saved_directory_access(tmp_path: Path, readable: bool):
+    model = Model(tmp_path)
+    current = model.project.impl_src_dir(COMPONENT)
+    saved = model.project.attempt_src_dir(COMPONENT, "attempt_1")
+    (current / "a.py").write_text("live")
+    (saved / "a.py").write_text("old")
+    scandir = os.scandir
+
+    def scan(path):
+        if not readable and not isinstance(path, int) and Path(path) == saved:
+            raise PermissionError("cannot list src")
+        return scandir(path)
+
+    with patch("os.scandir", scan):
+        if readable:
+            output = compare(tmp_path)
+            assert "Diff: current vs attempt_1 (competitive)" in output
+            assert "-live+old" in output
+        else:
+            with pytest.raises(PermissionError, match="cannot list src"):
+                compare(tmp_path)
+
+
 def test_archive_linked_directory(tmp_path: Path):
     model = Model(tmp_path)
     shared = tmp_path / "shared"
