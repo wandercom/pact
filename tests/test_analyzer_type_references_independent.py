@@ -128,6 +128,18 @@ def test_valid_input(tmp_path, contracts, ref):
     _assert_clean(_analyze(tmp_path, contracts))
 
 
+@pytest.mark.parametrize("ref", ["shell.Outline | list[str]", "shell.Outlinex | list[str]"])
+def test_union_with_auto_stubbed_provider(tmp_path, contracts, ref):
+    contracts["shell"].functions[0].inputs[0].type_ref = "Outline | list[str]"
+    contracts["ridge"].functions[0].inputs[0].type_ref = ref
+    for cid, contract in contracts.items():
+        contracts[cid], _ = auto_stub_undefined_types(contract)
+    if ref == "shell.Outline | list[str]":
+        _assert_clean(_analyze(tmp_path, contracts, validate=True))
+    else:
+        _assert_missing(_analyze(tmp_path, contracts), "shell.Outlinex", {"ridge"})
+
+
 def test_union_with_bracket_in_export(tmp_path, contracts):
     contracts["shell"].types.append(TypeSpec(name="Outline[", kind="struct"))
     contracts["ridge"].functions[0].inputs[0].type_ref = "shell.Outline[ | list[str]"

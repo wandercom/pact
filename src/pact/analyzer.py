@@ -190,9 +190,10 @@ def _check_duplication(
 
 
 _QUOTED = re.compile(r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')""")
+_NAME_END = re.compile(r"\s*(?:$|[|,\])])")
 
 
-def _annotation_parts(text: str, names: list[str]) -> Iterator[str]:
+def _annotation_parts(text: str, prefixes: dict[str, str], names: list[str]) -> Iterator[str]:
     """Find union members and arguments outside groups, strings and declared names."""
     start = index = depth = 0
     at_name = True
@@ -203,7 +204,13 @@ def _annotation_parts(text: str, names: list[str]) -> Iterator[str]:
             continue
         if at_name:
             # Even unmatched brackets can be part of a component or export.
-            name = next((name for name in names if text.startswith(name, index)), None)
+            # A partial export (such as an auto-stub for "Outline | list")
+            # must not hide a union separator in "Outline | list[str]".
+            name = next((
+                name for name in names
+                if text.startswith(name, index)
+                and (name in prefixes or _NAME_END.match(text, index + len(name)))
+            ), None)
             if name:
                 index += len(name)
                 at_name = False
@@ -231,7 +238,7 @@ def _qualified_inputs(
     names: list[str],
 ) -> Iterator[tuple[str, str | None]]:
     """Walk type expressions while keeping each qualified reference intact."""
-    for ref in _annotation_parts(type_ref, names):
+    for ref in _annotation_parts(type_ref, prefixes, names):
         if "." not in ref or ref == "...":
             continue
 
