@@ -139,6 +139,10 @@ class WavefrontScheduler:
             return
 
         phase = ComponentPhase(completed_phase)
+        # Replayed completions must not roll back later work.
+        if PHASE_ORDER.index(phase) <= PHASE_ORDER.index(state.current_phase):
+            return
+
         state.current_phase = phase
 
         # If implementation is complete for a leaf, jump to COMPLETE

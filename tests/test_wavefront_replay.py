@@ -1,0 +1,117 @@
+"""Replay phase completions within a revised timetable contract."""
+import random
+
+import pytest
+
+from pact.schemas import ComponentContract, FieldSpec, TypeSpec
+from pact.wavefront import WavefrontScheduler
+from tests.test_wavefront import _make_tree
+
+
+DEPENDENCIES = {"stops": [], "times": ["stops"], "display": ["times"]}
+INITIAL = [
+    ("stops", "contract"),
+    ("stops", "test"),
+    ("stops", "implement"),
+    ("times", "contract"),
+    ("display", "contract"),
+]
+
+
+def _load(events):
+    tree = _make_tree([(cid, "", []) for cid in DEPENDENCIES])
+    ws = WavefrontScheduler(tree)
+    for cid, deps in DEPENDENCIES.items():
+        contract = ComponentContract(
+            component_id=cid, name=cid, description=f"Timetable {cid}",
+            dependencies=list(deps),
+        )
+        if cid in ("times", "display"):
+            # Revise the producer's output and the consumer's input together.
+            row = TypeSpec(
+                name="Departure", kind="struct",
+                fields=[FieldSpec(name="minute", type_ref="int")],
+            )
+            contract.types = [row]
+            contract.version += 1
+            row.fields[0].name = "departure"
+        tree.nodes[cid].contract = contract
+        ws.set_dependencies(cid, contract.dependencies)
+    for cid, phase in events:
+        ws.advance(cid, phase)
+    return ws
+
+
+def _check(ws, events):
+    # A duplicate adds no new information to the set of finished work.
+    finished = set(events)
+    phases = {}
+    ready = []
+    for cid, deps in DEPENDENCIES.items():
+        assert ws.states[cid].dependencies == deps
+        if (cid, "implement") in finished:
+            phases[cid] = "complete"
+        elif (cid, "test") in finished:
+            phases[cid] = "test"
+            if all((dep, "implement") in finished for dep in deps):
+                ready.append((cid, "implement"))
+        else:
+            phases[cid] = "contract"
+            ready.append((cid, "test"))
+
+    assert {cid: s.current_phase for cid, s in ws.states.items()} == phases
+    assert sorted(ws.compute_ready_set()) == sorted(ready)
+    return ready
+
+
+def _record(ws, events, action):
+    ws.advance(*action)
+    events.append(action)
+    ready = _check(ws, events)
+    for _ in range(2):
+        ws = _load(events)
+        _check(ws, events)
+    return ready
+
+
+def test_duplicate_contract_after_test():
+    events = INITIAL.copy()
+    ws = _load(events)
+    _record(ws, events, ("times", "test"))
+    _record(ws, events, ("times", "contract"))
+    assert ("times", "implement") in ws.compute_ready_set()
+    assert ("times", "test") not in ws.compute_ready_set()
+
+
+def test_duplicate_contract_after_paired_tests():
+    events = INITIAL.copy()
+    ws = _load(events)
+    _record(ws, events, ("times", "test"))
+    _record(ws, events, ("display", "test"))
+    _record(ws, events, ("times", "contract"))
+    assert ws.compute_ready_set() == [("times", "implement")]
+    _record(ws, events, ("times", "implement"))
+    assert ws.compute_ready_set() == [("display", "implement")]
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_weighted_replay(seed):
+    rng = random.Random(seed)
+    events = INITIAL.copy()
+    ws = _load(events)
+    ready = _check(ws, events)
+    for _ in range(50):
+        if not ready:
+            # Start another independent timetable when both leaves finish.
+            events = INITIAL.copy()
+            ws = _load(events)
+            ready = _check(ws, events)
+
+        actions = list(ready)
+        weights = [5 if phase == "test" else 2 for _, phase in ready]
+        for cid in ("times", "display"):
+            if (cid, "implement") not in events:
+                actions.append((cid, "contract"))
+                weights.append(3)
+        action = rng.choices(actions, weights=weights)[0]
+        ready = _record(ws, events, action)
