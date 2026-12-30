@@ -95,6 +95,52 @@ def test_sync_creates_hierarchy_and_returns_internal_ids(tmp_path):
     }
 
 
+def _check_single_parent(tmp_path, parent_id):
+    tree_path = tmp_path / "tree.json"
+    tree = {
+        "root_id": "r",
+        "nodes": {
+            "r": {
+                "component_id": "r",
+                "name": "R",
+                "description": "Root",
+                "children": ["c"],
+            },
+            "c": {
+                "component_id": "c",
+                "name": "C",
+                "description": "Child",
+                "depth": 1,
+                "parent_id": parent_id,
+                "children": [],
+            },
+        },
+    }
+    tree_path.write_text(json.dumps(tree))
+    client = MagicMock(spec=LinearClient)
+    client.configured = True
+    client.create_issue.side_effect = [
+        {"id": "I0", "identifier": "T-0"},
+        {"id": "I1", "identifier": "T-1"},
+    ]
+
+    result = asyncio.run(sync_tree_to_linear(client, tree_path, "T"))
+
+    assert result == {"r": "I0", "c": "I1"}
+    assert client.create_issue.await_args_list == [
+        call(title="[CF] R", description="Root", team_id="T", parent_id=""),
+        call(title="[CF] C", description="Child", team_id="T", parent_id="I0"),
+    ]
+
+
+def test_sync_keeps_child_with_stale_parent_id(tmp_path):
+    _check_single_parent(tmp_path, "old")
+
+
+def test_sync_keeps_child_with_matching_parent_id(tmp_path):
+    _check_single_parent(tmp_path, "r")
+
+
 def _check_shared_child(tmp_path, root_children):
     tree_path = tmp_path / "tree.json"
     tree = {

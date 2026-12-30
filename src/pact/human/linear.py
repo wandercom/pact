@@ -383,6 +383,7 @@ async def sync_tree_to_linear(
     tree_data = json.loads(tree_path.read_text())
     nodes = tree_data.get("nodes", {})
     issue_map: dict[str, str] = {}
+    deferred: dict[str, str] = {}
 
     # Create issues in topological order (roots first)
     root_id = tree_data.get("root_id", "")
@@ -403,13 +404,20 @@ async def sync_tree_to_linear(
         issue_map[node_id] = result["id"]
 
         for child_id in node.get("children", []):
-            # A shared child belongs to its recorded parent, even if visited later.
+            # Give the recorded parent first chance to create a shared child.
             parent_id = nodes.get(child_id, {}).get("parent_id")
             if parent_id and parent_id != node_id:
+                deferred.setdefault(child_id, result["id"])
                 continue
+            deferred.pop(child_id, None)
             await create_subtree(child_id, result["id"])
 
     if root_id:
         await create_subtree(root_id)
+
+    # A stale parent_id may never be encountered. Use the first actual link.
+    while deferred:
+        child_id = next(iter(deferred))
+        await create_subtree(child_id, deferred.pop(child_id))
 
     return issue_map
