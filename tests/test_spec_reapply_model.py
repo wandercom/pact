@@ -18,6 +18,7 @@ import yaml
 
 from pact import readiness
 from pact.cli import cmd_spec
+from pact.production_templates import production_dir
 from pact.project import ProjectManager
 from pact.readiness import BuildSpecError, default_build_spec
 
@@ -201,6 +202,21 @@ def test_tracked_exponent_task(project: ProjectManager, text: str) -> None:
     assert show(tracked)["task"] == "1e3"
     apply(directory, tracked, "reapply")
     assert (directory / "task.md").read_text(encoding="utf-8") == "1e3"
+    assert tracked.read_bytes() == text.encode()
+
+
+@pytest.mark.parametrize("value", ["154e003", '"154e003"'])
+def test_tracked_exponent_directory(project: ProjectManager, value: str) -> None:
+    directory = project.project_dir
+    tracked = directory / "build_spec.yaml"
+    text = '{"config": {"production_artifact_dir": ' + value + '}}'
+    tracked.write_text(text, encoding="utf-8")
+    assert readiness.load_build_spec(tracked).config["production_artifact_dir"] == "154e003"
+    assert show(tracked)["config"]["production_artifact_dir"] == "154e003"
+    apply(directory, tracked, "reapply")
+    artifact_dir = project.load_config().production_artifact_dir
+    assert artifact_dir == "154e003"
+    assert production_dir(directory, artifact_dir) == directory.resolve() / "154e003"
     assert tracked.read_bytes() == text.encode()
 
 

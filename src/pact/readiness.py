@@ -297,9 +297,18 @@ def load_build_spec(path: str | Path) -> BuildSpec:
             # can parse as a JSON number and fail string validation.
             try:
                 data = json.loads(text, parse_constant=_reject_json_constant)
-                return BuildSpec.model_validate(data)
+                spec = BuildSpec.model_validate(data)
             except ValueError:
                 data = yaml.safe_load(text) or {}
+            else:
+                # BuildSpec accepts arbitrary config values, but the artifact
+                # directory is text. Recover YAML names like 154e003 without
+                # reinterpreting JSON probabilities or escaped characters.
+                if isinstance(spec.config.get("production_artifact_dir"), float):
+                    directory = yaml.safe_load(text)["config"]["production_artifact_dir"]
+                    if isinstance(directory, str):
+                        spec.config["production_artifact_dir"] = directory
+                return spec
         else:
             data = yaml.safe_load(text) or {}
     except json.JSONDecodeError as exc:
