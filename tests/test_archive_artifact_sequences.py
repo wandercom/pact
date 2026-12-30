@@ -1,0 +1,174 @@
+"""Successful moves must preserve every body, even when writers select the same slug."""
+
+from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+from hashlib import sha256
+from io import StringIO
+from pathlib import Path
+from random import Random
+from threading import Barrier, local
+from unittest.mock import patch
+
+from pact.archive import archive_artifacts, list_archived_sessions, load_archived_artifacts
+
+
+def _snapshot(root):
+    return {
+        path.relative_to(root): path.read_bytes() if path.is_file() else None
+        for path in root.rglob("*")
+    }
+
+
+def _check_sessions(base, expected):
+    sessions = list_archived_sessions(base)
+    assert len(sessions) == len(expected)
+    assert {entry["path"] for entry in sessions} == set(expected)
+    for entry in sessions:
+        path = entry["path"]
+        assert entry["slug"] == path.name
+        assert sorted(entry["files"]) == sorted(expected[path])
+        loaded = load_archived_artifacts(base, path.name)
+        assert {name: text.encode() for name, text in loaded.items()} == expected[path]
+
+
+def _clean(root, mode):
+    from pact.cli import cmd_clean
+
+    output = StringIO()
+    with redirect_stdout(output):
+        cmd_clean(Namespace(project_dir=root, clean_all=False,
+                            stale=mode == "stale", attempts=mode == "attempts"))
+    return output.getvalue().splitlines()
+
+
+def _check_inventory(root, base, expected):
+    from pact.project import ProjectManager
+    from pact.sync import compute_artifact_manifest
+
+    before = _snapshot(root)
+    files = {path: data for path, data in before.items() if data is not None}
+    _check_sessions(base, expected)
+    assert compute_artifact_manifest(ProjectManager(root)) == {
+        str(path): sha256(data).hexdigest()
+        for path, data in files.items() if not path.name.startswith(".")
+    }
+    sizes = {
+        path.relative_to(".pact"): len(data)
+        for path, data in files.items() if path.parts[0] == ".pact"
+    }
+    preview = _clean(root, "preview")
+    assert sorted(line for line in preview if line.startswith("  ")) == sorted(
+        f"  {path} ({size:,} bytes)" for path, size in sizes.items()
+    )
+    assert f"Total: {sum(sizes.values()):,} bytes" in preview
+    assert _snapshot(root) == before
+    return before
+
+
+def pytest_generate_tests(metafunc):
+    if "seed" in metafunc.fixturenames:
+        metafunc.parametrize("seed", range(10))
+
+
+def test_artifact_sequence(tmp_path, seed):
+    rng = Random(seed)
+    base = tmp_path / ".pact/archive"
+    base.mkdir(parents=True)
+    work = tmp_path / "work"
+    work.mkdir()
+    expected = {}
+    stale = [Path(".pact") / name for name in ("dispatch", "daemon.pid", "shutdown")]
+    attempts = [Path(".pact/implementations") / cid / "attempts" for cid in ("a", "b")]
+    for name in (".hidden", "dispatch", ".pact/implementations/a/keep", ".pact/keep"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"keep")
+
+    actions = rng.choices(
+        ["archive", "write", "delete", "stale", "attempts", "read"],
+        weights=[4, 5, 2, 2, 2, 1], k=50,
+    )
+    for step, action in enumerate(actions):
+        body = f"# Grid\n{seed}-{step} café\n".encode()
+        if action == "archive":
+            (work / "task.md").write_bytes(body)
+            names = ["task.md", "design.md"]
+            originals = {n: (work / n).read_bytes() for n in names if (work / n).exists()}
+            session, moves = archive_artifacts(work, names, base)
+            assert session is not None and session.parent == base and session not in expected
+            assert sorted(moves) == sorted((work / n, session / n) for n in originals)
+            for source, dest in moves:
+                assert not source.exists()
+                assert dest.read_bytes() == originals[source.name]
+            expected[session] = originals
+        elif action in ("write", "delete"):
+            target = tmp_path / rng.choice([
+                *stale, *(p / "nested/result" for p in attempts),
+                Path("work/design.md"), Path(".pact/.note"),
+            ])
+            if action == "write":
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(body)
+            else:
+                target.unlink(missing_ok=True)
+        elif action in ("stale", "attempts"):
+            paths = stale if action == "stale" else [p / "nested/result" for p in attempts]
+            for path in paths:
+                (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+                (tmp_path / path).write_bytes(body)
+        else:
+            before = _snapshot(tmp_path)
+            assert load_archived_artifacts(base, "absent") == {}
+            assert _snapshot(tmp_path) == before
+        before = _check_inventory(tmp_path, base, expected)
+        # Alternate scopes so the other class of artifacts must survive.
+        mode, targets = ("stale", stale) if step % 2 else ("attempts", attempts)
+        _clean(tmp_path, mode)
+        assert _snapshot(tmp_path) == {
+            p: data for p, data in before.items()
+            if not any(p.is_relative_to(target) for target in targets)
+        }, (seed, step, action, mode)
+
+
+def test_concurrent_same_heading(tmp_path):
+    base = tmp_path / "archive"
+    originals = {}
+    for name in ("a", "b"):
+        source = tmp_path / name / "task.md"
+        source.parent.mkdir()
+        originals[source] = f"# Grid\nBody {name}\n".encode()
+        source.write_bytes(originals[source])
+
+    barrier = Barrier(2, timeout=5)
+    worker = local()
+    mkdir = Path.mkdir
+
+    def synchronized_mkdir(path, *args, **kwargs):
+        # Only block the first attempt per writer so a collision retry can proceed.
+        if path.parent == base and not getattr(worker, "waited", False):
+            worker.waited = True
+            barrier.wait()
+        return mkdir(path, *args, **kwargs)
+
+    with patch.object(Path, "mkdir", synchronized_mkdir), ThreadPoolExecutor(2) as pool:
+        futures = [
+            pool.submit(archive_artifacts, source.parent, ["task.md"], base)
+            for source in originals
+        ]
+        results = [future.result() for future in futures]
+
+    destinations = []
+    for source, (session, moves) in zip(originals, results, strict=True):
+        assert session is not None and session.parent == base
+        assert moves == [(source, session / "task.md")]
+        assert not source.exists()
+        destinations.append(session / "task.md")
+
+    saved = [dest.read_bytes() for dest in destinations]
+    assert len(set(destinations)) == 2, (destinations, saved, originals)
+    assert saved == list(originals.values())
+    _check_sessions(base, {
+        dest.parent: {"task.md": body}
+        for dest, body in zip(destinations, originals.values(), strict=True)
+    })
