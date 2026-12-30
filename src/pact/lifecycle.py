@@ -117,6 +117,10 @@ class ResumeStrategy:
     cleared_fields: list[str] = field(default_factory=list)  # State fields that will be reset
 
 
+class RunAlreadyActive(ValueError):
+    """The run is already active and cannot be resumed again."""
+
+
 def compute_resume_strategy(state: RunState, project_dir: str = "") -> ResumeStrategy:
     """Analyze failed state and determine safe resume point.
 
@@ -128,7 +132,7 @@ def compute_resume_strategy(state: RunState, project_dir: str = "") -> ResumeStr
     - cleared_fields always includes "pause_reason"
     """
     if state.status == "active":
-        raise ValueError("Run is already active")
+        raise RunAlreadyActive("Run is already active")
     if state.status == "completed":
         raise ValueError("Run is already completed")
 

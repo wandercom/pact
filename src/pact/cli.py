@@ -2339,7 +2339,7 @@ def cmd_clean(args: argparse.Namespace) -> None:
 
 def cmd_resume(args: argparse.Namespace) -> int:
     """Resume a failed or paused run."""
-    from pact.lifecycle import resume_project
+    from pact.lifecycle import RunAlreadyActive, resume_project
 
     project = ProjectManager(args.project_dir)
     if not project.has_state():
@@ -2348,6 +2348,10 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
     try:
         strategy, original_reason, sent = resume_project(project, args.from_phase)
+    except RunAlreadyActive:
+        print("Run is already active.")
+        # A plain resume is idempotent. An explicit phase change did not take effect.
+        return 1 if args.from_phase else 0
     except ValueError as e:
         print(f"Cannot resume: {e}")
         return 1
