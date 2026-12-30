@@ -10,6 +10,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ class LinearClient:
         team_id: str = "",
         parent_id: str = "",
         labels: list[str] | None = None,
+        issue_id: str = "",
     ) -> dict:
         """Create a Linear issue. Returns {id, identifier, url}."""
         if not self.configured:
@@ -63,6 +65,8 @@ class LinearClient:
                 "description": description,
             }
         }
+        if issue_id:
+            variables["input"]["id"] = issue_id
         if team_id:
             variables["input"]["teamId"] = team_id
         if parent_id:
@@ -81,9 +85,12 @@ class LinearClient:
 
         creation = ((data or {}).get("data") or {}).get("issueCreate") or {}
         result = creation.get("issue") or {}
-        if not result.get("id") and not (
-            (data or {}).get("errors") or creation.get("success") is False
-        ):
+        # A field error can hide the ID of an already committed mutation.
+        errors = (data or {}).get("errors") or []
+        refused = creation.get("success") is False or (
+            errors and not creation and all(not error.get("path") for error in errors)
+        )
+        if not result.get("id") and not refused:
             raise ValueError("Issue creation returned no confirmation")
         return {
             "id": result.get("id", ""),
@@ -92,7 +99,7 @@ class LinearClient:
         }
 
     async def find_issue_id(
-        self, title: str, parent_id: str, team_id: str,
+        self, title: str, parent_id: str, team_id: str, issue_id: str,
     ) -> str:
         """Return the matching ID or an empty string on confirmed absence."""
         if not self.configured:
@@ -108,6 +115,7 @@ class LinearClient:
         }
         """
         filters: dict = {
+            "id": {"eq": issue_id},
             "title": {"eq": title},
             "parent": {"id": {"eq": parent_id}} if parent_id else {"null": True},
         }
@@ -440,12 +448,18 @@ async def sync_tree_to_linear(
     while pending:
         node_id = pending.pop()
         for child_id in nodes.get(node_id, {}).get("children", []):
-            if child_id in parents:
-                continue
-            parent = nodes.get(child_id, {}).get("parent_id") or node_id
-            parents[child_id] = parent
-            children.setdefault(parent, []).append(child_id)
-            pending.append(child_id)
+            # Follow recorded ancestors even when a child list omits them.
+            while child_id not in parents:
+                parent = nodes.get(child_id, {}).get("parent_id") or node_id
+                parents[child_id] = parent
+                children.setdefault(parent, []).append(child_id)
+                pending.append(child_id)
+                child_id = parent
+
+    # A lookup can race a late commit. Both attempts must use the same
+    # unique creation ID, even when siblings share a title.
+    request_ids = {key: str(uuid4()) for key in parents}
+    uncertain: set[str] = set()
 
     async def create(node_id: str, parent_issue_id: str) -> str | None:
         """Return an ID, an empty string for refusal, or None if uncertain."""
@@ -457,17 +471,21 @@ async def sync_tree_to_linear(
                 description=node.get("description", ""),
                 team_id=team_id,
                 parent_id=parent_issue_id,
+                issue_id=request_ids[node_id],
             )
-            if result and "id" in result:
-                return result["id"] or ""
-            if result and result.get("errors"):
+            if result and result.get("id"):
+                return result["id"]
+            if node_id not in uncertain and result and ("id" in result or result.get("errors")):
                 return ""
         except Exception:
             logger.debug("Lost creation response for %s", node_id)
 
-        # Only a confirmed absence makes another creation safe.
+        # A retry refusal may mean that the first attempt just committed.
+        uncertain.add(node_id)
         try:
-            return await client.find_issue_id(title, parent_issue_id, team_id)
+            return await client.find_issue_id(
+                title, parent_issue_id, team_id, request_ids[node_id],
+            )
         except Exception:
             logger.warning("Could not verify issue for component %s", node_id)
             return None

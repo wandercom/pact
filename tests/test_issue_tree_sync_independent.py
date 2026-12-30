@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import UUID
 
 import httpx
 import pytest
@@ -50,7 +51,9 @@ class _Tracker:
         self.created = []
         self.events = []
         self.updates = []
-        self.status_response = {"data": {"issueUpdate": {"success": True}}}
+        # Completion assertions check dispatch. A label is not a state UUID.
+        self.status_response = {"errors": [{"message": "Expected a state UUID"}]}
+        self.pending = None
 
     def post(self, url, *, json, **kwargs):
         query = json["query"]
@@ -65,12 +68,22 @@ class _Tracker:
             self.events.append("lookup")
             search = str(variables)
             assert "[CF] C" in search
-            # A title search alone also finds a child of another parent.
-            matches = [issue for issue in self.created if issue["title"] == "[CF] C"]
-            if "parent" not in search and "parent:" not in query:
-                matches.insert(0, {"id": "other", "title": "[CF] C", "parent": {"id": "X"}})
-            field = "issueSearch" if "issueSearch" in query else "issues"
-            data = {"data": {field: {"nodes": matches}}}
+            filters = variables["filter"]
+            assert "issues(filter: $filter" in query
+            assert filters["title"] == {"eq": "[CF] C"}
+            assert filters["parent"] == {"id": {"eq": "R"}}
+            assert filters["team"] == {"id": {"eq": "T"}}
+            matches = [
+                issue for issue in self.created
+                if issue["title"] == filters["title"]["eq"]
+                and issue["parent"] == {"id": filters["parent"]["id"]["eq"]}
+                and issue["team"] == filters["team"]["id"]["eq"]
+                and issue["request_id"] == filters["id"]["eq"]
+            ]
+            data = {"data": {"issues": {"nodes": matches[:1]}}}
+            if self.pending:
+                self.created.append(self.pending)
+                self.pending = None
         response.json.return_value = data
         return response
 
@@ -85,10 +98,24 @@ class _Tracker:
         if outcome == "timeout":
             raise httpx.ReadTimeout("No answer")
 
+        if any(issue["request_id"] == fields["id"] for issue in self.created):
+            return {"errors": [{"message": "Duplicate ID"}]}
         assert title not in [issue["title"] for issue in self.created]
         issue_id = next(self.ids)
         parent = {"id": fields["parentId"]} if "parentId" in fields else None
-        self.created.append({"id": issue_id, "title": title, "parent": parent})
+        issue = {
+            "id": issue_id, "title": title, "parent": parent,
+            "request_id": fields["id"], "team": fields["teamId"],
+        }
+        if outcome == "late":
+            self.pending = issue
+            raise httpx.ReadTimeout("Still committing")
+        self.created.append(issue)
+        if outcome == "partial":
+            return {
+                "data": {"issueCreate": {"success": True, "issue": None}},
+                "errors": [{"message": "Field failed", "path": ["issueCreate", "issue", "id"]}],
+            }
         if outcome == "lost":
             raise httpx.ReadTimeout("No answer")
         return {"data": {"issueCreate": {"success": True, "issue": {"id": issue_id}}}}
@@ -237,3 +264,53 @@ def test_status_without_success_returns_false(tracker, response):
     client = LinearClient(api_key="test")
     assert asyncio.run(client.update_issue_status("C", "Done")) is False
     assert tracker.updates == [("C", "Done")]
+
+
+def test_parent_reached_only_by_recorded_chain(tmp_path, tracker):
+    nodes = _shared()
+    nodes["r"]["children"] = ["c"]
+    nodes["p"]["parent_id"] = "a"
+    nodes["a"] = _node("a", "a", "a", [], parent_id="r")
+    tracker.ids = iter(["R", "A", "P", "C"])
+    assert _sync(tmp_path, nodes) == {"r": "R", "a": "A", "p": "P", "c": "C"}
+    assert [req.get("parentId") for req in tracker.requests] == [None, "R", "A", "P"]
+
+
+def test_late_commit_before_retry(tmp_path, tracker):
+    tracker.outcomes["[CF] C"] = ["late"]
+    assert _sync(tmp_path, _pair()) == {"r": "R", "c": "C"}
+    assert tracker.events == ["[CF] R", "[CF] C", "lookup", "[CF] C", "lookup"]
+    assert UUID(tracker.requests[1]["id"]).version == 4
+    assert tracker.requests[1] == tracker.requests[2]
+    assert len(tracker.created) == 2
+
+
+def test_partial_success_recovers_without_second_create(tmp_path, tracker):
+    tracker.outcomes["[CF] C"] = ["partial"]
+    assert _sync(tmp_path, _pair()) == {"r": "R", "c": "C"}
+    assert tracker.events == ["[CF] R", "[CF] C", "lookup"]
+
+
+def test_same_title_sibling_cannot_be_adopted(tmp_path, tracker):
+    nodes = _pair()
+    nodes["r"]["children"] = ["s", "c"]
+    nodes["s"] = _node("s", "C", "Sibling", [], parent_id="r")
+    original_create = tracker.create
+
+    def create(fields):
+        if fields["title"] != "[CF] C":
+            return original_create(fields)
+        tracker.requests.append(fields.copy())
+        tracker.created.append({
+            "id": fields["id"], "title": fields["title"], "request_id": fields["id"],
+            "parent": {"id": fields["parentId"]}, "team": fields["teamId"],
+        })
+        if fields["description"] == "Child":
+            raise httpx.ReadTimeout("No answer")
+        return {"data": {"issueCreate": {"success": True, "issue": {"id": fields["id"]}}}}
+
+    tracker.create = create
+    mapping = _sync(tmp_path, nodes)
+    root, sibling, child = tracker.requests
+    assert len({root["id"], sibling["id"], child["id"]}) == 3
+    assert mapping == {"r": "R", "s": sibling["id"], "c": child["id"]}
