@@ -245,3 +245,43 @@ def test_seeded_task_commands(tmp_path: Path):
                 run.step(("export", ""))
     assert time.monotonic() - start < 30
     assert not failures
+
+
+def test_export_during_completion_save(trial: Trial):
+    before = trial.pm.tasks_json_path.read_bytes()
+    write = Path.write_text
+    paused = False
+
+    def schedule(path, data, *args, **kwargs):
+        nonlocal paused
+        if path.name in {"tasks.json", "tasks.json.tmp"} and not paused:
+            paused = True
+            write(path, data[:len(data) // 2], *args, **kwargs)
+            assert "Exported:" in trial.command(export=True)
+            assert trial.pm.tasks_json_path.read_bytes() == before
+            trial.check()
+        return write(path, data, *args, **kwargs)
+
+    with patch.object(Path, "write_text", schedule):
+        trial.complete("T019")
+    assert paused
+    trial.check()
+
+
+def test_export_without_generated_at(trial: Trial):
+    trial.complete("T019")
+    saved = json.loads(trial.pm.tasks_json_path.read_text())
+    del saved["generated_at"]
+    trial.pm.tasks_json_path.write_text(json.dumps(saved))
+    expected = trial.pm.tasks_md_path.read_text()
+    trial.pm.tasks_md_path.unlink()
+    write = Path.write_text
+
+    def write_once(path, data, *args, **kwargs):
+        assert not path.exists(), "export retried unchanged JSON"
+        return write(path, data, *args, **kwargs)
+
+    with patch.object(Path, "write_text", write_once):
+        assert "Exported:" in trial.command(export=True)
+    assert trial.pm.tasks_md_path.read_text() == expected
+    assert json.loads(trial.pm.tasks_json_path.read_text()) == saved

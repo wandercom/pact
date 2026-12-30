@@ -2743,7 +2743,10 @@ def cmd_export_tasks(args: argparse.Namespace) -> None:
         project.tasks_md_path.write_text(md)
         # A completion may have saved newer Markdown before our write.
         latest = project.load_task_list()
-        if latest == task_list:
+        if latest is None:
+            break
+        # Omitted fields such as generated_at get fresh defaults on each load.
+        if latest.model_dump(exclude_unset=True) == task_list.model_dump(exclude_unset=True):
             print(f"Exported: {project.tasks_md_path}")
             return
         task_list = latest

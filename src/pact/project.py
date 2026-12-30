@@ -1051,9 +1051,12 @@ class ProjectManager:
     def save_task_list(self, task_list: object) -> None:
         """Save a TaskList to tasks.json and TASKS.md."""
         if hasattr(task_list, "model_dump_json"):
-            self.tasks_json_path.write_text(task_list.model_dump_json(indent=2))
+            data = task_list.model_dump_json(indent=2)
         else:
-            self.tasks_json_path.write_text(json.dumps(task_list, indent=2, default=str))
+            data = json.dumps(task_list, indent=2, default=str)
+
+        with self._file_lock("tasks"):
+            self._atomic_write_text(self.tasks_json_path, data)
 
         # Also render markdown
         from pact.task_list import render_task_list_markdown
