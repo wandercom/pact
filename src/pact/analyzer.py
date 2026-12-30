@@ -197,8 +197,9 @@ def _check_consistency(
     findings: list[AnalysisFinding] = []
 
     declared_types = {
-        cid: {spec.name for spec in contract.types}
+        f"{cid}.{spec.name}"
         for cid, contract in contracts.items()
+        for spec in contract.types
     }
 
     for cid, contract in contracts.items():
@@ -229,19 +230,21 @@ def _check_consistency(
                 # Only individual names matter, regardless of union or generic depth.
                 for part in re.split(r"[\[\](),|]", inp.type_ref):
                     ref = part.strip()
-                    if ref == "...":
+                    if "." not in ref or ref == "..." or ref in declared_types:
                         continue
-                    ref_component, separator, ref_type = ref.rpartition(".")
-                    if not separator:
-                        continue
-                    if ref_component not in declared_types:
+                    # Both component IDs and type names may contain dots.
+                    ref_component = max(
+                        (key for key in contracts if ref.startswith(f"{key}.")),
+                        key=len, default=None,
+                    )
+                    if ref_component is None:
+                        ref_component = ref.rpartition(".")[0]
                         problem = "unknown component"
                         suggestion = f"Ensure component '{ref_component}' exists and has the referenced type"
-                    elif ref_type not in declared_types[ref_component]:
+                    else:
+                        ref_type = ref.removeprefix(f"{ref_component}.")
                         problem = "unknown type"
                         suggestion = f"Ensure component '{ref_component}' defines type '{ref_type}'"
-                    else:
-                        continue
                     findings.append(AnalysisFinding(
                         id=_next_id(counter),
                         severity=FindingSeverity.warning,

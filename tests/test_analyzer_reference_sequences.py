@@ -165,6 +165,22 @@ def test_compound_input(tmp_project: ProjectManager, ref: str, expected: set[str
     assert _consumers(tmp_project) == expected
 
 
+@pytest.mark.parametrize(("ref", "expected"), [
+    ("shell.v2.Outline", set()),
+    ("shell.v2.Outlinex", {"ridge"}),
+])
+def test_dotted_type_name(tmp_project: ProjectManager, ref: str, expected: set[str]):
+    contracts = tmp_project.load_all_contracts()
+    contracts["shell"].types.append(TypeSpec(name="v2.Outline", kind="struct"))
+    contracts["ridge"].functions[0].inputs[0].type_ref = ref
+    for contract in contracts.values():
+        updated, _ = auto_stub_undefined_types(contract)
+        tmp_project.save_contract(updated)
+
+    assert _unresolved(tmp_project.project_dir / "contracts") == expected
+    assert _consumers(tmp_project) == expected
+
+
 @pytest.mark.parametrize("ref", ["shell.v2.Outline", "shell.Legacy", "shell.v2.Outlinex"])
 def test_dotted_component_id(tmp_path: Path, ref: str):
     pm = ProjectManager(tmp_path / "test-project")
