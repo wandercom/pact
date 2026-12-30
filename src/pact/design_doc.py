@@ -74,6 +74,7 @@ def _render_tree(tree: DecompositionTree) -> list[str]:
             lines.append(
                 f"{prefix}  Tests: {tr.passed}/{tr.total} passed"
                 + (f", {tr.failed} failed" if tr.failed else "")
+                + (f", {tr.errors} error{'s' if tr.errors != 1 else ''}" if tr.errors else "")
             )
         for child_id in node.children:
             child = tree.nodes.get(child_id)
