@@ -57,6 +57,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
@@ -434,18 +435,19 @@ class ProjectManager:
         return self._pact_dir / f".{name}.lock"
 
     @contextlib.contextmanager
-    def _file_lock(self, name: str):
+    def _file_lock(self, name: str, *, dir_fd: int | None = None):
         """Acquire an exclusive cross-process flock on a sidecar lock file.
 
         The lock file lives under ``.pact/`` and is created on demand.
         Releases on normal exit or exception. Blocks until acquired —
         callers should not hold the lock across long operations.
         """
-        self._pact_dir.mkdir(parents=True, exist_ok=True)
         lock_path = self._lock_file(name)
-        # Open in append mode so the file is created if missing without
-        # truncating an existing lock file from a concurrent process.
-        with open(lock_path, "a") as lockf:
+        if dir_fd is None:
+            self._pact_dir.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+        path = lock_path if dir_fd is None else lock_path.name
+        with os.fdopen(os.open(path, flags, 0o666, dir_fd=dir_fd), "a") as lockf:
             fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)
             try:
                 yield
@@ -522,22 +524,26 @@ class ProjectManager:
                 standards.json, tasks.json, analysis.json, checklist.json,
                 design.json). Default False.
         """
-        if self._pact_dir.is_symlink():
-            raise OSError(f"Cannot clear state through a symlink: {self._pact_dir}")
-        with self._file_lock("state"), self._file_lock("audit"):
-            # Keep the lock files in place so waiting and new callers lock
-            # the same inodes across a restart.
-            locks = {self._lock_file("state"), self._lock_file("audit")}
-            for path in self._pact_dir.iterdir():
-                if path in locks:
-                    continue
-                if path.is_dir() and not path.is_symlink():
-                    shutil.rmtree(path)
-                else:
-                    path.unlink()
-            self._contracts_dir.mkdir(exist_ok=True)
-            self._impl_dir.mkdir(exist_ok=True)
-            self._comp_dir.mkdir(exist_ok=True)
+        self._pact_dir.mkdir(parents=True, exist_ok=True)
+        # Pin the directory before waiting so a replacement cannot redirect
+        # lock creation, deletion, or recreation of the run directories.
+        fd = os.open(self._pact_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with self._file_lock("state", dir_fd=fd), self._file_lock("audit", dir_fd=fd):
+                if not os.path.samestat(os.fstat(fd), self._pact_dir.lstat()):
+                    raise OSError(f"State directory changed: {self._pact_dir}")
+                locks = {self._lock_file(name).name for name in ("state", "audit")}
+                for name in os.listdir(fd):
+                    if name in locks:
+                        continue
+                    if stat.S_ISDIR(os.lstat(name, dir_fd=fd).st_mode):
+                        shutil.rmtree(name, dir_fd=fd)
+                    else:
+                        os.unlink(name, dir_fd=fd)
+                for directory in (self._contracts_dir, self._impl_dir, self._comp_dir):
+                    os.mkdir(directory.name, dir_fd=fd)
+        finally:
+            os.close(fd)
 
         if include_deliverables:
             for d in (

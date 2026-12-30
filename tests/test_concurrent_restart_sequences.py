@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import fcntl
 import multiprocessing as mp
+import os
 import random
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -19,7 +22,7 @@ def tmp_project(tmp_path: Path) -> ProjectManager:
     return pm
 
 
-def _worker_update(project_dir, initial, loaded, restarting, saved, finished):
+def _worker_update(project_dir, initial, loaded, resume, finished):
     pm = ProjectManager(project_dir)
     mutated = False
 
@@ -27,10 +30,7 @@ def _worker_update(project_dir, initial, loaded, restarting, saved, finished):
         nonlocal mutated
         assert state == initial
         loaded.set()
-        assert restarting.wait(5)
-        # A serialized clear cannot finish until this callback returns.
-        # Otherwise hold the old snapshot until the new run is on disk.
-        saved.wait(0.5)
+        assert resume.wait(5)
         state.pause("old update")
         mutated = True
 
@@ -47,14 +47,30 @@ def _worker_update(project_dir, initial, loaded, restarting, saved, finished):
     finished.set()
 
 
-def _worker_restart(project_dir, fresh, loaded, restarting, saved, finished):
+def _clear_with_probe(pm, name, resume):
+    # Probe the actual acquisition, without taking a lock on behalf of clear.
+    target = pm._lock_file(name).stat()
+    flock = fcntl.flock
+
+    def probe(fd, operation):
+        if operation == fcntl.LOCK_EX and os.path.samestat(os.fstat(fd), target):
+            try:
+                return flock(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                resume.set()
+        return flock(fd, operation)
+
+    with patch.object(fcntl, "flock", probe):
+        pm.clear_state()
+
+
+def _worker_restart(project_dir, fresh, loaded, resume, finished):
     pm = ProjectManager(project_dir)
     assert loaded.wait(5)
-    restarting.set()
-    pm.clear_state()
+    _clear_with_probe(pm, "state", resume)
     pm.save_state(fresh)
     pm.append_audit("restart", fresh.id)
-    saved.set()
+    resume.set()
     assert finished.wait(5)
 
     # Exercise both locks again under the parent's join deadline.
@@ -64,7 +80,7 @@ def _worker_restart(project_dir, fresh, loaded, restarting, saved, finished):
 
 def _overlap(pm, initial, fresh):
     ctx = mp.get_context("spawn")
-    events = tuple(ctx.Event() for _ in range(4))
+    events = tuple(ctx.Event() for _ in range(3))
     workers = [
         ctx.Process(target=_worker_update, args=(pm.project_dir, initial, *events)),
         ctx.Process(target=_worker_restart, args=(pm.project_dir, fresh, *events)),
@@ -119,7 +135,10 @@ def test_concurrent_restart_sequence(seed, tmp_project):
             fresh.total_tokens = step + 1
             if not overlapped:
                 pm.append_audit("old", expected.id)
-                _overlap(pm, expected, fresh)
+                with pm._lock_file("state").open() as state, pm._lock_file("audit").open() as log:
+                    _overlap(pm, expected, fresh)
+                    assert os.path.samefile(pm._lock_file("state"), state.fileno())
+                    assert os.path.samefile(pm._lock_file("audit"), log.fileno())
                 overlapped = True
                 audit = [("restart", fresh.id), ("verified", fresh.id)]
             else:
@@ -134,3 +153,55 @@ def test_concurrent_restart_sequence(seed, tmp_project):
         assert all(entry["timestamp"] for entry in entries)
 
     assert overlapped
+
+
+def _worker_clear(project_dir, writing, contended):
+    assert writing.wait(5)
+    _clear_with_probe(ProjectManager(project_dir), "audit", contended)
+
+
+def test_restart_waits_for_audit_writer(tmp_project):
+    pm = tmp_project
+    ctx = mp.get_context("spawn")
+    writing, contended = ctx.Event(), ctx.Event()
+    worker = ctx.Process(target=_worker_clear, args=(pm.project_dir, writing, contended))
+    flock = fcntl.flock
+
+    def pause_writer(fd, operation):
+        flock(fd, operation)
+        if operation == fcntl.LOCK_EX:
+            writing.set()
+            assert contended.wait(5)
+
+    worker.start()
+    try:
+        with patch.object(fcntl, "flock", pause_writer):
+            pm.append_audit("old", "in progress")
+        worker.join(timeout=5)
+        assert worker.exitcode == 0
+        assert pm.load_audit() == []
+    finally:
+        if worker.is_alive():
+            worker.kill()
+            worker.join(timeout=2)
+        worker.close()
+
+
+def test_restart_rejects_directory_swap(tmp_project):
+    pm = tmp_project
+    outside = pm.project_dir.parent / "outside"
+    outside.mkdir()
+    marker = outside / "keep"
+    marker.write_text("untouched")
+    flock = fcntl.flock
+
+    def swap_on_lock(fd, operation):
+        if operation == fcntl.LOCK_EX and not pm._pact_dir.is_symlink():
+            pm._pact_dir.rename(pm.project_dir / "original")
+            pm._pact_dir.symlink_to(outside, target_is_directory=True)
+        flock(fd, operation)
+
+    with patch.object(fcntl, "flock", swap_on_lock), pytest.raises(OSError):
+        pm.clear_state()
+    assert list(outside.iterdir()) == [marker]
+    assert marker.read_text() == "untouched"
