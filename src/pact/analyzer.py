@@ -6,9 +6,9 @@ No LLM calls required.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 
-from pact.contracts import _split_at_depth_zero
 from pact.schemas import (
     ComponentContract,
     ContractTestSuite,
@@ -189,41 +189,61 @@ def _check_duplication(
     return findings
 
 
-def _container_args(ref: str) -> list[str]:
-    """Unwrap only a bracket group that spans the entire argument list."""
-    start = ref.find("[")
-    if start < 0 or not ref.endswith("]") or (start and not ref[:start].strip().isidentifier()):
-        return []
+_QUOTED = re.compile(r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')""")
 
-    depth = 0
-    for index in range(start, len(ref)):
-        if ref[index] == "[":
+
+def _annotation_parts(text: str, names: list[str]) -> Iterator[str]:
+    """Find union members and arguments outside groups, strings and declared names."""
+    start = index = depth = 0
+    at_name = True
+    while index < len(text):
+        char = text[index]
+        if char.isspace():
+            index += 1
+            continue
+        if at_name:
+            # Even unmatched brackets can be part of a component or export.
+            name = next((name for name in names if text.startswith(name, index)), None)
+            if name:
+                index += len(name)
+                at_name = False
+                continue
+        quoted = _QUOTED.match(text, index)
+        if quoted:
+            index = quoted.end()
+            at_name = False
+            continue
+        if char in "([":
             depth += 1
-        elif ref[index] == "]":
+        elif char in ")]":
             depth -= 1
-            if depth == 0:
-                if index != len(ref) - 1:
-                    return []
-                return _split_at_depth_zero(ref[start + 1:index])
-    return []
+        elif depth == 0 and char in "|,":
+            yield text[start:index].strip()
+            start = index + 1
+        at_name = char in "([|,"
+        index += 1
+    yield text[start:].strip()
 
 
-def _qualified_inputs(type_ref: str, prefixes: dict[str, str]) -> Iterator[tuple[str, str | None]]:
-    """Walk union and container expressions, keeping qualified names intact."""
-    for part in _split_at_depth_zero(type_ref, delimiter="|"):
-        ref = part.strip()
+def _qualified_inputs(
+    type_ref: str,
+    prefixes: dict[str, str],
+    names: list[str],
+) -> Iterator[tuple[str, str | None]]:
+    """Walk type expressions while keeping each qualified reference intact."""
+    for ref in _annotation_parts(type_ref, names):
         if "." not in ref or ref == "...":
             continue
 
         prefix = next((p for p in prefixes if ref.startswith(p)), None)
         if prefix is not None:
             yield ref, prefixes[prefix]
-            continue
-
-        args = _container_args(ref)
-        if args:
-            for arg in args:
-                yield from _qualified_inputs(arg, prefixes)
+        elif _QUOTED.fullmatch(ref) or (ref.startswith("(") and ref.endswith(")")):
+            yield from _qualified_inputs(ref[1:-1], prefixes, names)
+        elif ref.endswith("]") and (container := re.match(r"(\w*)\s*\[", ref)):
+            # Literal arguments are values, not forward type annotations.
+            if container.group(1) != "Literal":
+                yield from _qualified_inputs(ref[container.end():-1], prefixes, names)
         else:
             yield ref, None
 
@@ -240,6 +260,11 @@ def _check_consistency(
     # A more specific component id takes precedence over a dotted type name.
     component_ids = sorted(tree.nodes.keys() | contracts.keys(), key=len, reverse=True)
     prefixes = {cid + ".": cid for cid in component_ids}
+    names = sorted(
+        {*prefixes, *(f"{cid}.{name}" for cid, types in exports.items() for name in types)},
+        key=len,
+        reverse=True,
+    )
 
     for cid, contract in contracts.items():
         node = tree.nodes.get(cid)
@@ -266,7 +291,7 @@ def _check_consistency(
         # Cross-boundary type references should resolve
         for fn in contract.functions:
             for inp in fn.inputs:
-                for ref, owner in _qualified_inputs(inp.type_ref, prefixes):
+                for ref, owner in _qualified_inputs(inp.type_ref, prefixes, names):
                     if owner is None:
                         problem = "unknown component"
                         suggestion = f"Check the component named in '{ref}'"

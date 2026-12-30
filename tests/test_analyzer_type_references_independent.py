@@ -6,12 +6,14 @@ from pathlib import Path
 
 import pytest
 
+from pact.adopt import build_decomposition_tree
 from pact.analyzer import analyze_project
 from pact.contracts import auto_stub_undefined_types, validate_all_contracts
 from pact.drift import build_dependency_graph_from_contracts, select_affected_tests
 from pact.project import ProjectManager
 from pact.schemas import ComponentContract, TestResults, TypeSpec
 from pact.schemas_tasks import AnalysisReport, FindingCategory
+from pact.schemas_testgen import CodebaseAnalysis, ExtractedFunction, SourceFile
 from tests.test_analyzer import _contract, _suite, _tree
 
 
@@ -117,10 +119,28 @@ def test_saved_dependencies_select_transitive_tests(tmp_path, contracts):
     "shell.Outline",
     "shell.Outline | list[str]",
     "shell.Outline | tuple[str, ...]",
+    "shell.Outline | (tuple[str, ...] | list[str])",
+    'shell.Outline | list["shell.Outline"]',
+    'shell.Outline | Literal["shell.Outlinex"]',
 ])
 def test_valid_input(tmp_path, contracts, ref):
     contracts["ridge"].functions[0].inputs[0].type_ref = ref
     _assert_clean(_analyze(tmp_path, contracts))
+
+
+def test_union_with_bracket_in_export(tmp_path, contracts):
+    contracts["shell"].types.append(TypeSpec(name="Outline[", kind="struct"))
+    contracts["ridge"].functions[0].inputs[0].type_ref = "shell.Outline[ | list[str]"
+    _assert_clean(_analyze(tmp_path, contracts))
+
+
+@pytest.mark.parametrize("ref", [
+    "shell.Outline | (tuple[str, ...] | shell.Outlinex)",
+    'shell.Outline | list["shell.Outlinex"]',
+])
+def test_missing_nested_export(tmp_path, contracts, ref):
+    contracts["ridge"].functions[0].inputs[0].type_ref = ref
+    _assert_missing(_analyze(tmp_path, contracts), "shell.Outlinex", {"ridge"})
 
 
 @pytest.mark.parametrize("name", ["v2.Outline", "v_2.(draft)[id]_Outline"])
@@ -151,7 +171,22 @@ def _adopted_contracts(owner: str) -> dict[str, ComponentContract]:
     return contracts
 
 
-@pytest.mark.parametrize("owner", ["app_(admin)_shell", "app_[id]_shell"])
+@pytest.fixture(params=[
+    ("app/(admin)/shell.ts", "app_(admin)_shell"),
+    ("app/[id]/shell.ts", "app_[id]_shell"),
+])
+def owner(request, tmp_path):
+    path, expected = request.param
+    analysis = CodebaseAnalysis(
+        root_path=str(tmp_path),
+        language="typescript",
+        source_files=[SourceFile(path=path, functions=[ExtractedFunction(name="draw")])],
+    )
+    leaf, = build_decomposition_tree(analysis).leaves()
+    assert leaf.component_id == expected
+    return leaf.component_id
+
+
 def test_adopted_component_id(tmp_path, owner):
     contracts = _adopted_contracts(owner)
     for cid, contract in contracts.items():
@@ -159,7 +194,6 @@ def test_adopted_component_id(tmp_path, owner):
     _assert_clean(_analyze(tmp_path, contracts, validate=True))
 
 
-@pytest.mark.parametrize("owner", ["app_(admin)_shell", "app_[id]_shell"])
 def test_missing_export_on_adopted_component(tmp_path, owner):
     contracts = _adopted_contracts(owner)
     ref = f"{owner}.Outlinex"
