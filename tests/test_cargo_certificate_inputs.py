@@ -107,3 +107,24 @@ def test_saved_certificate_covers_enclosing_library_and_local_dependency(pact, t
         source.write_bytes(original)
         restored = verify()
         assert restored.returncode == 0, restored.stdout + restored.stderr
+
+
+def test_saved_certificate_covers_included_rust_source(pact, tmp_path):
+    project, component, implementation = implement_calculation(pact, tmp_path, "rust")
+    helper, _ = _add_enclosing_library(project, implementation)
+    included = helper.with_suffix(".inc")
+    helper.rename(included)
+    helper.write_text('include!("doubling.inc");\n')
+    certified_calculation(pact, project, component)
+
+    def verify():
+        return pact("certify", project, "--verify-only")
+
+    assert verify().returncode == 0
+    original = included.read_text()
+    assert "pair_sum::add(n, n)" in original
+    included.write_text(original.replace("pair_sum::add(n, n)", "n"))
+    stale = verify()
+    assert stale.returncode != 0, stale.stdout
+    included.write_text(original)
+    assert verify().returncode == 0

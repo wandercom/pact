@@ -34,11 +34,16 @@ def rust_inputs(root: Path, *, cargo_project: bool = False) -> Iterator[Path]:
                 children.remove(name)
             elif _has_cache_tag(child):
                 children.remove(name)
+        # Rust's include! macros can consume files of any extension in a
+        # package's src tree, including those of local dependencies.
+        source_tree = cargo_project and "src" in base.relative_to(root).parts
         for name in names:
-            if name.endswith(".rs") or name in ("Cargo.toml", "Cargo.lock"):
+            if source_tree or name.endswith(".rs") or name in ("Cargo.toml", "Cargo.lock"):
                 path = base / name
                 if cargo_project and path.is_symlink():
                     raise ValueError(f"Cannot certify a symlinked Cargo input: {path}")
+                if source_tree and not path.is_file():
+                    raise ValueError(f"Cannot certify a non-regular Cargo input: {path}")
                 yield path
 
 
