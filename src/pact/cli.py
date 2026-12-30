@@ -2478,12 +2478,11 @@ def cmd_tasks(args: argparse.Namespace) -> None:
 
     # Handle --complete
     if args.complete:
-        task_list = project.load_task_list()
-        if not task_list:
+        completed = project.complete_task(args.complete)
+        if completed is None:
             print("No task list found. Run 'pact tasks' first to generate one.")
             return
-        if task_list.mark_complete(args.complete):
-            project.save_task_list(task_list)
+        if completed:
             print(f"Marked {args.complete} as completed.")
         else:
             print(f"Task not found: {args.complete}")

@@ -67,6 +67,7 @@ import yaml
 
 if TYPE_CHECKING:
     from pact.schemas import ArtifactMetadata
+    from pact.schemas_tasks import TaskList
 
 from pact.config import (
     EnvironmentSpec,
@@ -1050,20 +1051,34 @@ class ProjectManager:
 
     def save_task_list(self, task_list: object) -> None:
         """Save a TaskList to tasks.json and TASKS.md."""
+        with self._file_lock("tasks"):
+            self._save_task_list_unlocked(task_list)
+
+    def complete_task(self, task_id: str) -> bool | None:
+        """Return None for a missing list, False for an unknown task."""
+        with self._file_lock("tasks"):
+            task_list = self.load_task_list()
+            if task_list is None:
+                return None
+            if not task_list.mark_complete(task_id):
+                return False
+            self._save_task_list_unlocked(task_list)
+            return True
+
+    def _save_task_list_unlocked(self, task_list: object) -> None:
         if hasattr(task_list, "model_dump_json"):
             data = task_list.model_dump_json(indent=2)
         else:
             data = json.dumps(task_list, indent=2, default=str)
 
-        with self._file_lock("tasks"):
-            self._atomic_write_text(self.tasks_json_path, data)
+        self._atomic_write_text(self.tasks_json_path, data)
 
         # Also render markdown
         from pact.task_list import render_task_list_markdown
         md = render_task_list_markdown(task_list)
         self.tasks_md_path.write_text(md)
 
-    def load_task_list(self) -> object | None:
+    def load_task_list(self) -> TaskList | None:
         """Load a TaskList from tasks.json."""
         if not self.tasks_json_path.exists():
             return None

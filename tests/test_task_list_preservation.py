@@ -11,6 +11,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 import pytest
@@ -266,6 +267,59 @@ def test_export_during_completion_save(trial: Trial):
         trial.complete("T019")
     assert paused
     trial.check()
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_repeat_preserves_other_completion(trial: Trial, capsys, overlap: bool):
+    trial.complete("T017")
+    written = Event()
+    repeating = Event()
+    finished = Event()
+    write = Path.write_text
+    lock = ProjectManager._file_lock
+
+    def schedule(path, data, *args, **kwargs):
+        result = write(path, data, *args, **kwargs)
+        if path.name == "tasks.json.tmp" and not written.is_set():
+            written.set()
+            assert repeating.wait(5)
+        return result
+
+    def before_lock(project, name, **kwargs):
+        # Before the fix, the repeat has already read stale JSON at this point.
+        if name == "tasks" and written.is_set():
+            repeating.set()
+            assert finished.wait(5)
+        return lock(project, name, **kwargs)
+
+    def complete(task_id):
+        cmd_tasks(argparse.Namespace(project_dir=str(trial.pm.project_dir), complete=task_id))
+
+    def repeat():
+        assert written.wait(5)
+        complete("T017")
+
+    if overlap:
+        with (
+            ThreadPoolExecutor(max_workers=1) as worker,
+            patch.object(Path, "write_text", schedule),
+            patch.object(ProjectManager, "_file_lock", before_lock),
+        ):
+            future = worker.submit(repeat)
+            complete("T019")
+            finished.set()
+            future.result(timeout=5)
+    else:
+        complete("T019")
+        complete("T017")
+
+    output = capsys.readouterr().out
+    assert "Marked T019 as completed" in output
+    assert "Marked T017 as completed" in output
+    trial.rows[18]["status"] = "completed"
+    trial.done.add(key(trial.rows[18]))
+    trial.check()
+    trial.interrupt_and_retry()
 
 
 def test_export_without_generated_at(trial: Trial):
