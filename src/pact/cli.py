@@ -573,7 +573,7 @@ def main() -> None:
     elif args.command == "clean":
         cmd_clean(args)
     elif args.command == "resume":
-        cmd_resume(args)
+        sys.exit(cmd_resume(args))
     elif args.command == "diff":
         cmd_diff(args)
     elif args.command == "tasks":
@@ -2337,52 +2337,30 @@ def cmd_clean(args: argparse.Namespace) -> None:
     print("\nUse --stale, --attempts, or --all to remove specific artifacts.")
 
 
-def cmd_resume(args: argparse.Namespace) -> None:
+def cmd_resume(args: argparse.Namespace) -> int:
     """Resume a failed or paused run."""
-    from pact.lifecycle import compute_resume_strategy, execute_resume
-    from pact.daemon import send_signal
+    from pact.lifecycle import resume_project
 
     project = ProjectManager(args.project_dir)
     if not project.has_state():
         print("No active run found.")
-        return
-
-    state = project.load_state()
-
-    if state.status == "active":
-        print("Run is already active.")
-        return
-
-    if state.status == "completed":
-        print("Run already completed.")
-        return
+        return 1
 
     try:
-        strategy = compute_resume_strategy(state, str(project.project_dir))
+        strategy, original_reason, sent = resume_project(project, args.from_phase)
     except ValueError as e:
         print(f"Cannot resume: {e}")
-        return
-
-    if args.from_phase:
-        strategy.resume_phase = args.from_phase
-
-    # Log the original failure before clearing
-    original_reason = state.pause_reason
-    project.append_audit("daemon_resume", f"Resuming from {state.status}: {original_reason}")
-
-    state = execute_resume(state, strategy)
-    project.save_state(state)
+        return 1
 
     print(f"Resumed from {strategy.resume_phase}")
     print(f"  Original failure: {original_reason}")
     print(f"  Completed components: {len(strategy.completed_components)}")
 
-    # Signal daemon if running
-    sent = send_signal(args.project_dir, "resumed")
     if sent:
         print("Daemon signaled to continue.")
     else:
         print(f"Start daemon with: pact daemon {args.project_dir}")
+    return 0
 
 
 def cmd_diff(args: argparse.Namespace) -> None:

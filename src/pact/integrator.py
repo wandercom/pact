@@ -254,7 +254,7 @@ async def integrate_all(
 
     async def _integrate_one(component_id: str) -> tuple[str, TestResults] | None:
         node = tree.nodes.get(component_id)
-        if not node or not node.children:
+        if not node or not node.children or node.implementation_status == "tested":
             return None
 
         if component_id not in contracts:
@@ -613,7 +613,7 @@ async def integrate_all_iterative(
 
     async def _integrate_one(component_id: str) -> tuple[str, TestResults] | None:
         node = tree.nodes.get(component_id)
-        if not node or not node.children:
+        if not node or not node.children or node.implementation_status == "tested":
             return None
 
         if component_id not in contracts:

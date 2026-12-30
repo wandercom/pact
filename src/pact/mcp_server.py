@@ -259,17 +259,12 @@ class PactMCPServer:
             return {"error": "Could not load project"}
 
         try:
-            from pact.lifecycle import compute_resume_strategy, execute_resume
-            state = pm.load_state()
-            strategy = compute_resume_strategy(state, str(pm.project_dir))
-            if from_phase:
-                strategy.resume_phase = from_phase
-            execute_resume(state, strategy)
-            pm.save_state(state)
+            from pact.lifecycle import resume_project
+            strategy, _, _ = resume_project(pm, from_phase)
             return {
                 "resumed": True,
-                "phase": state.phase,
-                "status": state.status,
+                "phase": strategy.resume_phase,
+                "status": "active",
                 "completed_components": strategy.completed_components,
             }
         except ValueError as e:

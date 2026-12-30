@@ -336,3 +336,132 @@ def test_resume_sequences(tmp_path):
                 exc.add_note(f"seed={seed}, step={index}, action={action}")
                 raise
     assert time.monotonic() - start < 30
+
+
+def test_invalid_phase_preserves_checkpoint(model):
+    before = model.pm.load_state()
+    assert "error" in model.server.tool_resume("unknown")
+    assert model.pm.load_state() == before
+
+
+@pytest.mark.parametrize("missing", ["contract", "code"])
+def test_cli_rejects_incomplete_tree_checkpoint(model, missing):
+    from pact.cli import main
+
+    pm = model.pm
+    before = pm.load_state()
+    if missing == "contract":
+        before.component_tasks[0].status = "implementing"
+        pm.save_state(before)
+    path = model.contract if missing == "contract" else pm.test_code_path("a")
+    path.unlink()
+    with patch("sys.argv", ["pact", "resume", str(pm.project_dir)]):
+        with pytest.raises(SystemExit) as exc:
+            main()
+    assert exc.value.code == 1
+    assert pm.load_state() == before
+    assert "error" in model.server.tool_resume()
+
+
+def test_split_audit_checkpoint(tmp_path):
+    audit = tmp_path / "audit"
+    pm = ProjectManager(tmp_path / "code", audit_dir=audit)
+    checkpoint(pm)
+    pm.config_path.write_text(f"audit_dir: {audit}\n")
+    assert PactMCPServer(pm.project_dir).tool_resume()["resumed"]
+    assert pm.load_state().phase == "implement"
+
+
+def test_public_resume_race(model):
+    gate = Barrier(2)
+
+    def command():
+        gate.wait(timeout=5)
+        return cmd_resume(argparse.Namespace(project_dir=model.pm.project_dir, from_phase="implement"))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = pool.submit(command)
+        gate.wait(timeout=5)
+        reply = model.server.tool_resume("integrate")
+        cli_won = future.result() == 0
+    assert cli_won != bool(reply.get("resumed"))
+    assert model.pm.load_state().phase == ("implement" if cli_won else "integrate")
+    assert len([a for a in model.pm.load_audit() if a["action"] == "daemon_resume"]) == 1
+
+
+@pytest.mark.parametrize("command", [True, False])
+def test_public_resume_interruption(model, command):
+    pm = model.pm
+    before = pm.load_state()
+    audit = pm.load_audit()
+    with patch.object(ProjectManager, "_atomic_write_text", side_effect=InterruptedError):
+        if command:
+            with pytest.raises(InterruptedError):
+                cmd_resume(argparse.Namespace(project_dir=pm.project_dir, from_phase=None))
+        else:
+            assert "error" in model.server.tool_resume()
+    assert pm.load_state() == before
+    assert pm.load_audit() == audit
+    model.check(audit)
+    model.step("resume")
+
+
+@pytest.mark.parametrize("signal", ["resumed\n", None])
+def test_daemon_dispatches_committed_phase(model, signal):
+    from pact.daemon import Daemon
+
+    pm = model.pm
+
+    async def wake():
+        assert model.server.tool_resume("integrate")["resumed"]
+        return signal
+
+    async def dispatch():
+        state = pm.load_state()
+        assert (state.status, state.phase, state.pause_reason) == ("active", "integrate", "")
+        state.status = "completed"
+        pm.save_state(state)
+        return state
+
+    daemon = Daemon(pm, SimpleNamespace(run_once=dispatch))
+    with (
+        patch.object(daemon, "_wait_for_signal", wake),
+        patch("pact.daemon.send_signal", return_value=True) as send,
+    ):
+        assert asyncio.run(daemon.run()).status == "completed"
+        send.assert_called_once_with(pm.project_dir, "resumed")
+
+
+@pytest.mark.parametrize("iterative", [False, True])
+def test_mixed_integration_preserves_tested_parent(model, iterative):
+    from pact.integrator import integrate_all, integrate_all_iterative
+
+    pm = model.pm
+    tree = pm.load_tree()
+    tree.nodes["root"].children = ["a"]
+    tree.nodes["a"].children = ["b"]
+    tree.nodes["b"].parent_id = "a"
+    tree.nodes["b"].depth = 2
+    tree.nodes["b"].implementation_status = "tested"
+    tree.nodes["b"].test_results = Results(total=1, passed=1, failed=0, errors=0)
+    pm.save_tree(tree)
+    state = pm.load_state()
+    state.phase = "integrate"
+    state.component_tasks[1].status = "completed"
+    pm.save_state(state)
+    path = pm.composition_dir("a") / "glue.py"
+    path.write_text(ORIGINAL)
+    assert model.server.tool_resume()["phase"] == "integrate"
+
+    async def compose(project, cid, *args, **kwargs):
+        (project.composition_dir(cid) / "glue.py").write_text(SOURCE)
+        return Results(total=1, passed=1, failed=0, errors=0)
+
+    if iterative:
+        with patch("pact.integrator.integrate_component_iterative", compose):
+            results = asyncio.run(integrate_all_iterative(pm, pm.load_tree(), BudgetTracker()))
+    else:
+        with patch("pact.integrator.integrate_component", lambda agent, *a, **kw: compose(*a, **kw)):
+            results = asyncio.run(integrate_all(None, pm, pm.load_tree()))
+    assert list(results) == ["root"]
+    assert path.read_text() == ORIGINAL
