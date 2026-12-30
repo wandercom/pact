@@ -17,6 +17,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -73,14 +74,24 @@ def _run(
     return completed
 
 
-def _failure_message(stderr_path: Path) -> str:
-    """Return a concise subprocess failure message from persisted stderr."""
-    try:
-        lines = [line.strip() for line in stderr_path.read_text().splitlines()]
-    except OSError:
-        return ""
-    lines = [line for line in lines if line]
+def _failure_message(stderr: str) -> str:
+    """Keep the last three nonempty lines from this process."""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
     return " ".join(lines[-3:])
+
+
+def _publish_artifact(artifact: Path, content: str, target: Path) -> None:
+    """Keep the traditional output names as best-effort convenience copies."""
+    destination = artifact.parent.parent / artifact.name
+    if destination == target:
+        return
+    pending = artifact.parent / "copy"
+    try:
+        pending.write_text(content, encoding="utf-8")
+        pending.replace(destination)
+    except OSError:
+        # A conflicting directory must not obscure the reviewer's result.
+        pending.unlink(missing_ok=True)
 
 
 def _tool_env() -> dict[str, str]:
@@ -122,34 +133,58 @@ def select_advocate_provider(explicit: str = "") -> str:
     return ""
 
 
-def _advocate_report_error(artifact: Path) -> str:
-    """Return an error when Advocate failed internally or found blockers."""
-    if not artifact.exists():
-        return "advocate exited successfully but did not write a JSON report"
+def _report_integer(value: str) -> int:
+    """Bound integer conversion even when the interpreter limit is disabled."""
+    if len(value.lstrip("-")) > sys.int_info.default_max_str_digits:
+        raise ValueError("oversized integer")
+    return int(value)
+
+
+def _invalid_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _advocate_report_error(content: str, titles: list[str]) -> str:
+    """Validate the report and collect findings for the summary."""
     try:
-        data = json.loads(artifact.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
+        data = json.loads(
+            content,
+            parse_int=_report_integer,
+            parse_constant=_invalid_constant,
+        )
+    except (ValueError, RecursionError) as exc:
         return f"advocate wrote an unreadable JSON report: {exc}"
     if not isinstance(data, dict):
         return "advocate JSON report must be an object"
 
+    personas = data.get("persona_reports", [])
+    if not isinstance(personas, list):
+        return "advocate persona_reports must be a list"
     failed_personas = []
-    for report in data.get("persona_reports", []):
+    blocking = []
+    for report in [data, *personas]:
+        if not isinstance(report, dict):
+            return "advocate persona report must be an object"
         summary = str(report.get("summary", "")).strip()
         if report.get("error") or summary.lower().startswith("error:"):
             failed_personas.append(str(report.get("persona", "unknown")))
+
+        findings = report.get("findings", [])
+        if not isinstance(findings, list):
+            return "advocate findings must be a list"
+        for finding in findings:
+            if not isinstance(finding, dict):
+                return "advocate finding must be an object"
+            title = str(finding.get("title", "untitled finding"))
+            titles.append(title)
+            severity = str(finding.get("severity", "")).strip().lower()
+            if severity in {"critical", "high"}:
+                blocking.append(title)
     if failed_personas:
         return (
             f"{len(failed_personas)} Advocate persona(s) failed: "
             + ", ".join(failed_personas)
         )
-
-    blocking = []
-    for report in data.get("persona_reports", []):
-        for finding in report.get("findings", []):
-            severity = str(finding.get("severity", "")).lower()
-            if severity in {"critical", "high"}:
-                blocking.append(str(finding.get("title", "untitled finding")))
     if blocking:
         preview = ", ".join(blocking[:3])
         suffix = "..." if len(blocking) > 3 else ""
@@ -184,6 +219,8 @@ def run_reviews(
         review_dir = cwd / ".pact" / "reviews" / stamp
     review_dir.mkdir(parents=True, exist_ok=True)
 
+    run_dir = Path(tempfile.mkdtemp(dir=review_dir, prefix=""))
+
     report: dict[str, Any] = {
         "schema_version": 1,
         "target": str(target_path),
@@ -194,6 +231,7 @@ def run_reviews(
         "ok": False,
     }
     requested_statuses: list[str] = []
+    copies: dict[Path, str] = {}
 
     if run_advocate:
         advocate = shutil.which("advocate")
@@ -206,9 +244,9 @@ def run_reviews(
                 ),
             )
         else:
-            artifact = review_dir / "advocate.json"
-            stdout = review_dir / "advocate.stdout.txt"
-            stderr = review_dir / "advocate.stderr.txt"
+            artifact = run_dir / "advocate.json"
+            stdout = run_dir / "advocate.stdout.txt"
+            stderr = run_dir / "advocate.stderr.txt"
             command = [
                 advocate,
                 "review",
@@ -228,10 +266,19 @@ def run_reviews(
                     stderr_path=stderr,
                     timeout=timeout,
                 )
-                artifact_error = (
-                    _advocate_report_error(artifact)
-                    if completed.returncode == 0 else ""
-                )
+                titles: list[str] = []
+                try:
+                    content = artifact.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    artifact_error = (
+                        "advocate exited successfully but did not write a JSON report"
+                    )
+                except (OSError, UnicodeError) as exc:
+                    artifact_error = f"advocate wrote an unreadable JSON report: {exc}"
+                else:
+                    artifact_error = _advocate_report_error(content, titles)
+                    if completed.returncode == 0:
+                        copies[artifact] = content
                 passed = completed.returncode == 0 and not artifact_error
                 report["advocate"] = _result(
                     status="passed" if passed else "failed",
@@ -240,11 +287,13 @@ def run_reviews(
                     artifact=artifact,
                     stdout=stdout,
                     stderr=stderr,
-                    message=artifact_error or (
-                        _failure_message(stderr)
-                        if completed.returncode != 0 else ""
+                    message=(
+                        _failure_message(completed.stderr)
+                        if completed.returncode != 0 else artifact_error
                     ),
                 )
+                if titles:
+                    report["advocate"]["finding_titles"] = titles
             except subprocess.TimeoutExpired:
                 report["advocate"] = _result(
                     status="failed",
@@ -281,8 +330,8 @@ def run_reviews(
                 ),
             )
         else:
-            artifact = review_dir / "simulacrum.md"
-            stderr = review_dir / "simulacrum.stderr.txt"
+            artifact = run_dir / "simulacrum.md"
+            stderr = run_dir / "simulacrum.stderr.txt"
             command = [*simulacrum, "--quiet", claim]
             try:
                 completed = _run(
@@ -292,6 +341,8 @@ def run_reviews(
                     stderr_path=stderr,
                     timeout=timeout,
                 )
+                if completed.returncode == 0:
+                    copies[artifact] = completed.stdout
                 report["simulacrum"] = _result(
                     status="completed" if completed.returncode == 0 else "failed",
                     command=command,
@@ -300,7 +351,7 @@ def run_reviews(
                     stdout=artifact,
                     stderr=stderr,
                     message=(
-                        _failure_message(stderr)
+                        _failure_message(completed.stderr)
                         if completed.returncode != 0 else ""
                     ),
                 )
@@ -325,7 +376,12 @@ def run_reviews(
     report["ok"] = bool(requested_statuses) and all(
         status in {"passed", "completed"} for status in requested_statuses
     )
-    (review_dir / "review.json").write_text(json.dumps(report, indent=2))
+    for artifact, content in copies.items():
+        _publish_artifact(artifact, content, target_path)
+
+    pending = run_dir / "report"
+    pending.write_text(json.dumps(report, indent=2))
+    pending.replace(review_dir / "review.json")
     return report
 
 
@@ -342,4 +398,7 @@ def render_review_summary(report: dict[str, Any]) -> str:
         message = result.get("message", "")
         suffix = f" - {message}" if message else ""
         lines.append(f"  {name.capitalize()}: {status}{suffix}")
+        for title in result.get("finding_titles", []):
+            if result.get("returncode") or title not in message:
+                lines.append(f"    - {title}")
     return "\n".join(lines)
