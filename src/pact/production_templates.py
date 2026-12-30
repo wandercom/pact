@@ -83,6 +83,30 @@ def _hash_path(hasher: Any, root: Path, path: Path) -> None:
             hasher.update(chunk)
 
 
+def _source_files(root: Path, source: Path) -> list[Path]:
+    """Follow internal directory links once, keeping logical paths for hashing."""
+    config = ProjectManager(root).load_config()
+    pack = production_dir(root, config.production_artifact_dir)
+    outputs = {pack / REQUIRED_FILES["manifest"], pack / REPORTS_DIR / "validation.json"}
+    pending = [source]
+    visited: set[Path] = set()
+    files = []
+    while pending:
+        directory = pending.pop()
+        target = directory.resolve()
+        if root not in target.parents or target in visited:
+            continue
+        visited.add(target)
+        for child in sorted(directory.iterdir()):
+            if target / child.name in outputs:
+                continue
+            if child.is_symlink() or child.is_file():
+                files.append(child)
+            if child.is_dir():
+                pending.append(child)
+    return sorted(files)
+
+
 def compute_source_fingerprint(project_dir: str | Path) -> str:
     """Compute a stable hash for the source and Pact artifacts an attestation covers."""
 
@@ -97,10 +121,10 @@ def compute_source_fingerprint(project_dir: str | Path) -> str:
             hasher.update(f"MISSING\0{relative_path}\0".encode())
         elif not linked and path.is_file():
             _hash_path(hasher, root, path)
-        elif path.is_dir():
-            # Walk linked source directories only within the project.
-            if linked and (relative_path != "src" or root not in path.resolve().parents):
-                continue
+        elif relative_path == "src" and path.is_dir():
+            for child in _source_files(root, path):
+                _hash_path(hasher, root, child)
+        elif not linked and path.is_dir():
             for child in sorted(path.rglob("*")):
                 if child.is_symlink() or child.is_file():
                     _hash_path(hasher, root, child)

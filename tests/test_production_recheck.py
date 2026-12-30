@@ -301,6 +301,52 @@ def test_linked_source_directory_recheck(tmp_path: Path, action: str) -> None:
     assert project.check("restore")
 
 
+def test_nested_source_link_recheck(tmp_path: Path) -> None:
+    project = Project(tmp_path)
+    modules = tmp_path / "modules"
+    modules.mkdir()
+    (modules / "left.py").write_text("value = 1\n")
+    (modules / "right.py").write_text("value = 2\n")
+    package = project.src / "pkg"
+    package.symlink_to("../modules")
+    current = package / "current.py"
+    current.symlink_to("left.py")
+    project.act("stamp", 1)
+    assert project.check("repeat")
+
+    current.unlink()
+    current.symlink_to("right.py")
+    assert not project.check("switch")
+    current.unlink()
+    current.symlink_to("left.py")
+    assert project.check("restore")
+
+
+def test_linked_source_with_nested_production_pack(tmp_path: Path) -> None:
+    project = Project(tmp_path)
+    app = project.src.rename(tmp_path / "app")
+    project.src.symlink_to("app")
+    project.pack = project.pack.rename(app / "production")
+    project.manifest = project.pack / "manifest.yaml"
+    config_path = tmp_path / "pact.yaml"
+    config = yaml.safe_load(config_path.read_text())
+    config["production_artifact_dir"] = "app/production"
+    config["constrain_dir"] = "app/production"
+    _write_yaml(config_path, config)
+
+    for step in range(3):
+        project.act("stamp", step)
+        code, output = command(tmp_path, "validate")
+        report = json.loads(output)
+        assert report == json.loads((project.pack / "reports/validation.json").read_text())
+        assert code == 0 and report["passed"] is True
+        assert fingerprint(tmp_path) == project.data["source_fingerprint"]
+
+    project.act("switch", 3)
+    code, output = command(tmp_path, "validate")
+    assert code == 1 and json.loads(output)["passed"] is False
+
+
 def test_report_link_outside_project_blocks_validation(tmp_path: Path) -> None:
     root = tmp_path / "project"
     root.mkdir()
