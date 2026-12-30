@@ -14,11 +14,13 @@ from pathlib import Path
 
 import yaml
 
+from pact.component_name import canonical_component_name, component_name_cache
 from pact.schemas import ConstrainContext
 
 logger = logging.getLogger(__name__)
 
 
+@component_name_cache()
 def load_constrain_artifacts(constrain_dir: str | Path) -> ConstrainContext:
     """Load all Constrain artifacts from a directory.
 
@@ -29,6 +31,7 @@ def load_constrain_artifacts(constrain_dir: str | Path) -> ConstrainContext:
     - trust_policy.yaml: passed through to access_graph.json
     """
     d = Path(constrain_dir).resolve()
+    root = d.parent if d.name == "production" else d
     ctx = ConstrainContext()
 
     prompt_path = d / "prompt.md"
@@ -45,6 +48,14 @@ def load_constrain_artifacts(constrain_dir: str | Path) -> ConstrainContext:
         if path.exists():
             with open(path) as f:
                 data = yaml.safe_load(f) or {}
+            if attr == "component_map":
+                for component in data.get("components", []):
+                    if isinstance(component, dict) and "id" in component:
+                        component["id"] = canonical_component_name(component["id"], root)
+                for edge in data.get("edges", []):
+                    for field in ("from", "to", "source", "target"):
+                        if field in edge:
+                            edge[field] = canonical_component_name(edge[field], root)
             setattr(ctx, attr, data)
             logger.info("Loaded constrain %s", name)
 

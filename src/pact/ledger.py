@@ -12,6 +12,7 @@ from pathlib import Path
 
 import yaml
 
+from pact.component_name import canonical_component_name, component_name_cache
 from pact.schemas import ComponentContract
 
 logger = logging.getLogger(__name__)
@@ -23,7 +24,12 @@ def load_ledger_assertions(ledger_dir: str | Path, component_id: str) -> list[di
     Looks for ledger_assertions_<component_id>.yaml in the ledger directory.
     Returns list of assertion dicts.
     """
+    component_id = canonical_component_name(component_id, Path(ledger_dir))
     path = Path(ledger_dir) / f"ledger_assertions_{component_id}.yaml"
+    return _read_assertions(path, component_id)
+
+
+def _read_assertions(path: Path, component_id: str) -> list[dict]:
     if not path.exists():
         return []
 
@@ -39,7 +45,10 @@ def load_ledger_assertions(ledger_dir: str | Path, component_id: str) -> list[di
     return assertions
 
 
-def load_all_ledger_assertions(ledger_dir: str | Path) -> dict[str, list[dict]]:
+@component_name_cache()
+def load_all_ledger_assertions(
+    ledger_dir: str | Path, project_dir: Path | None = None,
+) -> dict[str, list[dict]]:
     """Load all ledger assertion files from a directory.
 
     Returns dict of {component_id: assertions}.
@@ -54,9 +63,10 @@ def load_all_ledger_assertions(ledger_dir: str | Path) -> dict[str, list[dict]]:
         stem = path.stem  # ledger_assertions_<component_id>
         cid = stem.replace("ledger_assertions_", "", 1)
         if cid:
-            assertions = load_ledger_assertions(d, cid)
+            assertions = _read_assertions(path, cid)
             if assertions:
-                result[cid] = assertions
+                key = canonical_component_name(cid, project_dir or d)
+                result.setdefault(key, []).extend(assertions)
 
     return result
 

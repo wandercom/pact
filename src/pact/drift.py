@@ -21,6 +21,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from pact.component_name import canonical_component_name, component_name_cache
+
 logger = logging.getLogger(__name__)
 
 
@@ -36,6 +38,7 @@ class ArtifactBaseline(BaseModel):
     @classmethod
     def from_component(cls, component_id: str, project_dir: Path) -> "ArtifactBaseline":
         """Capture current hashes for a component's artifacts."""
+        component_id = canonical_component_name(component_id, project_dir)
         # Visible deliverables
         contract_hash = _hash_file(project_dir / "contracts" / component_id / "interface.json")
         test_hash = _hash_file(project_dir / "tests" / component_id / "contract_test.py")
@@ -86,9 +89,8 @@ def capture_baseline(component_id: str, project_dir: Path, test_passed: bool = T
     baseline.test_passed = test_passed
     
     baselines_dir = project_dir / ".pact" / "baselines"
-    baselines_dir.mkdir(parents=True, exist_ok=True)
-    
-    path = baselines_dir / f"{component_id}.json"
+    path = baselines_dir / f"{baseline.component_id}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(baseline.model_dump_json(indent=2))
     
     return baseline
@@ -96,13 +98,33 @@ def capture_baseline(component_id: str, project_dir: Path, test_passed: bool = T
 
 def load_baseline(component_id: str, project_dir: Path) -> ArtifactBaseline | None:
     """Load a saved baseline. Returns None if not found."""
-    path = project_dir / ".pact" / "baselines" / f"{component_id}.json"
-    if not path.exists():
-        return None
+    component_id = canonical_component_name(component_id, project_dir)
+    return _read_baselines(project_dir).get(component_id)
+
+
+@component_name_cache()
+def _read_baselines(project_dir: Path) -> dict[str, ArtifactBaseline]:
+    directory = project_dir / ".pact" / "baselines"
+    baselines = {}
+    for path in sorted(directory.rglob("*.json")):
+        baseline = _read_baseline(path, project_dir)
+        if baseline is None:
+            continue
+        cid = baseline.component_id
+        # Legacy trailing slashes produced <id>/.json alongside <id>.json.
+        current = directory / f"{cid}.json"
+        if cid not in baselines or (current.exists() and path.samefile(current)):
+            baselines[cid] = baseline
+    return baselines
+
+
+def _read_baseline(path: Path, project_dir: Path) -> ArtifactBaseline | None:
     try:
-        return ArtifactBaseline.model_validate_json(path.read_text())
-    except Exception:
+        baseline = ArtifactBaseline.model_validate_json(path.read_text())
+    except (OSError, ValueError):
         return None
+    baseline.component_id = canonical_component_name(baseline.component_id, project_dir)
+    return baseline
 
 
 def detect_drift(
@@ -238,6 +260,20 @@ def check_staleness(
 # ── Diff-Based Test Selection ────────────────────────────────────────
 
 
+def _contract_components(contracts_dir: Path) -> dict[str, Path]:
+    """Index nested interfaces while retaining top-level components without one."""
+    components = {}
+    if contracts_dir.exists():
+        for directory in contracts_dir.iterdir():
+            if directory.is_dir():
+                interfaces = [path.parent for path in directory.rglob("interface.json")]
+                for folder in interfaces or [directory]:
+                    name = folder.relative_to(contracts_dir).as_posix()
+                    components[canonical_component_name(name, contracts_dir.parent)] = folder
+    return components
+
+
+@component_name_cache()
 def detect_changed_components(project_dir: Path) -> list[str]:
     """Detect which components have changed since their last baseline.
 
@@ -247,34 +283,18 @@ def detect_changed_components(project_dir: Path) -> list[str]:
 
     Components with no saved baseline are always included (first run).
     """
-    baselines_dir = project_dir / ".pact" / "baselines"
-    if not baselines_dir.exists():
-        # No baselines yet — return all components from contracts/
-        contracts_dir = project_dir / "contracts"
-        if contracts_dir.exists():
-            return sorted(
-                d.name for d in contracts_dir.iterdir() if d.is_dir()
-            )
-        return []
-
+    baselines = _read_baselines(project_dir)
+    components = _contract_components(project_dir / "contracts")
     changed = []
-    # Check all components that have baselines
-    for baseline_path in baselines_dir.glob("*.json"):
-        try:
-            baseline = ArtifactBaseline.model_validate_json(baseline_path.read_text())
-        except Exception:
-            continue
+    for baseline in baselines.values():
         drifts = detect_drift(baseline, project_dir)
         if drifts:
             changed.append(baseline.component_id)
 
     # Also include components WITHOUT baselines (new or never verified)
-    contracts_dir = project_dir / "contracts"
-    if contracts_dir.exists():
-        for d in contracts_dir.iterdir():
-            if d.is_dir() and d.name not in changed:
-                if not (baselines_dir / f"{d.name}.json").exists():
-                    changed.append(d.name)
+    for cid in components:
+        if cid not in baselines:
+            changed.append(cid)
 
     return sorted(changed)
 
@@ -318,6 +338,7 @@ def select_affected_tests(
     return sorted(affected)
 
 
+@component_name_cache()
 def build_dependency_graph_from_contracts(
     contracts_dir: Path,
 ) -> dict[str, list[str]]:
@@ -329,20 +350,19 @@ def build_dependency_graph_from_contracts(
         Dict mapping component_id -> list of dependency component_ids.
     """
     graph: dict[str, list[str]] = {}
-    if not contracts_dir.exists():
-        return graph
 
-    for comp_dir in contracts_dir.iterdir():
-        if not comp_dir.is_dir():
-            continue
+    for cid, comp_dir in _contract_components(contracts_dir).items():
         interface_path = comp_dir / "interface.json"
         if not interface_path.exists():
-            graph[comp_dir.name] = []
+            graph[cid] = []
             continue
         try:
             data = json.loads(interface_path.read_text())
-            graph[comp_dir.name] = data.get("dependencies", [])
+            graph[cid] = [
+                canonical_component_name(dep, contracts_dir.parent)
+                for dep in data.get("dependencies", [])
+            ]
         except (json.JSONDecodeError, KeyError):
-            graph[comp_dir.name] = []
+            graph[cid] = []
 
     return graph
