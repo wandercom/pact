@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.4.2 - 2026-12-27
+
+- Read-only `pact spec show` now reports invalid UTF-8 as a concise input
+  diagnostic rather than an unhandled traceback. Valid JSON/YAML output and
+  the shared build-spec loader, apply path and runtime behavior are unchanged.
+
+## v1.4.1 - 2026-12-27
+
+- Add read-only `pact status <project-dir> --json` for recorded local status,
+  with omitted observations represented as unknown and malformed artifact
+  diagnostics sanitized. PID metadata is validated without process probes.
+  Test observation presence and failure diagnostics survive tree save and
+  reload. No new runtime, provider or approval behavior is introduced.
+
+## v1.4.0 - 2026-12-26
+
+- Add `pact constrain inspect <bundle-dir> [--json]` for an offline shape check of
+  the known Constrain inputs before a Pact run. Missing optional files, malformed
+  YAML and component IDs are reported without exposing artifact content. This is
+  an advisory local diagnostic, not a contract, trust, or production gate.
+
 ## v1.3.0 - 2026-10-14
 
 ### Added

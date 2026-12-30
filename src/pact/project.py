@@ -603,12 +603,44 @@ class ProjectManager:
 
     def save_tree(self, tree: DecompositionTree) -> None:
         self._decomp_dir.mkdir(parents=True, exist_ok=True)
-        self.tree_path.write_text(tree.model_dump_json(indent=2))
+        document = tree.model_dump(mode="json")
+        for component_id, node in tree.nodes.items():
+            results = node.test_results
+            if results is not None:
+                # Keep the owner's actual supplied result fields, rather than
+                # serializing model defaults as measurements. The marker also
+                # distinguishes a complete explicit observation from the old
+                # fully expanded shape, even when every counter is zero.
+                observation_fields = {"total", "passed", "failed", "errors", "timestamp"}
+                absent = observation_fields - results.model_fields_set
+                recorded = results.model_dump(mode="json", exclude=absent)
+                recorded["_pact_observation_fields_preserved"] = True
+                document["nodes"][component_id]["test_results"] = recorded
+        self.tree_path.write_text(json.dumps(document, indent=2, ensure_ascii=False))
 
     def load_tree(self) -> DecompositionTree | None:
         if not self.tree_path.exists():
             return None
-        return DecompositionTree.model_validate_json(self.tree_path.read_text())
+        raw = self.tree_path.read_text()
+        tree = DecompositionTree.model_validate_json(raw)
+        document = json.loads(raw)
+        for component_id, node in tree.nodes.items():
+            results = node.test_results
+            if results is None:
+                continue
+            recorded = document["nodes"][component_id]["test_results"]
+            if recorded.get("_pact_observation_fields_preserved") is True:
+                continue
+            # Older saves filled every field. A timestamp cannot prove which
+            # counters were supplied. Retain nonzero values, but remove zero
+            # counters from presence metadata (not from runtime model values),
+            # so reading and saving that legacy tree cannot manufacture proof.
+            if results.model_fields_set == set(type(results).model_fields):
+                results.model_fields_set.difference_update(
+                    field for field in ("total", "passed", "failed", "errors")
+                    if getattr(results, field) == 0
+                )
+        return tree
 
     def save_interview(self, result: InterviewResult) -> None:
         self._decomp_dir.mkdir(parents=True, exist_ok=True)

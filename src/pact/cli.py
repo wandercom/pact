@@ -4,6 +4,7 @@ Commands:
   pact init <project-dir>              Scaffold a new project
   pact spec apply <project-dir> <file> Apply an AI-authored build spec
   pact status <project-dir> [comp]     Show project or component status
+  pact constrain inspect <bundle-dir>   Inspect local Constrain artifact shapes
   pact run <project-dir>               Run the pipeline (single burst or poll loop)
   pact daemon <project-dir>            Run event-driven daemon (FIFO-based, zero-delay)
   pact stop <project-dir>              Gracefully stop a running daemon
@@ -50,6 +51,7 @@ from pact.config import load_global_config, load_project_config
 from pact.languages import TARGETS
 from pact.lifecycle import format_run_summary, resume_completed_plan
 from pact.project import ProjectManager
+from pact.schemas import TestResults
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +111,14 @@ def main() -> None:
     p_status = subparsers.add_parser("status", help="Show project or component status")
     p_status.add_argument("project_dir", help="Project directory path")
     p_status.add_argument("component_id", nargs="?", default=None, help="Optional component ID for detailed view")
+    p_status.add_argument("--json", action="store_true", dest="json_output", help="Output project-level recorded status as JSON")
+
+    # constrain (offline diagnostic only)
+    p_constrain = subparsers.add_parser("constrain", help="Inspect local Constrain artifacts")
+    constrain_sub = p_constrain.add_subparsers(dest="constrain_command", required=True)
+    p_inspect = constrain_sub.add_parser("inspect", help="Report artifact shapes without running Pact")
+    p_inspect.add_argument("bundle_dir", help="Local Constrain output directory")
+    p_inspect.add_argument("--json", action="store_true", dest="json_output", help="Output JSON")
 
     # run (legacy poll-based)
     p_run = subparsers.add_parser("run", help="Run the pipeline (poll-based)")
@@ -530,6 +540,8 @@ def main() -> None:
         cmd_init(args)
     elif args.command == "status":
         cmd_status(args)
+    elif args.command == "constrain":
+        sys.exit(cmd_constrain(args))
     elif args.command == "run":
         asyncio.run(cmd_run(args))
     elif args.command == "daemon":
@@ -622,6 +634,29 @@ def main() -> None:
         sys.exit(cmd_agent(args))
     elif args.command == "sentinel":
         cmd_sentinel(args)
+
+
+def cmd_constrain(args: argparse.Namespace) -> int:
+    """Inspect explicitly supplied artifacts; never start a Pact run."""
+    from pact.constrain import inspect_constrain_artifacts
+
+    report = inspect_constrain_artifacts(args.bundle_dir)
+    if args.json_output:
+        print(json.dumps(report, indent=2))
+    else:
+        print("Constrain artifact shape inspection (not a readiness or trust gate)")
+        for name, item in report["files"].items():
+            status = item["status"]
+            suffix = " (optional)" if status == "missing" else ""
+            if "reason" in item:
+                suffix += ": " + item["reason"]
+            if "component_count" in item:
+                suffix += f" ({item['component_count']} components)"
+            print(f"  {name}: {status}{suffix}")
+        for error in report["errors"]:
+            print(f"  Error: {error}")
+        print("Shape check: " + ("passed" if report["shape_valid"] else "failed"))
+    return 0 if report["shape_valid"] else 1
 
 
 def cmd_agent(args: argparse.Namespace) -> int:
@@ -883,6 +918,8 @@ def cmd_spec(args: argparse.Namespace) -> None:
     if subcommand == "show":
         try:
             spec = load_build_spec(args.spec_file)
+        except UnicodeDecodeError:
+            raise SystemExit(f"Unable to read build spec {args.spec_file}: expected UTF-8 text.") from None
         except BuildSpecError as exc:
             raise SystemExit(str(exc)) from exc
         if getattr(args, "json_output", False):
@@ -896,9 +933,15 @@ def cmd_spec(args: argparse.Namespace) -> None:
 
 def cmd_status(args: argparse.Namespace) -> None:
     """Show project status, or detailed component status if component_id given."""
-    from pact.daemon import check_daemon_health
-
     project = ProjectManager(args.project_dir)
+
+    if getattr(args, "json_output", False):
+        if args.component_id:
+            raise SystemExit("--json is project-level; use pact components --json for component rows.")
+        print(json.dumps(_project_status_snapshot(project, _recorded_daemon_metadata(args.project_dir)), indent=2))
+        return
+
+    from pact.daemon import check_daemon_health
 
     # If component_id given, show detailed component view
     if args.component_id:
@@ -959,6 +1002,115 @@ def cmd_status(args: argparse.Namespace) -> None:
         print(f"\nAudit trail: {len(audit)} entries")
         for entry in audit[-5:]:
             print(f"  {entry.get('timestamp', '')[:19]} {entry.get('action', '')} — {entry.get('detail', '')}")
+
+
+def _recorded_test_results(results: TestResults | None) -> dict | None:
+    """Only serialized observation fields count as recorded evidence."""
+    if results is None:
+        return None
+    fields = ("total", "passed", "failed", "errors", "timestamp")
+    present = results.model_fields_set.intersection(fields)
+    # ProjectManager.load_tree removes ambiguous legacy zero counter presence;
+    # a timestamp is never evidence of how many tests were observed.
+    if not results.timestamp.strip():
+        present.discard("timestamp")
+    if not present:
+        return None
+    return {
+        **{field: getattr(results, field) if field in present else None for field in fields[:-1]},
+        "timestamp": (results.timestamp or None) if "timestamp" in present else None,
+    }
+
+
+def _recorded_daemon_metadata(project_dir: str | Path) -> dict:
+    """Check only recorded PID and FIFO metadata, never a process or process group."""
+    import stat
+
+    pact_dir = Path(project_dir) / ".pact"
+    pid_path = pact_dir / "daemon.pid"
+    fifo_path = pact_dir / "dispatch"
+    valid = None
+    try:
+        if pid_path.is_symlink():
+            valid = False
+        elif pid_path.exists():
+            valid = False
+            if pid_path.is_file():
+                with pid_path.open("rb") as stream:
+                    raw = stream.read(65)
+                digits = raw.strip()
+                if len(raw) <= 64 and digits.isdigit():
+                    valid = 0 < int(digits) <= 2**31 - 1
+    except OSError:
+        valid = False
+    try:
+        fifo_exists = stat.S_ISFIFO(fifo_path.stat().st_mode)
+    except FileNotFoundError:
+        fifo_exists = False
+    except OSError:
+        fifo_exists = None
+    return {
+        "alive": False if valid is None else None,
+        "pid_valid": valid,
+        "fifo_exists": fifo_exists,
+    }
+
+
+def _project_status_snapshot(project: ProjectManager, health: dict) -> dict:
+    """Read persisted project status, not certification or worker identity."""
+    try:
+        state = project.load_state() if project.has_state() else None
+    except (OSError, ValueError, TypeError, KeyError):
+        raise SystemExit("pact status: run state artifact unavailable") from None
+    try:
+        interview = project.load_interview()
+    except (OSError, ValueError, TypeError, KeyError):
+        raise SystemExit("pact status: interview artifact unavailable") from None
+    try:
+        tree = project.load_tree()
+    except (OSError, ValueError, TypeError, KeyError):
+        raise SystemExit("pact status: decomposition artifact unavailable") from None
+    return {
+        "schema": "pact-status/1",
+        "basis": "local-recorded-state",
+        "daemon": {
+            "recorded_pid_alive": health["alive"],
+            "recorded_pid_valid": health["pid_valid"],
+            "fifo_exists": health["fifo_exists"],
+            "worker_identity_verified": False,
+        },
+        "run": None if state is None else {
+            "id": state.id,
+            "status": state.status if "status" in state.model_fields_set else None,
+            "phase": state.phase if "phase" in state.model_fields_set else None,
+            "created_at": state.created_at or None,
+            "last_check_in": state.last_check_in or None,
+            "completed_at": state.completed_at or None,
+            "pause_reason_recorded": bool(state.pause_reason),
+            "component_tasks": [
+                {"id": task.component_id,
+                 "status": task.status if "status" in task.model_fields_set else None,
+                 "attempts": task.attempts if "attempts" in task.model_fields_set else None,
+                 "last_error_recorded": bool(task.last_error)}
+                for task in state.component_tasks
+            ],
+        },
+        "interview": None if interview is None else {
+            "questions": len(interview.questions),
+            "answered": sum(question in interview.user_answers for question in interview.questions),
+            "approved": interview.approved if "approved" in interview.model_fields_set else None,
+        },
+        "decomposition": None if tree is None else {
+            "components": [
+                {
+                    "id": node.component_id,
+                    "status": node.implementation_status if "implementation_status" in node.model_fields_set else None,
+                    "test_results": _recorded_test_results(node.test_results),
+                }
+                for node in tree.nodes.values()
+            ],
+        },
+    }
 
 
 def _show_component_detail(project: ProjectManager, component_id: str) -> None:
@@ -1185,6 +1337,8 @@ async def cmd_run(args: argparse.Namespace) -> None:
     if state.status in ("failed", "budget_exceeded") or paused_on_failure:
         raise SystemExit(1)
     _kindex_publish_project(args.project_dir)
+    if state.status == "failed":
+        sys.exit(1)
 
 
 async def cmd_daemon(args: argparse.Namespace) -> None:
