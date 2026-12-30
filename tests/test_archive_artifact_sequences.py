@@ -81,7 +81,10 @@ def test_artifact_sequence(tmp_path, seed):
     expected = {}
     stale = [Path(".pact") / name for name in ("dispatch", "daemon.pid", "shutdown")]
     attempts = [Path(".pact/implementations") / cid / "attempts" for cid in ("a", "b")]
-    for name in (".hidden", "dispatch", ".pact/implementations/a/keep", ".pact/keep"):
+    for name in (
+        ".hidden", "dispatch", ".pact/implementations/a/keep", ".pact/keep",
+        ".pact/notes/attempts/keep",
+    ):
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"keep")
@@ -295,6 +298,26 @@ def test_load_during_failed_archive_cleanup(tmp_path):
                 assert load_archived_artifacts(base) == {"task.md": body}
         finally:
             resume.set()
+
+
+def test_load_explicit_slug_during_failed_claim_removal(tmp_path):
+    base = tmp_path / ".pact/archive"
+    claim = base / "shared-2"
+    claim.mkdir(parents=True)
+    body = "# Shared\nBody A\n"
+    (tmp_path / "task.md").write_text(body)
+    archive_artifacts(tmp_path, ["task.md"], base)
+    iterdir = Path.iterdir
+
+    def remove_before_enumeration(path):
+        if path == claim:
+            path.rmdir()
+        return iterdir(path)
+
+    with patch.object(Path, "iterdir", remove_before_enumeration):
+        assert load_archived_artifacts(base, "shared-2") == {}
+        assert not claim.exists()
+        assert load_archived_artifacts(base, "shared") == {"task.md": body}
 
 
 def test_load_completed_suffix(tmp_path):

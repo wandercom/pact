@@ -226,8 +226,14 @@ def load_archived_artifacts(archive_base: Path, slug: str | None = None) -> dict
             return {}
         subdir = sessions[0]["path"]
 
+    try:
+        entries = list(subdir.iterdir())
+    except FileNotFoundError:
+        # A failed writer can remove its empty claim after the directory check.
+        return {}
+
     artifacts = {}
-    for f in subdir.iterdir():
+    for f in entries:
         if f.is_file():
             try:
                 artifacts[f.name] = f.read_text(encoding="utf-8")
