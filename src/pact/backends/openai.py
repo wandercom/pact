@@ -296,10 +296,21 @@ def _prepare_strict_schema(schema: dict) -> None:
                 _prepare_strict_schema(variant)
 
 
-def _allows_null(schema: dict) -> bool:
+def _allows_null(schema: dict | bool) -> bool:
     """Check whether a union variant accepts null, including nested variants."""
-    if not schema:
-        # An empty schema matches every value, including null in a oneOf.
+    if isinstance(schema, bool):
+        return schema
+    # Annotations alone impose no constraints, just like an empty schema.
+    if schema.keys() <= {
+        "title",
+        "description",
+        "examples",
+        "default",
+        "deprecated",
+        "readOnly",
+        "writeOnly",
+        "$comment",
+    }:
         return True
     value_type = schema.get("type")
     if isinstance(value_type, list):
@@ -312,7 +323,7 @@ def _allows_null(schema: dict) -> bool:
 
     for key in ("anyOf", "oneOf"):
         if key in schema:
-            matches = sum(_allows_null(v) for v in schema[key] if isinstance(v, dict))
+            matches = sum(_allows_null(v) for v in schema[key] if isinstance(v, (dict, bool)))
             if not matches or (key == "oneOf" and matches != 1):
                 return False
     return any(key in schema for key in ("type", "const", "enum", "anyOf", "oneOf"))

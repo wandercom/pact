@@ -82,7 +82,19 @@ class TestStructuredRequests:
         assert schema["required"] == ["x"]
         return result, schema["properties"]["x"]
 
-    @pytest.mark.parametrize("branch, needs_null", [({}, True), ({"type": "integer"}, False)])
+    @pytest.mark.parametrize(
+        "branch, needs_null",
+        [
+            ({}, True),
+            ({"type": "integer"}, False),
+            ({"title": "Other"}, True),
+            ({"title": "Other", "type": "integer"}, False),
+            ({"description": "Other"}, True),
+            ({"examples": [7]}, True),
+            (True, True),
+            (False, False),
+        ],
+    )
     def test_defaulted_nested_one_of_accepts_null_once(self, branch, needs_null):
         class NestedChoice(BaseModel):
             x: str | int = Field(
@@ -100,7 +112,7 @@ class TestStructuredRequests:
         assert result == (NestedChoice(x="a"), 31, 7)
         expected = NestedChoice.model_json_schema()["properties"]["x"]
         expected.pop("default")
-        # With {}, both oneOf branches match null, so the outer union needs its own null.
+        # If both oneOf branches match null, the outer union needs its own null.
         if needs_null:
             expected["anyOf"].append({"type": "null"})
         assert prop == expected
