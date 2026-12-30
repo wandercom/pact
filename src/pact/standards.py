@@ -54,7 +54,13 @@ def _summary_type(type_ref: str) -> str:
     ref = type_ref.strip()
     if "[" in ref:
         try:
-            return ast.unparse(ast.parse(ref, mode="eval"))
+            tree = ast.parse(ref, mode="eval")
+            # Python normalizes identifiers, but contract names use exact spelling.
+            if not ref.isascii():
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Name):
+                        node.id = ast.get_source_segment(ref, node) or node.id
+            return ast.unparse(tree)
         except (SyntaxError, ValueError, RecursionError):
             # Contracts can also contain non-Python type references.
             pass

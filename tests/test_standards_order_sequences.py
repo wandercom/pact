@@ -11,6 +11,7 @@ from threading import Barrier
 import pytest
 from pydantic import ValidationError
 
+from pact.contracts import validate_type_references
 from pact.interface_stub import render_stub
 from pact.project import ProjectManager
 from pact.schemas import ComponentContract, FieldSpec, TypeSpec
@@ -159,6 +160,28 @@ def test_generic_tile_reversal(tmp_project: ProjectManager, west_type: str):
     assert briefs[0] == briefs[1]
     assert f"- `Cell`: {summary}" in briefs[0].splitlines()
     assert west.types[0].fields[1].type_ref == west_type
+
+
+@pytest.mark.parametrize("name", ["ℝ", "R"])
+def test_generic_reference_spelling(name: str):
+    contracts = {key: _make_contract(key) for key in _ORDERS}
+    for key, contract in contracts.items():
+        tile = contract.types[0].fields[_ORDERS[key].index("tile")]
+        tile.type_ref = f"list[{name}]"
+        contract.types.append(
+            TypeSpec(name=name, kind="struct", fields=[FieldSpec(name="value", type_ref="float")])
+        )
+        assert validate_type_references(contract) == []
+
+    summary = f"struct(depth: int, tile: list[{name}])"
+    for order in (contracts, dict(reversed(contracts.items()))):
+        standards = collect_standards(order)
+        assert standards.shared_types == {"Cell": summary, name: "struct(value: float)"}
+        assert f"- `Cell`: {summary}" in render_standards_brief(standards).splitlines()
+        for contract in order.values():
+            stub = render_stub(contract)
+            assert f"class {name}:" in stub
+            assert f"tile: list[{name}]" in stub
 
 
 @pytest.mark.parametrize("second_type", ["str", " str"])
