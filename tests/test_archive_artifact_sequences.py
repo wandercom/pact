@@ -7,7 +7,7 @@ from hashlib import sha256
 from io import StringIO
 from pathlib import Path
 from random import Random
-from threading import Barrier, local
+from threading import Barrier, Event, local
 from unittest.mock import patch
 
 from pact.archive import archive_artifacts, list_archived_sessions, load_archived_artifacts
@@ -188,3 +188,74 @@ def test_concurrent_same_heading(tmp_path):
         dest.parent: {"task.md": body}
         for dest, body in zip(destinations, originals.values(), strict=True)
     })
+
+
+def test_partial_archive_preserves_moved_file(tmp_path):
+    base = tmp_path / ".pact/archive"
+    body = b"# Shared\nBody A\n"
+    (tmp_path / "task.md").write_bytes(body)
+    try:
+        archive_artifacts(tmp_path, ["task.md", "task.md"], base)
+    except FileNotFoundError:
+        pass
+    else:
+        raise AssertionError("The second move should fail")
+    _check_sessions(base, {base / "shared": {"task.md": body}})
+
+
+def test_concurrent_same_source(tmp_path):
+    base = tmp_path / ".pact/archive"
+    source = tmp_path / "task.md"
+    body = "# Shared\nBody A\n"
+    source.write_text(body)
+    args = (tmp_path, ["task.md"], base, ["task.md", "pact.yaml"])
+    barrier = Barrier(2, timeout=5)
+    finished = Event()
+    worker = local()
+    mkdir = Path.mkdir
+
+    def synchronized_mkdir(path, *args, **kwargs):
+        if path == base / "shared":
+            barrier.wait()
+            if getattr(worker, "second", False):
+                assert finished.wait(timeout=5)
+        return mkdir(path, *args, **kwargs)
+
+    def second_writer():
+        worker.second = True
+        return archive_artifacts(*args)
+
+    with patch.object(Path, "mkdir", synchronized_mkdir), ThreadPoolExecutor(1) as pool:
+        second = pool.submit(second_writer)
+        try:
+            session, moves = archive_artifacts(*args)
+        finally:
+            finished.set()
+        assert isinstance(second.exception(), FileNotFoundError)
+
+    assert session == base / "shared"
+    assert moves == [(source, session / "task.md")]
+    assert archive_artifacts(*args) == (None, [])
+    _check_sessions(base, {session: {"task.md": body.encode()}})
+    assert load_archived_artifacts(base) == {"task.md": body}
+
+
+def test_archive_after_parent_cleanup(tmp_path):
+    base = tmp_path / ".pact/archive"
+    body = b"# Shared\nBody A\n"
+    (tmp_path / "task.md").write_bytes(body)
+    mkdir = Path.mkdir
+
+    cleaned = False
+
+    def cleanup_before_claim(path, *args, **kwargs):
+        nonlocal cleaned
+        if path == base / "shared" and not cleaned:
+            base.rmdir()
+            cleaned = True
+        return mkdir(path, *args, **kwargs)
+
+    with patch.object(Path, "mkdir", cleanup_before_claim):
+        archive_artifacts(tmp_path, ["task.md"], base)
+    assert cleaned
+    _check_sessions(base, {base / "shared": {"task.md": body}})

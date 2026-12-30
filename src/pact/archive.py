@@ -20,6 +20,7 @@ suffixes handle collisions.
 from __future__ import annotations
 
 import re
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -108,7 +109,7 @@ def _unique_dir(parent: Path, slug: str) -> Path:
     suffix = 2
     while True:
         try:
-            candidate.mkdir()
+            candidate.mkdir(parents=True)
             return candidate
         except FileExistsError:
             candidate = parent / f"{slug}-{suffix}"
@@ -163,7 +164,14 @@ def archive_artifacts(
     archived: list[tuple[Path, Path]] = []
     for path in existing:
         dest = subdir / path.name
-        path.rename(dest)
+        try:
+            path.rename(dest)
+        except OSError:
+            # Don't let an empty claim hide the latest successful session.
+            if not archived:
+                with suppress(OSError):
+                    subdir.rmdir()
+            raise
         archived.append((path, dest))
 
     return subdir, archived
