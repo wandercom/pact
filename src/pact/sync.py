@@ -44,6 +44,8 @@ def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
             if f.name in {
                 "contract_test.py", "contract_test.test.ts", "contract_test.rs",
                 "contract_test_suite.json",
+                # Alternate names written by the test generation pipeline.
+                "contract_test.ts", "test_suite.json",
             }
             and not f.is_symlink() and f.is_file()
         ]

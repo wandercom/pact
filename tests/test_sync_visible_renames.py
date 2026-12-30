@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+import asyncio
 import random
 import shutil
 import time
@@ -12,9 +14,12 @@ from unittest.mock import patch
 
 import pytest
 
+from pact.cli import cmd_sync
 from pact.project import ProjectManager
 from pact.schemas import ContractTestSuite
+from pact.schemas_testgen import CodebaseAnalysis, TestGenPlan
 from pact.sync import sync_visible_tests
+from pact.test_gen import _write_output
 
 
 ODDS = {
@@ -98,6 +103,38 @@ def test_source_only_rename(tmp_path: Path, language: str, filename: str, data: 
 
     assert sync_visible_tests(project) == {"two": "synced"}
     assert (project.project_dir / "tests" / "two" / filename).read_bytes() == data
+
+
+@pytest.mark.parametrize("generated", [False, True], ids=["standard", "test-gen"])
+def test_cmd_sync_after_typescript_rename(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], generated: bool,
+):
+    audit = tmp_path / ".pact" / "test-gen"
+    project = ProjectManager(tmp_path, audit_dir=audit)
+    project.init()
+    project.config_path.write_text(f"audit_dir: {audit}\nlanguage: typescript\n")
+    suite = ContractTestSuite(
+        component_id="one",
+        contract_version=1,
+        test_language="typescript",
+        generated_code='test("ok", () => expect(1).toBe(1));\n',
+    )
+    if generated:
+        analysis = CodebaseAnalysis(root_path=str(tmp_path), language="typescript")
+        _write_output(audit, analysis, TestGenPlan(), analysis.security, {}, {"one": suite})
+    else:
+        project.save_test_suite(suite)
+
+    source = audit / "tests" / "two"
+    (audit / "tests" / "one").rename(source)
+    expected = _snapshot(source)
+    for _ in range(2):
+        asyncio.run(cmd_sync(argparse.Namespace(project_dir=str(tmp_path))))
+        output = capsys.readouterr().out
+        assert "two: synced" in output
+        assert "Synced 1 component(s)" in output
+        assert _snapshot(tmp_path / "tests" / "two") == expected
+        assert _snapshot(source) == expected
 
 
 @pytest.mark.parametrize("cid", ["one", "goodhart"])
