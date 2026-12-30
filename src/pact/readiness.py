@@ -293,10 +293,11 @@ def load_build_spec(path: str | Path) -> BuildSpec:
         if suffix == ".json":
             data = json.loads(text)
         elif text.lstrip().startswith("{"):
-            # build_spec.yaml may contain verbatim JSON. Preserve JSON escapes
-            # and exponent numbers while still accepting YAML flow mappings.
+            # Prefer valid tracked JSON, but a YAML text field like task: 1e3
+            # can parse as a JSON number and fail string validation.
             try:
                 data = json.loads(text, parse_constant=_reject_json_constant)
+                return BuildSpec.model_validate(data)
             except ValueError:
                 data = yaml.safe_load(text) or {}
         else:

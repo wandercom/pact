@@ -193,6 +193,17 @@ def test_flow_yaml_task_remains_text(project: ProjectManager, value: str) -> Non
     step(project, "reapply", DEFAULT | {"task": value}, snapshot(directory))
 
 
+@pytest.mark.parametrize("text", ['{"task": 1e3}', '{"task": "1e3"}'])
+def test_tracked_exponent_task(project: ProjectManager, text: str) -> None:
+    directory = project.project_dir
+    tracked = directory / "build_spec.yaml"
+    tracked.write_text(text, encoding="utf-8")
+    assert show(tracked)["task"] == "1e3"
+    apply(directory, tracked, "reapply")
+    assert (directory / "task.md").read_text(encoding="utf-8") == "1e3"
+    assert tracked.read_bytes() == text.encode()
+
+
 def test_reapply_preserves_crlf(project: ProjectManager) -> None:
     directory = project.project_dir
     tracked = step(project, "crlf", DEFAULT, snapshot(directory))
