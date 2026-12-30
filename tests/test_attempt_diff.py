@@ -318,6 +318,33 @@ def test_diff_saved_directory_access(tmp_path: Path, readable: bool):
                 compare(tmp_path)
 
 
+@pytest.mark.parametrize("remove", [False, True], ids=["kept", "removed"])
+def test_diff_empty_directory_during_walk(tmp_path: Path, remove: bool):
+    model = Model(tmp_path)
+    current = model.project.impl_src_dir(COMPONENT)
+    saved = model.project.attempt_src_dir(COMPONENT, "abcd1234")
+    (current / "a.py").write_text("new\n")
+    (saved / "a.py").write_text("old\n")
+    lib = saved / "lib"
+    lib.mkdir()
+    (lib / "b.py").write_text("deleted\n")
+    (lib / "b.py").unlink()
+    scandir = os.scandir
+
+    def scan(path):
+        if remove and not isinstance(path, int) and Path(path) == lib:
+            pool.submit(lib.rmdir).result()
+        return scandir(path)
+
+    with ThreadPoolExecutor(max_workers=1) as pool, patch("os.scandir", scan):
+        output = compare(tmp_path)
+    assert lib.exists() == (not remove)
+    assert output == expected(
+        {"current": {"a.py": "new\n"}, "abcd1234": {"a.py": "old\n"}},
+        {"abcd1234": {}},
+    )
+
+
 def test_archive_linked_directory(tmp_path: Path):
     model = Model(tmp_path)
     shared = tmp_path / "shared"

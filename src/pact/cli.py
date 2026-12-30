@@ -2396,15 +2396,17 @@ def cmd_diff(args: argparse.Namespace) -> None:
     attempts = project.list_attempts(component_id)
     main_src = project.impl_src_dir(component_id)
 
-    def raise_scan_error(error: OSError) -> None:
-        raise error
+    def handle_scan_error(error: OSError) -> None:
+        # A directory can disappear after its parent was listed.
+        if not isinstance(error, FileNotFoundError):
+            raise error
 
     def collect_files(src: Path) -> dict[Path, Path]:
         if not src.is_dir():
             return {}
         return {
             path.relative_to(src): path
-            for directory, _, names in src.walk(on_error=raise_scan_error)
+            for directory, _, names in src.walk(on_error=handle_scan_error)
             for name in names
             if (path := directory / name).is_file()
         }
