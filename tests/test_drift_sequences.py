@@ -202,6 +202,28 @@ class DriftSequences(unittest.TestCase):
             capture_baseline("./meter", root)
             self.assertEqual(selection(root), ([], []))
 
+    def test_relative_component_dependency(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            display = artifacts(root, "display")["contract"]
+            display.parent.mkdir(parents=True)
+            display.write_text('{"component_id":"display","dependencies":["./meter"]}')
+            reading = artifacts(root, "meter")["implementation"]
+            reading.parent.mkdir(parents=True)
+            reading.write_text("reading = 0\n")
+            capture_baseline("./meter", root)
+            capture_baseline("display", root)
+            self.assertEqual(selection(root), ([], []))
+
+            reading.write_text("reading = 1\n")
+            self.assertEqual(selection(root), (["./meter"], ["./meter", "display"]))
+
+    def test_unchanged_repeated_relative_prefix(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            capture_baseline("././meter", root)
+            self.assertEqual(selection(root), ([], []))
+
     def test_unchanged_empty_component_id(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

@@ -275,13 +275,20 @@ def detect_changed_components(project_dir: Path) -> list[str]:
         if baseline is None:
             changed.add(component_id)
             continue
+        # Validate the filename separately from the exact ID used by dependencies.
+        saved_id = baseline.component_id
+        while saved_id.startswith("./"):
+            saved_id = saved_id[2:]
         # A case-only rename can leave the old directory entry on disk.
-        saved_id = baseline.component_id.removeprefix("./")
         if saved_id != component_id and saved_id.casefold() == component_id.casefold():
             alias = baselines_dir / f"{saved_id}.json"
             if alias.exists() and alias.samefile(baseline_path):
                 component_id = saved_id
-        if not baseline.test_passed or saved_id != component_id:
+        if saved_id != component_id:
+            changed.add(component_id)
+            continue
+        component_id = baseline.component_id
+        if not baseline.test_passed:
             changed.add(component_id)
             continue
         # Coordinated changes can require reruns without producing drift warnings.
