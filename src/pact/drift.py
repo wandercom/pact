@@ -330,17 +330,17 @@ def select_affected_tests(
     changed_set = set(changed_components)
     affected: set[str] = set(changed_set)
 
-    # Build reverse dependency map: who depends on me?
-    reverse_deps: dict[str, list[str]] = {}
+    # Match equivalent relative paths while preserving the IDs returned to callers.
+    reverse_deps: dict[Path, list[str]] = {}
     for cid, deps in dependency_graph.items():
         for dep in deps:
-            reverse_deps.setdefault(dep, []).append(cid)
+            reverse_deps.setdefault(Path(dep), []).append(cid)
 
     # BFS: for each changed component, propagate upward to dependents
     queue = list(changed_set)
     while queue:
         current = queue.pop(0)
-        for dependent in reverse_deps.get(current, []):
+        for dependent in reverse_deps.get(Path(current), []):
             if dependent not in affected:
                 affected.add(dependent)
                 queue.append(dependent)
