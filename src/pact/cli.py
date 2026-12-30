@@ -2738,13 +2738,17 @@ def cmd_export_tasks(args: argparse.Namespace) -> None:
 
     project = ProjectManager(args.project_dir)
     task_list = project.load_task_list()
-    if not task_list:
-        print("No task list found. Run 'pact tasks' first to generate one.")
-        return
+    while task_list is not None:
+        md = render_task_list_markdown(task_list)
+        project.tasks_md_path.write_text(md)
+        # A completion may have saved newer Markdown before our write.
+        latest = project.load_task_list()
+        if latest == task_list:
+            print(f"Exported: {project.tasks_md_path}")
+            return
+        task_list = latest
 
-    md = render_task_list_markdown(task_list)
-    project.tasks_md_path.write_text(md)
-    print(f"Exported: {project.tasks_md_path}")
+    print("No task list found. Run 'pact tasks' first to generate one.")
 
 
 async def cmd_audit(args: argparse.Namespace) -> None:
