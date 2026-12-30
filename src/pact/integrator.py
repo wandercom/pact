@@ -24,7 +24,7 @@ from pact.schemas import (
     DecompositionTree,
     TestResults,
 )
-from pact.test_harness import run_contract_tests
+from pact.test_harness import format_test_counts, run_contract_tests
 
 logger = logging.getLogger(__name__)
 
@@ -203,9 +203,9 @@ The glue code should:
             )
 
         logger.warning(
-            "Integration %s failed %d/%d tests on attempt %d",
-            parent_id, test_results.failed + test_results.errors,
-            test_results.total, attempt,
+            "Integration %s: %s on attempt %d", parent_id,
+            format_test_counts(test_results.failed + test_results.errors, test_results.total, "tests failed"),
+            attempt,
         )
 
     return test_results
@@ -497,12 +497,12 @@ Do NOT use sys.path manipulation. Just import children by their module name.
 
     project.append_audit(
         "test_run",
-        f"integration {parent_id}: {test_results.passed}/{test_results.total} passed",
+        f"integration {parent_id}: {format_test_counts(test_results.passed, test_results.total)}",
     )
 
     logger.info(
-        "Integration %s iterative result: %d/%d passed",
-        parent_id, test_results.passed, test_results.total,
+        "Integration %s iterative result: %s",
+        parent_id, format_test_counts(test_results.passed, test_results.total),
     )
 
     return test_results

@@ -38,7 +38,7 @@ from pact.schemas import (
     TestResults,
     TestFailure,
 )
-from pact.test_harness import run_contract_tests
+from pact.test_harness import format_test_counts, run_contract_tests
 
 logger = logging.getLogger(__name__)
 
@@ -721,7 +721,7 @@ async def implement_component(
 
         project.append_audit(
             "test_run",
-            f"{component_id}: {test_results.passed}/{test_results.total} passed",
+            f"{component_id}: {format_test_counts(test_results.passed, test_results.total)}",
         )
 
         if test_results.all_passed:
@@ -750,9 +750,9 @@ async def implement_component(
             prior_failures.append(detail)
 
         logger.warning(
-            "Component %s failed %d/%d tests on attempt %d",
-            component_id, test_results.failed + test_results.errors,
-            test_results.total, attempt,
+            "Component %s: %s on attempt %d", component_id,
+            format_test_counts(test_results.failed + test_results.errors, test_results.total, "tests failed"),
+            attempt,
         )
 
     # All attempts exhausted
@@ -845,7 +845,7 @@ async def implement_component_iterative(
     if prior_test_results and not prior_test_results.all_passed:
         prior_context = f"""
 ## PRIOR ATTEMPT RESULTS
-The previous attempt scored {prior_test_results.passed}/{prior_test_results.total} tests.
+Previous attempt: {format_test_counts(prior_test_results.passed, prior_test_results.total, 'tests passed')}.
 """
         if prior_test_results.failure_details:
             prior_context += "Failures:\n"
@@ -964,12 +964,12 @@ Rules:
 
     project.append_audit(
         "test_run",
-        f"{component_id}: {test_results.passed}/{test_results.total} passed",
+        f"{component_id}: {format_test_counts(test_results.passed, test_results.total)}",
     )
 
     logger.info(
-        "Component %s iterative result: %d/%d passed",
-        component_id, test_results.passed, test_results.total,
+        "Component %s iterative result: %s",
+        component_id, format_test_counts(test_results.passed, test_results.total),
     )
 
     return test_results
@@ -1057,7 +1057,8 @@ Read {test_file}. Run pact test . {component_id} and fix failures until all cont
 4. Run the tests with: python3 -m pytest {test_file} -v
 5. If tests fail, read the errors, fix your implementation, and re-run
 6. Iterate until ALL tests pass
-7. When done, write a file at {src_dir}/DONE.txt containing "PASSED" if all tests passed
+7. When done, write a file at {src_dir}/DONE.txt containing "PASSED" only if at least one test ran and all passed.
+   If no tests ran, write "not tested".
 
 Important:
 - All type names and function signatures must match the interface stub EXACTLY
@@ -1102,7 +1103,7 @@ Important:
 
     project.append_audit(
         "test_run",
-        f"{component_id}: {test_results.passed}/{test_results.total} passed",
+        f"{component_id}: {format_test_counts(test_results.passed, test_results.total)}",
     )
 
     return test_results
@@ -1259,7 +1260,7 @@ async def implement_component_competitive(
     project.append_audit(
         "competitive_resolution",
         f"{component_id}: winner={winner.attempt_id} "
-        f"({winner.test_results.passed}/{winner.test_results.total})",
+        f"({format_test_counts(winner.test_results.passed, winner.test_results.total)})",
     )
 
     # Promote winner to main src/

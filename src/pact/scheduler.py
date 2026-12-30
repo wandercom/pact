@@ -49,7 +49,7 @@ from pact.implementer import (
     implement_component_iterative,
     validate_and_fix_exports,
 )
-from pact.test_harness import run_contract_tests
+from pact.test_harness import format_test_counts, run_contract_tests
 from pact.integrator import integrate_all, integrate_all_iterative
 from pact.lifecycle import PLAN_ONLY_PAUSE_REASON, advance_phase, format_run_summary
 from pact.project import ProjectManager
@@ -153,7 +153,7 @@ def detect_systemic_failure(
         return SystemicPattern(
             pattern_type="zero_tests",
             affected_components=zero_zero,
-            sample_error=sample or "No tests collected (0 total, 0 passed)",
+            sample_error=f"not tested: {sample or 'No tests collected'}",
             recommendation="Check PATH and PYTHONPATH in test environment. Likely pytest not found or test collection failed globally.",
         )
 
@@ -357,10 +357,18 @@ class Scheduler:
             return state
         try:
             if state.status == "paused":
-                if state.phase != "interview" or not state.pause_reason.startswith("Interview questions pending"):
-                    return state
-                interview = self.project.load_interview()
-                if not interview or not interview.approved:
+                # Phase ownership depends on the current config. Recheck it in _do_burst.
+                if state.pause_reason in (
+                    self._AUDIT_PAUSE.format(phase=state.phase),
+                    self._CODE_PAUSE.format(phase=state.phase),
+                ):
+                    state.status = "active"
+                    state.pause_reason = ""
+                elif state.phase == "interview" and state.pause_reason.startswith("Interview questions pending"):
+                    interview = self.project.load_interview()
+                    if not interview or not interview.approved:
+                        return state
+                else:
                     return state
             state = await self._do_burst(state)
         except BudgetExceeded:
@@ -396,6 +404,8 @@ class Scheduler:
     # Phase ownership in two-repo mode
     _AUDIT_PHASES = {"interview", "shape", "decompose", "contract", "test", "validate"}
     _CODE_PHASES = {"implement", "integrate"}
+    _AUDIT_PAUSE = "Phase '{phase}' is owned by the audit agent"
+    _CODE_PAUSE = "Phase '{phase}' is owned by the coding agent"
 
     async def _do_burst(self, state: RunState) -> RunState:
         """Execute one phase of work."""
@@ -404,10 +414,10 @@ class Scheduler:
         if audit_mode:
             phase = state.phase
             if audit_mode == "code" and phase in self._AUDIT_PHASES:
-                state.pause(f"Phase '{phase}' is owned by the audit agent")
+                state.pause(self._AUDIT_PAUSE.format(phase=phase))
                 return state
             if audit_mode == "audit" and phase in self._CODE_PHASES:
-                state.pause(f"Phase '{phase}' is owned by the coding agent")
+                state.pause(self._CODE_PAUSE.format(phase=phase))
                 return state
 
         sops = self.project.load_sops()
@@ -1209,7 +1219,7 @@ class Scheduler:
                     kind="component_failed",
                     project_name=self.project.project_dir.name,
                     component_id=cid,
-                    detail=f"{r.failed}/{r.total} tests failed",
+                    detail=format_test_counts(r.failed, r.total, "tests failed"),
                     test_results=r,
                 ))
 
@@ -1460,7 +1470,7 @@ class Scheduler:
                 )
                 if not results.all_passed:
                     regression_failures.append(
-                        f"{cid}: {results.failed + results.errors}/{results.total} failed"
+                        f"{cid}: {format_test_counts(results.failed + results.errors, results.total, 'failed')}"
                     )
             except Exception as e:
                 regression_failures.append(f"{cid}: test error: {e}")
@@ -1654,8 +1664,8 @@ class Scheduler:
                 if not results.all_passed:
                     goodhart_failures[cid] = results
                     logger.info(
-                        "Goodhart test failures for %s: %d/%d failed",
-                        cid, results.failed + results.errors, results.total,
+                        "Goodhart test failures for %s: %s",
+                        cid, format_test_counts(results.failed + results.errors, results.total, "failed"),
                     )
             except Exception as e:
                 logger.warning("Goodhart test error for %s: %s", cid, e)
@@ -1907,7 +1917,7 @@ class Scheduler:
 
         self.project.append_audit(
             "build",
-            f"{component_id}: {test_results.passed}/{test_results.total} passed"
+            f"{component_id}: {format_test_counts(test_results.passed, test_results.total)}"
             + (f" (competitive, {num_agents} agents)" if competitive else ""),
         )
 

@@ -34,6 +34,11 @@ from pact.schemas import TestFailure, TestResults
 logger = logging.getLogger(__name__)
 
 
+def format_test_counts(count: int, total: int, label: str = "passed") -> str:
+    """Report a test outcome without implying success for an empty run."""
+    return f"{count}/{total} {label}" if total else "not tested"
+
+
 class EvalTier(StrEnum):
     """Evaluation cost tiers — controls which tests run."""
     SMOKE = "smoke"
@@ -154,7 +159,8 @@ def _error_results(test_id: str, message: str) -> TestResults:
 
 def _checked_results(results: TestResults, status: int, stdout: str, stderr: str) -> TestResults:
     if (status or not results.passed) and not (results.failed or results.errors):
-        return _error_results("execution", f"Test runner exited {status}; {results.passed} passed.\n{(stdout + stderr)[-4000:]}")
+        outcome = format_test_counts(results.passed, results.total)
+        return _error_results("execution", f"Test runner exited {status}; {outcome}.\n{(stdout + stderr)[-4000:]}")
     return results
 
 

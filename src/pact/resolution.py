@@ -20,6 +20,7 @@ from pathlib import Path
 
 from pact.languages import TARGETS
 from pact.schemas import TestResults
+from pact.test_harness import format_test_counts
 
 logger = logging.getLogger(__name__)
 
@@ -136,13 +137,13 @@ def format_resolution_summary(
     """Format a human-readable summary of the competitive resolution."""
     lines = [
         f"Winner: {winner.attempt_id} "
-        f"({winner.test_results.passed}/{winner.test_results.total} tests, "
+        f"({format_test_counts(winner.test_results.passed, winner.test_results.total, 'tests')}, "
         f"{winner.build_duration_seconds:.1f}s)",
     ]
     for loser in losers:
         lines.append(
             f"  Lost: {loser.attempt_id} "
-            f"({loser.test_results.passed}/{loser.test_results.total} tests, "
+            f"({format_test_counts(loser.test_results.passed, loser.test_results.total, 'tests')}, "
             f"{loser.build_duration_seconds:.1f}s)"
         )
     return "\n".join(lines)

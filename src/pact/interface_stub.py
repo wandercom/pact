@@ -1698,10 +1698,8 @@ def render_handoff_brief(
         tier2_lines.append("")
 
     if test_results and not test_results.all_passed:
-        tier2_lines.append(
-            f"Last test run: {test_results.passed} of {test_results.total} passed. "
-            f"Specific failures:"
-        )
+        outcome = f"{test_results.passed} of {test_results.total} passed" if test_results.total else "not tested"
+        tier2_lines.append(f"Last test run: {outcome}. Specific failures:")
         for fd in test_results.failure_details[:5]:
             tier2_lines.append(f"  - {fd.test_id}: {fd.error_message}")
         tier2_lines.append("")
@@ -1809,7 +1807,7 @@ def render_progress_snapshot(
             test_info = ""
             if node.test_results:
                 tr = node.test_results
-                test_info = f" ({tr.passed}/{tr.total} tests)"
+                test_info = f" ({tr.passed}/{tr.total} tests)" if tr.total else " (not tested)"
             dep_info = ""
             if node.children:
                 dep_info = f" -> [{', '.join(node.children)}]"

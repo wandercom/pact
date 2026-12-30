@@ -52,6 +52,7 @@ from pact.languages import TARGETS
 from pact.lifecycle import format_run_summary, resume_completed_plan
 from pact.project import ProjectManager
 from pact.schemas import TestResults
+from pact.test_harness import format_test_counts
 
 logger = logging.getLogger(__name__)
 
@@ -1176,7 +1177,11 @@ def _show_component_detail(project: ProjectManager, component_id: str) -> None:
     if node.test_results:
         tr = node.test_results
         status = "PASS" if tr.all_passed else "FAIL"
-        print(f"\nTest Results: {status} ({tr.passed}/{tr.total} passed, {tr.failed} failed, {tr.errors} errors)")
+        counts = f"{tr.failed} failed, {tr.errors} errors"
+        if tr.total:
+            print(f"\nTest Results: {status} ({tr.passed}/{tr.total} passed, {counts})")
+        else:
+            print(f"\nTest Results: not tested ({counts})")
         if tr.failure_details:
             print("  Failures:")
             for fd in tr.failure_details:
@@ -1807,7 +1812,7 @@ async def cmd_test(args: argparse.Namespace) -> None:
         language=project.language, project_dir=project.project_dir,
         extra_paths=project.child_source_dirs(cid), environment=project.test_environment(),
     )
-    print(f"{result.passed}/{result.total} passed ({project.language})")
+    print(f"{format_test_counts(result.passed, result.total)} ({project.language})")
     for failure in result.failure_details:
         print(f"{failure.test_id}: {failure.error_message}")
     if not result.all_passed:
@@ -1914,6 +1919,8 @@ def cmd_components(args: argparse.Namespace) -> None:
         test_str = ""
         if c["test_results"]["total"] > 0:
             test_str = f"{c['test_results']['passed']}/{c['test_results']['total']}"
+        elif tree.nodes[c["id"]].test_results:
+            test_str = "not tested"
         elif c["test_count"] > 0:
             test_str = f"{c['test_count']} cases"
 
@@ -2002,7 +2009,7 @@ async def cmd_build(args: argparse.Namespace) -> int:
         print(f"Build failed: {state.pause_reason or 'no component test results'}", file=sys.stderr)
         return 1
     if not result.all_passed:
-        print(f"FAILED: {result.passed}/{result.total} tests passed, "
+        print(f"FAILED: {format_test_counts(result.passed, result.total, 'tests passed')}, "
               f"{result.failed} failed, {result.errors} errors")
         return 1
     print(f"SUCCESS: {result.passed}/{result.total} tests passed")
@@ -2071,11 +2078,12 @@ def cmd_tree(args: argparse.Namespace) -> None:
         print(line)
 
         # Test results on next line
-        if node.test_results and node.test_results.total > 0:
+        if node.test_results:
             child_prefix = prefix + ("    " if is_last else "\u2502   ")
             if not prefix:
                 child_prefix = "    "
-            print(f"{child_prefix}{node.test_results.passed}/{node.test_results.total} tests passed")
+            outcome = format_test_counts(node.test_results.passed, node.test_results.total, "tests passed")
+            print(f"{child_prefix}{outcome}")
 
         # Recurse into children
         children = node.children
@@ -2270,7 +2278,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
                     checks.append((
                         "WARN",
                         f"Component '{node.component_id}' failed",
-                        f"{node.test_results.failed}/{node.test_results.total} tests",
+                        format_test_counts(node.test_results.failed, node.test_results.total, "tests"),
                     ))
         else:
             checks.append(("INFO", "Decomposition", "not yet run"))
@@ -3339,17 +3347,17 @@ async def cmd_certify(args: argparse.Namespace) -> None:
         if cert.visible_results:
             total_v = sum(r.get("passed", 0) for r in cert.visible_results.values())
             total_vt = sum(r.get("total", 0) for r in cert.visible_results.values())
-            print(f"  Visible tests: {total_v}/{total_vt} passed")
+            print(f"  Visible tests: {format_test_counts(total_v, total_vt)}")
 
         if cert.goodhart_results:
             total_g = sum(r.get("passed", 0) for r in cert.goodhart_results.values())
             total_gt = sum(r.get("total", 0) for r in cert.goodhart_results.values())
-            print(f"  Goodhart tests: {total_g}/{total_gt} passed")
+            print(f"  Goodhart tests: {format_test_counts(total_g, total_gt)}")
 
         if cert.emission_results:
             total_e = sum(r.get("passed", 0) for r in cert.emission_results.values())
             total_et = sum(r.get("total", 0) for r in cert.emission_results.values())
-            print(f"  Emission tests: {total_e}/{total_et} passed")
+            print(f"  Emission tests: {format_test_counts(total_e, total_et)}")
 
         print(f"  Saved to: {path}")
     if cert.verdict != "pass":
