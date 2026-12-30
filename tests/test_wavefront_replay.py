@@ -95,6 +95,29 @@ def test_duplicate_contract_after_paired_tests():
     assert ws.compute_ready_set() == [("display", "implement")]
 
 
+def test_leaf_implementation_after_out_of_order_integration():
+    ws = WavefrontScheduler(_make_tree([("only", "", [])]))
+    for phase in ("contract", "test", "integrate", "implement", "implement"):
+        ws.advance("only", phase)
+        if phase == "implement":
+            assert ws.states["only"].current_phase == "complete"
+            assert ws.compute_ready_set() == []
+            assert ws.is_complete()
+
+
+def test_parent_implementation_replay_preserves_integration():
+    ws = WavefrontScheduler(_make_tree([
+        ("root", "", ["child"]),
+        ("child", "root", []),
+    ]))
+    ws.advance("child", "implement")
+    for phase in ("contract", "test", "integrate", "implement", "implement"):
+        ws.advance("root", phase)
+        if phase == "implement":
+            assert ws.states["root"].current_phase == "integrate"
+            assert not ws.is_complete()
+
+
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_retry_leaf_implementation(interrupted):
     events = INITIAL + [("times", "test"), ("display", "test")]

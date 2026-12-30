@@ -139,14 +139,10 @@ class WavefrontScheduler:
             return
 
         phase = ComponentPhase(completed_phase)
-        # Allow equal-phase retries to finish an interrupted leaf transition.
-        if PHASE_ORDER.index(phase) < PHASE_ORDER.index(state.current_phase):
-            return
+        if PHASE_ORDER.index(phase) > PHASE_ORDER.index(state.current_phase):
+            state.current_phase = phase
 
-        state.current_phase = phase
-
-        # If implementation is complete for a leaf, jump to COMPLETE
-        # (leaves don't need integration)
+        # Leaf implementation finishes even on retry or after early integration.
         if phase == ComponentPhase.IMPLEMENT and state.is_leaf and not state.children:
             state.current_phase = ComponentPhase.COMPLETE
 
