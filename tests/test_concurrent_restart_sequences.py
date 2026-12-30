@@ -6,6 +6,7 @@ import fcntl
 import multiprocessing as mp
 import os
 import random
+import signal
 from pathlib import Path
 from unittest.mock import patch
 
@@ -205,3 +206,42 @@ def test_restart_rejects_directory_swap(tmp_project):
         pm.clear_state()
     assert list(outside.iterdir()) == [marker]
     assert marker.read_text() == "untouched"
+
+
+def _worker_clear_twice(project_dir):
+    pm = ProjectManager(project_dir)
+    for _ in range(2):
+        signal.alarm(1)
+        pm.clear_state()
+        signal.alarm(0)
+        assert not pm.has_state()
+        assert pm.load_audit() == []
+
+
+@pytest.mark.parametrize("hardlinked", [False, True])
+def test_restart_with_lock_files(tmp_project, hardlinked):
+    pm = tmp_project
+    initial = pm.create_run()
+    pm.save_state(initial)
+    if hardlinked:
+        os.link(pm._lock_file("state"), pm._lock_file("audit"))
+    pm.append_audit("old", initial.id)
+    assert pm._lock_file("state").samefile(pm._lock_file("audit")) == hardlinked
+
+    worker = mp.get_context("spawn").Process(target=_worker_clear_twice, args=(pm.project_dir,))
+    worker.start()
+    try:
+        worker.join(timeout=5)
+        assert worker.exitcode != -signal.SIGALRM, "clear_state exceeded one second"
+        assert worker.exitcode == 0
+    finally:
+        if worker.is_alive():
+            worker.kill()
+            worker.join(timeout=2)
+        worker.close()
+
+    fresh = pm.create_run()
+    pm.save_state(fresh)
+    pm.append_audit("restart", fresh.id)
+    assert pm.load_state() == fresh
+    assert [(e["action"], e["detail"]) for e in pm.load_audit()] == [("restart", fresh.id)]

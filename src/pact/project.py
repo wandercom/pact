@@ -435,7 +435,9 @@ class ProjectManager:
         return self._pact_dir / f".{name}.lock"
 
     @contextlib.contextmanager
-    def _file_lock(self, name: str, *, dir_fd: int | None = None):
+    def _file_lock(
+        self, name: str, *, dir_fd: int | None = None, held_fd: int | None = None,
+    ):
         """Acquire an exclusive cross-process flock on a sidecar lock file.
 
         The lock file lives under ``.pact/`` and is created on demand.
@@ -448,9 +450,13 @@ class ProjectManager:
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
         path = lock_path if dir_fd is None else lock_path.name
         with os.fdopen(os.open(path, flags, 0o666, dir_fd=dir_fd), "a") as lockf:
+            # A second open of the same inode would block on our own flock.
+            if held_fd is not None and os.path.sameopenfile(held_fd, lockf.fileno()):
+                yield held_fd
+                return
             fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)
             try:
-                yield
+                yield lockf.fileno()
             finally:
                 fcntl.flock(lockf.fileno(), fcntl.LOCK_UN)
 
@@ -529,7 +535,10 @@ class ProjectManager:
         # lock creation, deletion, or recreation of the run directories.
         fd = os.open(self._pact_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            with self._file_lock("state", dir_fd=fd), self._file_lock("audit", dir_fd=fd):
+            with (
+                self._file_lock("state", dir_fd=fd) as state_fd,
+                self._file_lock("audit", dir_fd=fd, held_fd=state_fd),
+            ):
                 if not os.path.samestat(os.fstat(fd), self._pact_dir.lstat()):
                     raise OSError(f"State directory changed: {self._pact_dir}")
                 locks = {self._lock_file(name).name for name in ("state", "audit")}
