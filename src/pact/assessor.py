@@ -191,6 +191,12 @@ def _bound_names(body: list[ast.stmt]) -> set[str]:
     for node in body:
         if isinstance(node, ast.If):
             names.update(_bound_names(node.body) & _bound_names(node.orelse))
+        elif isinstance(node, ast.Try):
+            common = _bound_names(node.body) | _bound_names(node.orelse)
+            for handler in node.handlers:
+                common.intersection_update(_bound_names(handler.body))
+            names.update(common)
+            names.update(_bound_names(node.finalbody))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names.add(node.name)
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):

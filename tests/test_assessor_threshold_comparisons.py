@@ -133,6 +133,33 @@ def test_conditional_package_binding(tmp_path, initializer, target):
         assert hubs == ([(target, FindingSeverity.warning)] if thresholds else [])
 
 
+@pytest.mark.parametrize(("alias", "target"), [
+    ("parser", "core.py"),
+    ("core", "__init__.py"),
+])
+def test_package_import_fallback(tmp_path, alias, target):
+    root = tmp_path / "sample"
+    _make_py(root, "__init__.py", (
+        f"try:\n    import tomllib as {alias}\nexcept ImportError:\n    import json as core\n"
+    ))
+    _make_py(root, "core.py", "def loads(text): return text\n")
+    for i in range(6):
+        _make_py(root, f"read{i}.py", "from sample import core\nvalue = core.loads\n")
+
+    for limit in (8, 5):
+        report = assess_codebase(root, thresholds={"hub_fan_in_warning": limit})
+        metrics = {m.path: m for m in report.module_metrics}
+        for path in ("__init__.py", "core.py"):
+            assert metrics[path].fan_in == (6 if path == target else 0)
+        for i in range(6):
+            assert metrics[f"read{i}.py"].imports == [target]
+        hubs = [
+            (f.module_path, f.severity) for f in report.findings
+            if f.category == AssessmentCategory.hub_dependency
+        ]
+        assert hubs == ([(target, FindingSeverity.warning)] if limit == 5 else [])
+
+
 @pytest.mark.parametrize("option", ["hub_fan_in_warning", "hub_fan_in_warning=bad"])
 def test_invalid_threshold_allows_retry(tmp_path, capsys, option):
     root = _project(tmp_path, 0)
