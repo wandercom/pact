@@ -14,6 +14,7 @@ Example for tree with components A(root), B(leaf), C(leaf), D(depends on B):
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -50,6 +51,7 @@ class ComponentState:
     dependencies: list[str] = field(default_factory=list)
     children: list[str] = field(default_factory=list)
     contract_version: int | None = None
+    contract_snapshot: str | None = None
 
 
 class WavefrontScheduler:
@@ -144,15 +146,17 @@ class WavefrontScheduler:
         if state.is_leaf and phase == ComponentPhase.INTEGRATE:
             return
 
-        # Snapshot the version because contracts can be revised in place.
+        # Registry corrections can change content without bumping the version.
         if phase == ComponentPhase.CONTRACT or state.contract_version is None:
             contract = self.tree.nodes[component_id].contract
-            if contract is not None:
-                if state.contract_version is None:
-                    state.contract_version = contract.version
-                elif contract.version > state.contract_version:
+            if contract is not None and (
+                state.contract_version is None or contract.version >= state.contract_version
+            ):
+                snapshot = json.dumps(contract.model_dump(mode="json"), sort_keys=True)
+                if state.contract_snapshot is not None and snapshot != state.contract_snapshot:
                     state.current_phase = ComponentPhase.CONTRACT
-                    state.contract_version = contract.version
+                state.contract_version = contract.version
+                state.contract_snapshot = snapshot
 
         if PHASE_ORDER.index(phase) > PHASE_ORDER.index(state.current_phase):
             state.current_phase = phase

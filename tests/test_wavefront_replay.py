@@ -4,7 +4,8 @@ import sys
 
 import pytest
 
-from pact.schemas import ComponentContract, FieldSpec, TypeSpec
+from pact.decomposer import _enforce_type_registry
+from pact.schemas import ComponentContract, FieldSpec, FunctionContract, TypeRegistry, TypeSpec
 from pact.wavefront import WavefrontScheduler
 from tests.test_wavefront import _make_tree
 
@@ -99,6 +100,49 @@ def test_contract_after_completed_timetable(revise):
     else:
         assert ws.is_complete()
         assert ws.compute_ready_set() == []
+
+
+@pytest.mark.parametrize("field", ["minute", "departure"])
+def test_registry_correction_at_same_version(field):
+    ws = _load([], revised=False)
+    nodes = ws.tree.nodes
+    nodes["times"].contract.functions = [FunctionContract(
+        name="lookup", description="Find departure", inputs=[], output_type="Departure",
+    )]
+    nodes["display"].contract.functions = [FunctionContract(
+        name="render", description="Format departure",
+        inputs=[FieldSpec(name="row", type_ref="Departure")], output_type="str",
+    )]
+    for cid in DEPENDENCIES:
+        for phase in ("contract", "test", "implement"):
+            ws.advance(cid, phase)
+    assert ws.is_complete()
+
+    registry = TypeRegistry(types=[TypeSpec(
+        name="Departure", kind="struct",
+        fields=[FieldSpec(name=field, type_ref="int")],
+    )])
+    for cid in ("times", "display"):
+        original = nodes[cid].contract
+        corrected = _enforce_type_registry(original, registry)
+        assert corrected.version == original.version
+        assert corrected.types == registry.types
+        nodes[cid].contract = corrected
+        ws.advance(cid, "contract")
+
+    if field == "minute":
+        assert ws.is_complete()
+        assert ws.compute_ready_set() == []
+        return
+
+    assert not ws.is_complete()
+    assert ws.states["stops"].current_phase == "complete"
+    assert ws.compute_ready_set() == [("display", "test"), ("times", "test")]
+    ws.advance("display", "test")
+    ws.advance("times", "test")
+    assert ws.compute_ready_set() == [("times", "implement")]
+    ws.advance("times", "implement")
+    assert ws.compute_ready_set() == [("display", "implement")]
 
 
 def test_duplicate_contract_after_test():
