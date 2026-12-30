@@ -170,6 +170,37 @@ def test_ambiguous_transposition_after_reload(
         assert len(summary["edges"]) == count
 
 
+@pytest.mark.parametrize("spelling, target", [
+    ("moon_light_paper", "paper_moon_light"),
+    ("light_paper_moon", "light_paper_moon"),
+])
+def test_alias_matches_validation_during_tree_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    spelling: str, target: str,
+):
+    first, second = "paper_moon_light", "light_paper_moon"
+    pm = _make_show(tmp_path, [first, second, *SCENES], first)
+    _edit(pm, "rise", spelling)
+    tree = pm.load_tree()
+    assert tree is not None
+    loaded = pm.load_all_contracts()
+    monkeypatch.setattr(pm, "load_all_contracts", lambda: {second: loaded[second], **loaded})
+    result = validate_all_contracts(
+        tree, pm.load_all_contracts(), pm.load_all_test_suites(), pm.project_dir,
+    )
+    assert result.passed, result.details
+    messages = caplog.messages
+    contents = pm.tree_path.read_text()
+    before = generate_access_graph(pm)
+    with pm.tree_path.open("w") as writer:
+        during = generate_access_graph(pm)
+        writer.write(contents)
+    for graph in (before, during, generate_access_graph(pm)):
+        assert [edge["to"] for edge in graph["edges"] if edge["from"] == "rise"] == [target]
+    if spelling != target:
+        assert f"Normalized dependency '{spelling}' -> '{target}' (word transposition)" in messages
+
+
 @pytest.mark.parametrize("dependencies", [
     ["paper_moon"],
     ["paper_moon", "stage.clock"],

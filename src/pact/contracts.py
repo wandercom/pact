@@ -382,6 +382,9 @@ def normalize_dependency_name(raw: str, known_ids: list[str]) -> str | None:
     if raw in known_ids:
         return raw
 
+    # Break alias ties by greatest component ID, independent of load order.
+    known_ids = sorted(known_ids, reverse=True)
+
     # 2. Case-insensitive match
     raw_lower = raw.lower()
     for kid in known_ids:
