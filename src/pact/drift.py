@@ -276,9 +276,7 @@ def detect_changed_components(project_dir: Path) -> list[str]:
             changed.add(component_id)
             continue
         # Validate the filename separately from the exact ID used by dependencies.
-        saved_id = baseline.component_id
-        while saved_id.startswith("./"):
-            saved_id = saved_id[2:]
+        saved_id = str(Path(f"{baseline.component_id}.json")).removesuffix(".json")
         # A case-only rename can leave the old directory entry on disk.
         if saved_id != component_id and saved_id.casefold() == component_id.casefold():
             alias = baselines_dir / f"{saved_id}.json"

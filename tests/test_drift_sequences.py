@@ -218,6 +218,25 @@ class DriftSequences(unittest.TestCase):
             reading.write_text("reading = 1\n")
             self.assertEqual(selection(root), (["./meter"], ["./meter", "display"]))
 
+    def test_double_slash_component_dependency(self):
+        for component in (".//meter", "meter"):
+            with self.subTest(component=component), TemporaryDirectory() as directory:
+                root = Path(directory)
+                reading = artifacts(root, "meter")["implementation"]
+                reading.parent.mkdir(parents=True)
+                reading.write_text("reading = 0\n")
+                capture_baseline(component, root)
+                display = artifacts(root, "display")["contract"]
+                display.parent.mkdir(parents=True)
+                display.write_text(f'{{"component_id":"display","dependencies":["{component}"]}}')
+                capture_baseline("display", root)
+                self.assertEqual(selection(root), ([], []))
+
+                reading.write_text("reading = 1\n")
+                self.assertEqual(selection(root), ([component], sorted([component, "display"])))
+                capture_baseline(component, root)
+                self.assertEqual(selection(root), ([], []))
+
     def test_unchanged_repeated_relative_prefix(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
