@@ -260,8 +260,13 @@ def run_reviews(
                 )
                 # Never replace the review input or claim a previous run's report.
                 written = pending if pending.exists() else None
-                if written and not (artifact.exists() and artifact.samefile(target_path)):
-                    written = pending.replace(artifact)
+                try:
+                    if written and not (artifact.exists() and artifact.samefile(target_path)):
+                        written = pending.replace(artifact)
+                except OSError as exc:
+                    # Keep the pending report and prioritize the reviewer's failure.
+                    if completed.returncode == 0 and not artifact_error:
+                        artifact_error = f"could not save advocate report: {exc}"
                 passed = completed.returncode == 0 and not artifact_error
                 report["advocate"] = _result(
                     status="passed" if passed else "failed",

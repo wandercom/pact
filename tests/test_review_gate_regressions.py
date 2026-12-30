@@ -102,6 +102,33 @@ def test_failed_review_preserves_target(tmp_path: Path, reviewer_processes, name
     assert target.read_text() == contents
 
 
+@pytest.mark.parametrize("blocked", [False, True], ids=["available", "directory"])
+def test_failed_review_keeps_exit_diagnostics(tmp_path: Path, reviewer_processes, blocked):
+    output = tmp_path / "reviews"
+    destination = output / "advocate.json"
+    if blocked:
+        destination.mkdir(parents=True)
+
+    def fake_run(command, **kwargs):
+        artifact = Path(command[command.index("--output") + 1])
+        try:
+            artifact.write_text('{"findings":[]}')
+        except IsADirectoryError:
+            pass
+        return subprocess.CompletedProcess(command, 17, "", "Input failed")
+
+    reviewer_processes.side_effect = fake_run
+    report = run_reviews(tmp_path, output_dir=output, run_simulacrum=False)
+
+    assert json.loads((output / "review.json").read_text()) == report
+    assert report["ok"] is False
+    assert report["advocate"]["status"] == "failed"
+    assert report["advocate"]["returncode"] == 17
+    assert report["advocate"]["message"] == "Input failed"
+    assert Path(report["advocate"]["artifact"]).read_text() == '{"findings":[]}'
+    assert destination.is_dir() if blocked else destination.is_file()
+
+
 @pytest.mark.parametrize("timeout", [False, True])
 def test_written_report_stays_separate_from_target(
     tmp_path: Path, reviewer_processes, timeout
