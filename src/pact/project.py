@@ -447,18 +447,35 @@ class ProjectManager:
         lock_path = self._lock_file(name)
         if dir_fd is None:
             self._pact_dir.mkdir(parents=True, exist_ok=True)
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
         path = lock_path if dir_fd is None else lock_path.name
-        with os.fdopen(os.open(path, flags, 0o666, dir_fd=dir_fd), "a") as lockf:
-            # A second open of the same inode would block on our own flock.
-            if held_fd is not None and os.path.sameopenfile(held_fd, lockf.fileno()):
-                yield held_fd
-                return
-            fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)
+        if dir_fd is not None:
+            # A FIFO is run debris, and opening its write end can wait for a reader.
             try:
-                yield lockf.fileno()
-            finally:
-                fcntl.flock(lockf.fileno(), fcntl.LOCK_UN)
+                if stat.S_ISFIFO(os.lstat(path, dir_fd=dir_fd).st_mode):
+                    os.unlink(path, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+        while True:
+            with os.fdopen(os.open(path, flags, 0o666, dir_fd=dir_fd), "a") as lockf:
+                fd = lockf.fileno()
+                # A second open of the same inode would block on our own flock.
+                if held_fd is not None and os.path.sameopenfile(held_fd, fd):
+                    yield held_fd
+                    return
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    # Cleanup may have detached a hardlink while we waited.
+                    try:
+                        current = os.lstat(path, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        continue
+                    if not os.path.samestat(os.fstat(fd), current):
+                        continue
+                    yield fd
+                    return
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
 
     def _atomic_write_text(self, path: Path, text: str) -> None:
         """Whole-file replace via temp + rename. Avoids torn reads.
@@ -537,18 +554,27 @@ class ProjectManager:
         try:
             with (
                 self._file_lock("state", dir_fd=fd) as state_fd,
-                self._file_lock("audit", dir_fd=fd, held_fd=state_fd),
+                self._file_lock("audit", dir_fd=fd, held_fd=state_fd) as audit_fd,
             ):
                 if not os.path.samestat(os.fstat(fd), self._pact_dir.lstat()):
                     raise OSError(f"State directory changed: {self._pact_dir}")
-                locks = {self._lock_file(name).name for name in ("state", "audit")}
+                # Match by identity even when the filesystem preserves a
+                # different spelling. Never keep a sidecar linked to run data.
+                shared = state_fd == audit_fd
+                locks = [os.fstat(state_fd), os.fstat(audit_fd)]
+                keep = [lock for lock in locks if lock.st_nlink == (2 if shared else 1)]
                 for name in os.listdir(fd):
-                    if name in locks:
+                    entry = os.lstat(name, dir_fd=fd)
+                    if any(os.path.samestat(entry, lock) for lock in keep):
                         continue
-                    if stat.S_ISDIR(os.lstat(name, dir_fd=fd).st_mode):
+                    if stat.S_ISDIR(entry.st_mode):
                         shutil.rmtree(name, dir_fd=fd)
                     else:
                         os.unlink(name, dir_fd=fd)
+                if shared and keep:
+                    # Future update callbacks must be able to lock audit while
+                    # holding state. Leave the state inode in place for waiters.
+                    os.unlink(self._lock_file("audit").name, dir_fd=fd)
                 for directory in (self._contracts_dir, self._impl_dir, self._comp_dir):
                     os.mkdir(directory.name, dir_fd=fd)
         finally:

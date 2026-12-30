@@ -245,3 +245,58 @@ def test_restart_with_lock_files(tmp_project, hardlinked):
     pm.append_audit("restart", fresh.id)
     assert pm.load_state() == fresh
     assert [(e["action"], e["detail"]) for e in pm.load_audit()] == [("restart", fresh.id)]
+
+
+def _worker_audited_restart(project_dir):
+    pm = ProjectManager(project_dir)
+
+    def record(state):
+        pm.append_audit("update", state.id)
+        state.total_tokens += 1
+
+    signal.alarm(2)
+    pm.clear_state()
+    if pm._lock_file("audit").exists():
+        assert pm._lock_file("audit").read_bytes() == b""
+    fresh = pm.create_run()
+    fresh.id = "fresh"
+    pm.save_state(fresh)
+    result = pm.update_state(record)
+    signal.alarm(0)
+    fresh.total_tokens = 1
+    assert result == fresh == pm.load_state()
+
+
+@pytest.mark.parametrize("layout", ["separate", "linked", "fifo", "data", "uppercase"])
+def test_audited_update_after_restart(tmp_project, layout):
+    pm = tmp_project
+    old = pm.create_run()
+    old.id = "old"
+    pm.save_state(old)
+    state = pm._lock_file("state")
+    audit = pm._lock_file("audit")
+    if layout == "linked":
+        os.link(state, audit)
+    elif layout == "data":
+        os.link(pm.state_path, audit)
+    elif layout == "uppercase":
+        state.rename(state.with_name(".STATE.LOCK"))
+    pm.append_audit("old", old.id)
+    if layout == "fifo":
+        audit.unlink()
+        os.mkfifo(audit)
+
+    worker = mp.get_context("spawn").Process(target=_worker_audited_restart, args=(pm.project_dir,))
+    with state.open("a") as original:
+        worker.start()
+        try:
+            worker.join(timeout=5)
+            assert worker.exitcode != -signal.SIGALRM, "restart or audited update blocked"
+            assert worker.exitcode == 0
+            assert os.path.samefile(state, original.fileno())
+        finally:
+            if worker.is_alive():
+                worker.kill()
+                worker.join(timeout=2)
+            worker.close()
+    assert [(e["action"], e["detail"]) for e in pm.load_audit()] == [("update", "fresh")]
