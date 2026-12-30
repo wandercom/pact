@@ -302,6 +302,30 @@ def test_mixed_resume_retries_only_failed_leaf(model):
     model.step("burst")
 
 
+@pytest.mark.parametrize("interrupt_rebuild", [False, True])
+def test_resume_after_rebuild_interruption(model, interrupt_rebuild):
+    pm = model.pm
+    source = pm.impl_src_dir("a") / "part.py"
+    if interrupt_rebuild:
+        scheduler = Scheduler(
+            pm, GlobalConfig(role_backends={}), ProjectConfig(plan_only=False),
+            BudgetTracker(), event_bus=SimpleNamespace(emit=AsyncMock()),
+        )
+
+        def interrupt(role):
+            assert not source.exists()
+            raise InterruptedError
+
+        with patch.object(scheduler, "_make_agent", side_effect=interrupt):
+            with pytest.raises(InterruptedError):
+                asyncio.run(scheduler.build_component("a"))
+
+    cmd_resume(argparse.Namespace(project_dir=str(pm.project_dir), from_phase=None))
+    assert burst(pm) == ["b"]
+    assert pm.load_state().phase == "integrate"
+    assert source.read_bytes() == model.files[source]
+
+
 @pytest.mark.parametrize("action", ["resume", "override", "program"])
 def test_missing_completed_contract_blocks_activation(model, action):
     model.step("move")
