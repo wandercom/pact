@@ -114,6 +114,28 @@ def test_one_reversal(tmp_project: ProjectManager):
     assert after == before
 
 
+@pytest.mark.parametrize("second_type", ["str", " str"])
+def test_repeated_field_reversal(tmp_project: ProjectManager, second_type: str):
+    reader = ProjectManager(tmp_project.project_dir)
+    contracts = {}
+    for key in _ORDERS:
+        contract = _make_contract(key)
+        contract.types[0].fields.insert(1, FieldSpec(name="tile", type_ref=second_type))
+        tmp_project.save_contract(contract)
+        reopened = reader.load_contract(key)
+        assert reopened is not None
+        assert reopened.types == contract.types
+        contracts[key] = reopened
+
+    forward = collect_standards(contracts)
+    backward = collect_standards(dict(reversed(contracts.items())))
+    summary = f"struct(depth: int, tile: {second_type}, tile: str)"
+    assert forward.shared_types == backward.shared_types == {"Cell": summary}
+    brief = render_standards_brief(forward)
+    assert f"- `Cell`: {summary}" in brief.splitlines()
+    assert render_standards_brief(backward) == brief
+
+
 def test_change_one_default_and_reopen(tmp_project: ProjectManager):
     tmp_project.save_contract(_make_contract("west", 1))
     depths = {"east": 0, "west": 1}
