@@ -95,6 +95,62 @@ def test_sync_creates_hierarchy_and_returns_internal_ids(tmp_path):
     }
 
 
+def _check_shared_child(tmp_path, root_children):
+    tree_path = tmp_path / "tree.json"
+    tree = {
+        "root_id": "r",
+        "nodes": {
+            "r": {
+                "component_id": "r",
+                "name": "r",
+                "description": "r",
+                "children": root_children,
+                "depth": 0,
+                "parent_id": "",
+            },
+            "p": {
+                "component_id": "p",
+                "name": "p",
+                "description": "p",
+                "children": ["c"],
+                "depth": 1,
+                "parent_id": "r",
+            },
+            "c": {
+                "component_id": "c",
+                "name": "c",
+                "description": "c",
+                "children": [],
+                "depth": 2,
+                "parent_id": "p",
+            },
+        },
+    }
+    tree_path.write_text(json.dumps(tree))
+    client = MagicMock(spec=LinearClient)
+    client.configured = True
+    client.create_issue.side_effect = [
+        {"id": f"I{i}", "identifier": f"T-{i}"} for i in range(4)
+    ]
+
+    result = asyncio.run(sync_tree_to_linear(client, tree_path, "T"))
+
+    assert client.create_issue.await_args_list == [
+        call(title="[CF] r", description="r", team_id="T", parent_id=""),
+        call(title="[CF] p", description="p", team_id="T", parent_id="I0"),
+        call(title="[CF] c", description="c", team_id="T", parent_id="I1"),
+    ]
+    assert result == {"r": "I0", "p": "I1", "c": "I2"}
+
+
+def test_shared_child_before_recorded_parent(tmp_path):
+    _check_shared_child(tmp_path, ["c", "p"])
+
+
+def test_shared_child_after_recorded_parent(tmp_path):
+    _check_shared_child(tmp_path, ["p", "c"])
+
+
 def _mock_http(response):
     http = MagicMock(HTTPError=ConnectionError)
     client = http.AsyncClient.return_value.__aenter__.return_value

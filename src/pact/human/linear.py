@@ -403,6 +403,10 @@ async def sync_tree_to_linear(
         issue_map[node_id] = result["id"]
 
         for child_id in node.get("children", []):
+            # A shared child belongs to its recorded parent, even if visited later.
+            parent_id = nodes.get(child_id, {}).get("parent_id")
+            if parent_id and parent_id != node_id:
+                continue
             await create_subtree(child_id, result["id"])
 
     if root_id:
