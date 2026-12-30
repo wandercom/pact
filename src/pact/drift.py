@@ -17,6 +17,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -86,12 +87,19 @@ def capture_baseline(component_id: str, project_dir: Path, test_passed: bool = T
     baselines_dir.mkdir(parents=True, exist_ok=True)
     
     path = baselines_dir / f"{component_id}.json"
-    try:
-        with path.open("w" if test_passed else "x") as stream:
-            stream.write(baseline.model_dump_json(indent=2))
-    except FileExistsError:
+    payload = baseline.model_dump_json(indent=2)
+    with NamedTemporaryFile(dir=baselines_dir, delete_on_close=False) as stream:
+        stream.write(payload.encode())
+        stream.close()
+        pending = Path(stream.name)
         if test_passed:
-            raise
+            pending.replace(path)
+        else:
+            # Publish a complete first failure only if no capture won the race.
+            try:
+                path.hardlink_to(pending)
+            except FileExistsError:
+                pass
     
     return baseline
 
@@ -259,13 +267,22 @@ def detect_changed_components(project_dir: Path) -> list[str]:
             )
         return []
 
-    changed = []
+    changed = set()
     # Check all components that have baselines
     for baseline_path in baselines_dir.glob("*.json"):
         component_id = baseline_path.name.removesuffix(".json")
         baseline = load_baseline(component_id, project_dir)
-        if baseline is None or not baseline.test_passed or baseline.component_id != component_id:
-            changed.append(component_id)
+        if baseline is None:
+            changed.add(component_id)
+            continue
+        # A case-only rename can leave the old directory entry on disk.
+        saved_id = baseline.component_id.removeprefix("./")
+        if saved_id != component_id and saved_id.casefold() == component_id.casefold():
+            alias = baselines_dir / f"{saved_id}.json"
+            if alias.exists() and alias.samefile(baseline_path):
+                component_id = saved_id
+        if not baseline.test_passed or saved_id != component_id:
+            changed.add(component_id)
             continue
         # Coordinated changes can require reruns without producing drift warnings.
         current = ArtifactBaseline.from_component(component_id, project_dir)
@@ -274,7 +291,7 @@ def detect_changed_components(project_dir: Path) -> list[str]:
             or current.test_hash != baseline.test_hash
             or current.impl_hash != baseline.impl_hash
         ):
-            changed.append(component_id)
+            changed.add(component_id)
 
     # Also include components WITHOUT baselines (new or never verified)
     contracts_dir = project_dir / "contracts"
@@ -282,7 +299,7 @@ def detect_changed_components(project_dir: Path) -> list[str]:
         for d in contracts_dir.iterdir():
             if d.is_dir() and d.name not in changed:
                 if not (baselines_dir / f"{d.name}.json").exists():
-                    changed.append(d.name)
+                    changed.add(d.name)
 
     return sorted(changed)
 

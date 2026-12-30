@@ -6,8 +6,10 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from pact.drift import (
+    ArtifactBaseline,
     build_dependency_graph_from_contracts,
     capture_baseline,
     detect_changed_components,
@@ -127,6 +129,77 @@ class DriftSequences(unittest.TestCase):
             files["implementation"].write_text("reading = 1\n")
             self.assertEqual(selection(root), (["meter"], ["display", "meter"]))
             capture_baseline("meter", root)
+            self.assertEqual(selection(root), ([], []))
+
+    def test_case_only_rename(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = artifacts(root, "Meter")
+            for key in ("contract", "implementation"):
+                original[key].parent.mkdir(parents=True)
+            original["contract"].write_text(json.dumps({"dependencies": []}))
+            original["implementation"].write_text("reading = 0\n")
+            capture_baseline("Meter", root)
+            self.assertEqual(selection(root), ([], []))
+
+            files = artifacts(root, "meter")
+            for key in ("contract", "implementation"):
+                original[key].parent.rename(files[key].parent)
+            display = artifacts(root, "display")["contract"]
+            display.parent.mkdir()
+            display.write_text(json.dumps({"dependencies": ["meter"]}))
+            saved = root / ".pact/baselines/Meter.json"
+            renamed = saved.with_name("meter.json")
+            if not renamed.exists():
+                # Keep the old spelling as an alias on case-sensitive filesystems.
+                saved.rename(renamed)
+                saved.symlink_to(renamed.name)
+            capture_baseline("meter", root)
+            capture_baseline("display", root)
+            self.assertEqual(selection(root), ([], []))
+            files["implementation"].write_text("reading = 1\n")
+            self.assertEqual(selection(root), (["meter"], ["display", "meter"]))
+            capture_baseline("meter", root)
+            self.assertEqual(selection(root), ([], []))
+
+    def test_unrelated_baseline_id_is_still_changed(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            capture_baseline("other", root)
+            saved = root / ".pact/baselines/other.json"
+            saved.rename(saved.with_name("meter.json"))
+            self.assertEqual(selection(root), (["meter"], ["meter"]))
+
+    def test_interrupted_capture_preserves_baseline(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            capture_baseline("meter", root)
+            saved = root / ".pact/baselines/meter.json"
+            original = saved.read_bytes()
+            with patch.object(ArtifactBaseline, "model_dump_json", side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    capture_baseline("meter", root)
+            self.assertEqual(saved.read_bytes(), original)
+            self.assertEqual(selection(root), ([], []))
+
+    def test_success_during_first_failure_serialization(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            serialize = ArtifactBaseline.model_dump_json
+
+            def overlap(baseline, **kwargs):
+                if not baseline.test_passed:
+                    capture_baseline("meter", root)
+                return serialize(baseline, **kwargs)
+
+            with patch.object(ArtifactBaseline, "model_dump_json", overlap):
+                capture_baseline("meter", root, test_passed=False)
+            self.assertEqual(selection(root), ([], []))
+
+    def test_relative_component_id(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            capture_baseline("./meter", root)
             self.assertEqual(selection(root), ([], []))
 
     def test_unchanged_empty_component_id(self):
