@@ -206,7 +206,7 @@ def _mock_http(response):
     return http, client.post
 
 
-def _sync_repeated_child(tmp_path, child_errors):
+def _sync_repeated_child(tmp_path, child_errors, parent_id="r"):
     tree_path = tmp_path / "tree.json"
     tree = {
         "root_id": "r",
@@ -221,11 +221,13 @@ def _sync_repeated_child(tmp_path, child_errors):
                 "component_id": "c",
                 "name": "C",
                 "description": "Child",
-                "parent_id": "r",
+                "parent_id": parent_id,
                 "children": [],
             },
         },
     }
+    if parent_id == "old":
+        tree["nodes"]["c"]["depth"] = 1
     tree_path.write_text(json.dumps(tree))
     client = LinearClient(api_key="test-key")
     http, post = _mock_http(None)
@@ -255,6 +257,25 @@ def test_sync_retries_repeated_child_after_creation_error(tmp_path):
 
 def test_sync_skips_repeated_child_after_success(tmp_path):
     requests = _sync_repeated_child(tmp_path, [])
+    assert len(requests) == 2
+    assert requests[1]["parentId"] == "R"
+
+
+def test_sync_retries_repeated_child_with_stale_parent_after_error(tmp_path):
+    requests = _sync_repeated_child(
+        tmp_path, [{"errors": [{"message": "Try again"}]}], parent_id="old"
+    )
+    assert len(requests) == 3
+    assert requests[1] == requests[2] == {
+        "title": "[CF] C",
+        "description": "Child",
+        "teamId": "T",
+        "parentId": "R",
+    }
+
+
+def test_sync_skips_repeated_child_with_stale_parent_after_success(tmp_path):
+    requests = _sync_repeated_child(tmp_path, [], parent_id="old")
     assert len(requests) == 2
     assert requests[1]["parentId"] == "R"
 
