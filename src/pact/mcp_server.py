@@ -330,16 +330,21 @@ def _create_mcp_app():
     Separated from module-level code so import doesn't fail
     when the mcp package isn't installed (tests only need PactMCPServer).
     """
-    from mcp.server.fastmcp import FastMCP
+    try:
+        from mcp.server.fastmcp import FastMCP
+    except ModuleNotFoundError as exc:
+        if exc.name != "mcp.server.fastmcp":
+            raise
+        from mcp.server.mcpserver import MCPServer as FastMCP
 
     class PactMCP(FastMCP):
-        async def read_resource(self, uri):
+        async def read_resource(self, uri, *args, **kwargs):
             # FastMCP templates match a single URI segment per parameter.
             prefix = "pact://contract/"
             if str(uri).startswith(prefix):
                 component = str(uri)[len(prefix):]
                 uri = prefix + quote(component, safe="%")
-            return await super().read_resource(uri)
+            return await super().read_resource(uri, *args, **kwargs)
 
     app = PactMCP(
         "pact",
