@@ -57,6 +57,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
@@ -434,23 +435,47 @@ class ProjectManager:
         return self._pact_dir / f".{name}.lock"
 
     @contextlib.contextmanager
-    def _file_lock(self, name: str):
+    def _file_lock(
+        self, name: str, *, dir_fd: int | None = None, held_fd: int | None = None,
+    ):
         """Acquire an exclusive cross-process flock on a sidecar lock file.
 
         The lock file lives under ``.pact/`` and is created on demand.
         Releases on normal exit or exception. Blocks until acquired —
         callers should not hold the lock across long operations.
         """
-        self._pact_dir.mkdir(parents=True, exist_ok=True)
         lock_path = self._lock_file(name)
-        # Open in append mode so the file is created if missing without
-        # truncating an existing lock file from a concurrent process.
-        with open(lock_path, "a") as lockf:
-            fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)
+        if dir_fd is None:
+            self._pact_dir.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        path = lock_path if dir_fd is None else lock_path.name
+        if dir_fd is not None:
+            # A FIFO is run debris, and opening its write end can wait for a reader.
             try:
-                yield
-            finally:
-                fcntl.flock(lockf.fileno(), fcntl.LOCK_UN)
+                if stat.S_ISFIFO(os.lstat(path, dir_fd=dir_fd).st_mode):
+                    os.unlink(path, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+        while True:
+            with os.fdopen(os.open(path, flags, 0o666, dir_fd=dir_fd), "a") as lockf:
+                fd = lockf.fileno()
+                # A second open of the same inode would block on our own flock.
+                if held_fd is not None and os.path.sameopenfile(held_fd, fd):
+                    yield held_fd
+                    return
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    # Cleanup may have detached a hardlink while we waited.
+                    try:
+                        current = os.lstat(path, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        continue
+                    if not os.path.samestat(os.fstat(fd), current):
+                        continue
+                    yield fd
+                    return
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
 
     def _atomic_write_text(self, path: Path, text: str) -> None:
         """Whole-file replace via temp + rename. Avoids torn reads.
@@ -522,12 +547,38 @@ class ProjectManager:
                 standards.json, tasks.json, analysis.json, checklist.json,
                 design.json). Default False.
         """
-        if self._pact_dir.exists():
-            shutil.rmtree(self._pact_dir)
-        self._pact_dir.mkdir(exist_ok=True)
-        self._contracts_dir.mkdir(exist_ok=True)
-        self._impl_dir.mkdir(exist_ok=True)
-        self._comp_dir.mkdir(exist_ok=True)
+        self._pact_dir.mkdir(parents=True, exist_ok=True)
+        # Pin the directory before waiting so a replacement cannot redirect
+        # lock creation, deletion, or recreation of the run directories.
+        fd = os.open(self._pact_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with (
+                self._file_lock("state", dir_fd=fd) as state_fd,
+                self._file_lock("audit", dir_fd=fd, held_fd=state_fd) as audit_fd,
+            ):
+                if not os.path.samestat(os.fstat(fd), self._pact_dir.lstat()):
+                    raise OSError(f"State directory changed: {self._pact_dir}")
+                # Match by identity even when the filesystem preserves a
+                # different spelling. Never keep a sidecar linked to run data.
+                shared = state_fd == audit_fd
+                locks = [os.fstat(state_fd), os.fstat(audit_fd)]
+                keep = [lock for lock in locks if lock.st_nlink == (2 if shared else 1)]
+                for name in os.listdir(fd):
+                    entry = os.lstat(name, dir_fd=fd)
+                    if any(os.path.samestat(entry, lock) for lock in keep):
+                        continue
+                    if stat.S_ISDIR(entry.st_mode):
+                        shutil.rmtree(name, dir_fd=fd)
+                    else:
+                        os.unlink(name, dir_fd=fd)
+                if shared and keep:
+                    # Future update callbacks must be able to lock audit while
+                    # holding state. Leave the state inode in place for waiters.
+                    os.unlink(self._lock_file("audit").name, dir_fd=fd)
+                for directory in (self._contracts_dir, self._impl_dir, self._comp_dir):
+                    os.mkdir(directory.name, dir_fd=fd)
+        finally:
+            os.close(fd)
 
         if include_deliverables:
             for d in (
