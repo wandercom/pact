@@ -268,6 +268,12 @@ def default_build_spec() -> BuildSpec:
     return BuildSpec()
 
 
+def _reject_json_constant(value: str) -> None:
+    """Bare NaN and infinities are YAML strings, outside the JSON grammar."""
+
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
 def load_build_spec(path: str | Path) -> BuildSpec:
     """Load an AI-authored build spec from JSON or YAML."""
 
@@ -290,8 +296,8 @@ def load_build_spec(path: str | Path) -> BuildSpec:
             # build_spec.yaml may contain verbatim JSON. Preserve JSON escapes
             # and exponent numbers while still accepting YAML flow mappings.
             try:
-                data = json.loads(text)
-            except json.JSONDecodeError:
+                data = json.loads(text, parse_constant=_reject_json_constant)
+            except ValueError:
                 data = yaml.safe_load(text) or {}
         else:
             data = yaml.safe_load(text) or {}

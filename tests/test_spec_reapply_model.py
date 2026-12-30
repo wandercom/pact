@@ -60,7 +60,9 @@ def revision(action: str) -> tuple[str, str, dict]:
 
     expected = DEFAULT | data
     expected["readiness"] = DEFAULT["readiness"] | data.get("readiness", {})
-    if action in {"json", "symbol", "rate", "crlf"}:
+    if action == "crlf":
+        return "json", json.dumps(data, indent=2).replace("\n", "\r\n"), expected
+    if action in {"json", "symbol", "rate"}:
         return "json", json.dumps(data), expected
     suffix = "yml" if action == "sparse" else "yaml"
     return suffix, yaml.safe_dump(data, sort_keys=False), expected
@@ -91,7 +93,9 @@ def apply(directory: Path, source: Path, action: str) -> None:
             barrier.wait()
         if not interrupted and path.name == STOP.get(action):
             interrupted = True
-            raise OSError("simulated disk full")
+            with patch.object(readiness.os, "fsync", side_effect=OSError("simulated disk full")):
+                write(path, content)
+            return
         write(path, content)
 
     out = io.StringIO()
@@ -121,11 +125,11 @@ def step(project: ProjectManager, action: str, tracked: dict, before: dict[str, 
     expected = before.copy()
     if action != "show":
         if action == "reapply":
-            source, text, spec = target, target.read_text(encoding="utf-8"), tracked
+            source, text, spec = target, target.read_bytes().decode("utf-8"), tracked
         else:
             suffix, text, spec = revision(action)
             source = directory.parent / f"revision.{suffix}"
-            source.write_text(text, encoding="utf-8")
+            source.write_bytes(text.encode())
         apply(directory, source, action)
         assert source.read_bytes() == text.encode(), "source changed"
         if action not in INVALID and action not in STOP:
@@ -177,6 +181,25 @@ def test_reapply_tracked_json(project: ProjectManager, action: str) -> None:
 
     for _ in range(2):
         step(project, "reapply", spec, before)
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
+def test_flow_yaml_task_remains_text(project: ProjectManager, value: str) -> None:
+    directory = project.project_dir
+    source = directory.parent / "revision.yaml"
+    source.write_text('{"task": ' + value + '}', encoding="utf-8")
+    apply(directory, source, "yaml")
+    assert (directory / "task.md").read_text(encoding="utf-8") == value
+    step(project, "reapply", DEFAULT | {"task": value}, snapshot(directory))
+
+
+def test_reapply_preserves_crlf(project: ProjectManager) -> None:
+    directory = project.project_dir
+    tracked = step(project, "crlf", DEFAULT, snapshot(directory))
+    before = snapshot(directory)
+    assert b"\r\n" in before["build_spec.yaml"]
+    step(project, "reapply", tracked, before)
+    assert snapshot(directory)["build_spec.yaml"] == before["build_spec.yaml"]
 
 
 @pytest.mark.parametrize("action", [*INVALID, *STOP])
