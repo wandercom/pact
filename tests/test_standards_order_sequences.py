@@ -114,6 +114,32 @@ def test_one_reversal(tmp_project: ProjectManager):
     assert after == before
 
 
+@pytest.mark.parametrize("west_type", ["str", " str"])
+def test_tile_type_whitespace_reversal(tmp_project: ProjectManager, west_type: str):
+    west = _make_contract("west")
+    west.types[0].fields[1].type_ref = west_type
+    tmp_project.save_contract(west)
+    reader = ProjectManager(tmp_project.project_dir)
+    contracts = {}
+    for key in _ORDERS:
+        contract = reader.load_contract(key)
+        assert contract is not None
+        contracts[key] = contract
+
+    snapshots = []
+    for order in (contracts, dict(reversed(contracts.items()))):
+        standards = collect_standards(order)
+        tmp_project.standards_path.write_text(json.dumps(standards.to_dict()))
+        saved = GlobalStandards.from_dict(json.loads(tmp_project.standards_path.read_text()))
+        snapshots.append((saved.shared_types, render_standards_brief(saved)))
+
+    assert snapshots[0] == snapshots[1]
+    shared_types, brief = snapshots[0]
+    assert shared_types == {"Cell": "struct(depth: int, tile: str)"}
+    assert "- `Cell`: struct(depth: int, tile: str)" in brief.splitlines()
+    assert contracts["west"].types[0].fields[1].type_ref == west_type
+
+
 @pytest.mark.parametrize("second_type", ["str", " str"])
 def test_repeated_field_reversal(tmp_project: ProjectManager, second_type: str):
     reader = ProjectManager(tmp_project.project_dir)

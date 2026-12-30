@@ -73,8 +73,10 @@ def collect_standards(
             type_usage[t.name] += 1
             if t.name not in type_defs:
                 if t.fields:
+                    # Keep repeated names distinguishable by their original spelling.
+                    counts = Counter(field.name for field in t.fields)
                     fields_str = ", ".join(
-                        f"{f.name}: {f.type_ref}"
+                        f"{f.name}: {f.type_ref if counts[f.name] > 1 else f.type_ref.strip()}"
                         for f in sorted(
                             t.fields, key=lambda field: (field.name, field.type_ref)
                         )
