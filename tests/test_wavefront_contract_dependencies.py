@@ -1,4 +1,8 @@
 """Contract readiness for explicitly registered wavefront dependencies."""
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
 from pact.schemas import ComponentContract, DecompositionTree
 from pact.wavefront import WavefrontScheduler
 from tests.test_wavefront import _make_tree
@@ -81,6 +85,81 @@ def test_blocked_contract_does_not_take_the_only_slot():
     assert ws.compute_ready_set() == [("zinc", "contract")]
     ws.advance("zinc", "contract")
     assert ws.compute_ready_set() == [("amber", "contract")]
+
+
+def _ready_during_update(monkeypatch, ws, before_id, update):
+    """Run an update just before the scan selects this component's next phase."""
+    next_phase = ws._next_phase
+
+    def interleave(state):
+        if state.component_id == before_id:
+            worker.submit(update).result(timeout=5)
+        return next_phase(state)
+
+    with ThreadPoolExecutor(max_workers=1) as worker, monkeypatch.context() as patch:
+        patch.setattr(ws, "_next_phase", interleave)
+        return ws.compute_ready_set()
+
+
+@pytest.mark.parametrize("attached", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+def test_contract_completion_during_ready_scan(monkeypatch, registered, attached):
+    tree = _tree("root", ["glaze", "clay"])
+    if attached:
+        tree.nodes["clay"].contract = ComponentContract(
+            component_id="clay", name="clay", description="Clay",
+        )
+    ws = WavefrontScheduler(tree, max_concurrent=1)
+    if registered:
+        ws.set_dependencies("glaze", ["clay"])
+
+    before = [("clay", "contract")]
+    after = [("glaze", "contract")]
+    assert ws.compute_ready_set() == before
+    # Glaze has already been considered when the other thread finishes clay.
+    during = _ready_during_update(
+        monkeypatch, ws, "clay", lambda: ws.advance("clay", "contract"),
+    )
+    assert ws.compute_ready_set() == after
+    assert during in (before, after)
+
+
+def test_dependency_added_after_completion_during_ready_scan(monkeypatch):
+    ws = WavefrontScheduler(_tree("root", ["amber", "zinc"]), max_concurrent=1)
+    deps: list[str] = []
+    ws.set_dependencies("amber", deps)
+
+    def finish_and_link():
+        ws.advance("zinc", "contract")
+        deps.append("zinc")
+
+    expected = [("amber", "contract")]
+    assert ws.compute_ready_set() == expected
+    assert _ready_during_update(monkeypatch, ws, "amber", finish_and_link) == expected
+    assert deps == ["zinc"]
+    assert ws.compute_ready_set() == expected
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_shared_dependencies_cleared_during_ready_scan(monkeypatch, in_place):
+    ws = WavefrontScheduler(_tree("root", ["amber", "beech", "clay"]), max_concurrent=1)
+    deps = ["clay"]
+    ws.set_dependencies("amber", deps)
+    ws.set_dependencies("beech", deps)
+
+    def clear_dependencies():
+        if in_place:
+            deps.clear()
+        else:
+            ws.set_dependencies("amber", [])
+            ws.set_dependencies("beech", [])
+
+    before = [("clay", "contract")]
+    after = [("amber", "contract")]
+    assert ws.compute_ready_set() == before
+    during = _ready_during_update(monkeypatch, ws, "beech", clear_dependencies)
+    assert ws.compute_ready_set() == after
+    assert during in (before, after)
 
 
 def test_registering_dependency_changes_the_next_ready_set():
