@@ -126,6 +126,26 @@ class BoundaryRegister(BaseModel):
 # ── Matching helpers ──────────────────────────────────────────────────
 
 
+def _file_lines(text: str) -> tuple[list[str], str | None]:
+    """Split on LF, CRLF and CR, keeping the LF-only view if numbering differs."""
+    text = text.replace("\r\n", "\n")
+    lf_text = text if "\r" in text else None
+    return text.replace("\r", "\n").split("\n"), lf_text
+
+
+def _other_lf_match(lf_text: str, line_no: int, value: str) -> bool:
+    """Could this LF-only line number refer to another matching source line?"""
+    first_line = 1
+    for lf_no, group in enumerate(lf_text.split("\n", line_no), start=1):
+        if lf_no == line_no:
+            return any(
+                number != line_no and contains_token(content, value)
+                for number, content in enumerate(group.split("\r"), start=first_line)
+            )
+        first_line += 1 + group.count("\r")
+    return False
+
+
 def contains_token(haystack: str, value: str) -> bool:
     """True if ``value`` occurs in ``haystack`` as a whole token.
 
@@ -389,15 +409,23 @@ def _verify_record(
     if kind == "file":
         if line_no is None:
             return errors
-        lines = text.split("\n")
+        lines, lf_text = _file_lines(text)
         if line_no > len(lines):
             errors.append(
                 f"{where}: line {_field_text(line_no)} is beyond the end of '{path}' ({len(lines)} lines)"
             )
             return errors
-        cited = lines[line_no - 1].rstrip("\r")
-        if not contains_token(cited, value):
+        if not contains_token(lines[line_no - 1], value):
             errors.append(f"{where}: '{path}' line {line_no} does not contain {value!r} as a token")
+        elif (
+            lf_text is not None
+            and rec.get("line_numbering") != "universal"
+            and _other_lf_match(lf_text, line_no, value)
+        ):
+            errors.append(
+                f"{where}: '{path}' line {line_no} is ambiguous because LF-only numbering "
+                f"could identify another match for {value!r}. Get a fresh citation with 'pact boundary cite'"
+            )
     else:
         if not contains_token(text, value):
             errors.append(f"{where}: observation '{path}' does not contain {value!r} as a token")
@@ -645,10 +673,10 @@ def cite_record(
     text = data.decode("utf-8", errors="replace")
 
     if kind == "file":
-        lines = text.split("\n")
+        lines, lf_text = _file_lines(text)
         if line is None:
             for number, content in enumerate(lines, start=1):
-                if contains_token(content.rstrip("\r"), value):
+                if contains_token(content, value):
                     line = number
                     break
             else:
@@ -656,9 +684,12 @@ def cite_record(
         else:
             if line < 1 or line > len(lines):
                 raise CiteError(f"line {line} is outside '{path}' ({len(lines)} lines)")
-            if not contains_token(lines[line - 1].rstrip("\r"), value):
+            if not contains_token(lines[line - 1], value):
                 raise CiteError(f"'{path}' line {line} does not contain {value!r} as a token")
-        return {"kind": "file", "path": path, "line": line, "sha256": digest}
+        record = {"kind": "file", "path": path, "line": line, "sha256": digest}
+        if lf_text is not None:
+            record["line_numbering"] = "universal"
+        return record
 
     if not contains_token(text, value):
         raise CiteError(f"observation '{path}' does not contain {value!r} as a token")
