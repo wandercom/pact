@@ -13,6 +13,7 @@ from typing import TypeVar
 from pydantic import BaseModel, ValidationError
 
 from pact.budget import BudgetExceeded, BudgetTracker, estimate_tokens
+from pact.schemas import AnswerSource, InterviewResult
 
 logger = logging.getLogger(__name__)
 
@@ -24,11 +25,42 @@ def _token_count(usage: object, field: str) -> int:
     return count if isinstance(count, int) and count > 0 else 0
 
 
+def _serialize_interview(interview: InterviewResult) -> str:
+    """Serialize the reply without local data added by bind_questions()."""
+    audits: dict = {"__all__": {"row_id"}}
+    exclude: dict = {"question_rows": True, "revision": True, "audited_answers": audits}
+    # After binding, omitted questions and an explicit empty list look alike.
+    if not interview.questions:
+        exclude["questions"] = True
+
+    # An unplaced answer can cause binding to append one fallback audit per
+    # matching row. Exclude only those trailing records, preserving originals.
+    unplaced = {a.answer for a in interview.audited_answers if not a.row_id}
+    if unplaced:
+        fallbacks = [
+            {
+                "question_id": f"q_{i:03d}", "row_id": row.id, "answer": answer,
+                "source": AnswerSource.UNKNOWN, "confidence": 0.0,
+            }
+            for i, row in enumerate(interview.question_rows)
+            if (answer := interview.user_answers.get(row.text)) in unplaced
+        ]
+        count = len(fallbacks)
+        if count and [
+            a.model_dump(exclude_unset=True) for a in interview.audited_answers[-count:]
+        ] == fallbacks:
+            audits.update(dict.fromkeys(range(-count, 0), True))
+
+    return interview.model_dump_json(exclude_unset=True, exclude=exclude)
+
+
 def _serialize_parsed(parsed: object) -> str:
     """Supply text for token estimation when Gemini only returns a parsed result."""
     if parsed is None:
         return ""
     try:
+        if isinstance(parsed, InterviewResult):
+            return _serialize_interview(parsed)
         if isinstance(parsed, BaseModel):
             return parsed.model_dump_json(exclude_unset=True)
         return json.dumps(parsed)

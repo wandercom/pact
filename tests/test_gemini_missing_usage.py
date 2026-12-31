@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from pact.agents.base import AgentBase
 from pact.backends.gemini import GeminiBackend
 from pact.budget import BudgetExceeded, BudgetTracker, estimate_tokens
+from pact.decomposer import run_interview
+from pact.schemas import InterviewResult
 from pact.schemas_shaping import Appetite, Place, ShapingPitch
 
 
@@ -168,6 +172,87 @@ def test_parsed_pitch_fits_budget_for_only_the_supplied_fields(gemini):
     assert result == pitch
     assert (in_tok, out_tok) == budget.project_tokens == (250, expected)
     generate.assert_awaited_once()
+
+
+@pytest.mark.parametrize("with_text", [True, False], ids=["with-text", "parsed-only"])
+def test_interview_budget_excludes_local_question_rows(gemini, with_text):
+    backend, generate, budget = gemini
+    agent = AgentBase.__new__(AgentBase)
+    agent._backend = backend
+    budget.set_model_pricing("gemini-2.5-flash")
+    budget.per_project_cap = 0.00049
+    text = '{"questions":["Which jars?"]}'
+    generate.return_value = _make_mock_response(
+        text=text if with_text else None,
+        parsed=InterviewResult.model_validate_json(text),
+        prompt_tokens=1500,
+        output_tokens=12,
+    )
+
+    result = asyncio.run(run_interview(agent, "Sort jars", processing_register="pragmatic"))
+
+    assert result.questions[0] == "Which jars?"
+    assert result.question_rows[0].text == "Which jars?"
+    assert budget.project_tokens == (1500, 12)
+    assert budget.project_spend == pytest.approx(0.00048)
+    generate.assert_awaited_once()
+
+
+@pytest.mark.parametrize("with_rows", [False, True], ids=["new-rows", "existing-rows"])
+@pytest.mark.parametrize("text", [
+    pytest.param('{}', id="empty-interview"),
+    pytest.param('{"risks":["Slips"],"approved":false,"audited_answers":[]}', id="no-questions"),
+    pytest.param('{"questions":["Which jars?","Which jars?"]}', id="repeated-questions"),
+    pytest.param(
+        '{"questions":["Which jars?"],"audited_answers":[{"question_id":" Q1 ",'
+        '"answer":"Green","source":"unknown","confidence":0.0}]}',
+        id="bound-answer",
+    ),
+    pytest.param(
+        '{"questions":["Which jars?"],"user_answers":{"Which jars?":"green"},'
+        '"audited_answers":[{"question_id":"q_123","answer":"green",'
+        '"source":"user_interactive","confidence":1.0}]}',
+        id="unplaced-answer",
+    ),
+    pytest.param(
+        '{"questions":["Jars?","Jars?"],"user_answers":{"Jars?":"green"},'
+        '"audited_answers":[{"question_id":"q_123","answer":"green",'
+        '"source":"user_interactive","confidence":1.0},{"question_id":"q_000",'
+        '"answer":"green","source":"unknown","confidence":0.0,"matched_assumption":null}]}',
+        id="supplied-unknown-answer",
+    ),
+])
+def test_parsed_interview_estimate_preserves_only_supplied_content(gemini, text, with_rows):
+    backend, generate, budget = gemini
+    interview = InterviewResult.model_validate_json(text)
+    if with_rows:
+        interview = InterviewResult(question_rows=interview.question_rows, **json.loads(text))
+    before = interview.model_dump_json()
+    generate.return_value = _make_mock_response(parsed=interview, prompt_tokens=1500)
+
+    result, in_tok, out_tok = asyncio.run(backend.assess(InterviewResult, "Sort jars", "Plan"))
+
+    assert result is interview
+    assert result.model_dump_json() == before
+    assert (in_tok, out_tok) == budget.project_tokens == (1500, estimate_tokens(text))
+    generate.assert_awaited_once()
+
+
+def test_unplaced_answer_is_counted_when_rows_are_already_bound(gemini):
+    backend, generate, budget = gemini
+    text = (
+        '{"questions":["Jars?"],"user_answers":{"Jars?":"green"},'
+        '"audited_answers":[{"question_id":"q_123","answer":"green",'
+        '"source":"user_interactive","confidence":1.0}]}'
+    )
+    rows = InterviewResult(questions=["Jars?"]).question_rows
+    interview = InterviewResult(question_rows=rows, **json.loads(text))
+    generate.return_value = _make_mock_response(parsed=interview, prompt_tokens=1500)
+
+    result, _, _ = asyncio.run(backend.assess(InterviewResult, "Sort jars", "Plan"))
+
+    assert len(result.audited_answers) == 1
+    assert budget.project_tokens == (1500, estimate_tokens(text))
 
 
 def test_thinking_tokens_exceed_budget_before_retry_without_candidate_count(gemini):
