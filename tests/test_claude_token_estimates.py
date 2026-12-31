@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import contextmanager
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
@@ -65,6 +65,67 @@ def test_assess_charges_complete_response():
 
     assert result == (report, 5_000, 1)
     assert budget.project_tokens == (5_000, estimate_tokens(raw))
+
+
+def test_assess_accepts_valid_timeout_summary_at_project_cap():
+    budget = BudgetTracker(per_project_cap=5.00, input_cost_per_million=1_000)
+    backend = ClaudeCodeBackend(budget=budget)
+    report = ResearchReport(task_summary="The operation timed out.")
+
+    with _claude_call(budget, report.model_dump(), 5_000, 200):
+        result = asyncio.run(backend.assess(ResearchReport, "a" * 9_000, "Summarize the task"))
+
+    assert result == (report, 5_000, 200)
+    assert budget.project_tokens == (5_000, 200)
+    assert budget.project_spend == 5.00
+
+
+def test_assess_charges_both_responses_when_retry_exceeds_project_cap():
+    budget = BudgetTracker(per_project_cap=5.00, input_cost_per_million=1_000)
+    backend = ClaudeCodeBackend(budget=budget)
+    task = "a" * 9_000
+    responses = [
+        json.dumps(
+            {"result": result, "input_tokens": 2, "output_tokens": 1},
+            separators=(",", ":"),
+        )
+        for result in ("The operation timed out.", '{"task_summary":"ok"}')
+    ]
+    proc = MagicMock(returncode=0)
+    proc.communicate = AsyncMock(side_effect=[(raw.encode(), b"") for raw in responses])
+
+    with (
+        patch("pact.backends.claude_code.AgentRuntimeSpec.env", return_value={}),
+        patch("asyncio.create_subprocess_exec", return_value=proc) as execute,
+        patch.object(budget, "record_tokens", wraps=budget.record_tokens) as charge,
+        pytest.raises(BudgetExceeded),
+    ):
+        asyncio.run(backend.assess(ResearchReport, task, "Summarize the task"))
+
+    assert execute.await_count == 2
+    submitted = _assessment_prompt(execute)
+    assert task in submitted
+    assert charge.call_args_list == [
+        call(estimate_tokens(submitted), estimate_tokens(raw)) for raw in responses
+    ]
+    assert budget.project_tokens == (
+        2 * estimate_tokens(submitted), sum(estimate_tokens(raw) for raw in responses),
+    )
+    assert budget.is_exceeded()
+
+
+def test_assess_stops_before_retry_when_first_response_exceeds_project_cap():
+    budget = BudgetTracker(per_project_cap=1.00, input_cost_per_million=1_000)
+    backend = ClaudeCodeBackend(budget=budget)
+
+    with _claude_call(budget, "The operation timed out.", 2, 1) as (execute, raw):
+        with pytest.raises(BudgetExceeded):
+            asyncio.run(backend.assess(ResearchReport, "a" * 9_000, "Summarize the task"))
+
+    assert budget.project_tokens == (
+        estimate_tokens(_assessment_prompt(execute)), estimate_tokens(raw),
+    )
+    assert budget.is_exceeded()
 
 
 def test_implement_charges_prompt_with_worker_instructions():

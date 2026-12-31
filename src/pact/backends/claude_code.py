@@ -147,14 +147,7 @@ class ClaudeCodeBackend:
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"Failed to parse claude CLI output: {exc}") from exc
 
-        result_text = cli_response.get("result", raw)
-        if isinstance(result_text, str):
-            data = self._extract_json(result_text)
-        elif isinstance(result_text, dict):
-            data = result_text
-        else:
-            raise RuntimeError(f"Unexpected result type: {type(result_text)}")
-
+        # Charge this attempt before extracting the result, which can trigger a retry.
         in_tok = cli_response.get("input_tokens", 0)
         out_tok = cli_response.get("output_tokens", 0)
 
@@ -164,6 +157,14 @@ class ClaudeCodeBackend:
             response_text=raw,
         ):
             raise BudgetExceeded(f"Budget exceeded after {in_tok}+{out_tok} tokens")
+
+        result_text = cli_response.get("result", raw)
+        if isinstance(result_text, str):
+            data = self._extract_json(result_text)
+        elif isinstance(result_text, dict):
+            data = result_text
+        else:
+            raise RuntimeError(f"Unexpected result type: {type(result_text)}")
 
         return schema.model_validate(data), in_tok, out_tok
 
