@@ -20,7 +20,7 @@ from pact.backends.agent_runtime import (
     build_claude_implement_command,
     wrap_worker_prompt,
 )
-from pact.budget import BudgetExceeded, BudgetTracker
+from pact.budget import BudgetExceeded, BudgetTracker, _exact, _spend_lock
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -29,6 +29,15 @@ logger = logging.getLogger(__name__)
 
 def _is_token_count(value: object) -> bool:
     return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
+
+
+def _retry_budget_exceeded(budget: BudgetTracker) -> bool:
+    with _spend_lock:
+        if budget.is_exceeded():
+            return True
+        # Match record_tokens because daily_spend can round an overage down to the cap.
+        budget._maybe_reset_day()
+        return _exact(budget._daily_spend) > _exact(budget.daily_cap)
 
 
 class ClaudeCodeBackend:
@@ -70,6 +79,9 @@ class ClaudeCodeBackend:
             except RuntimeError as exc:
                 last_err = exc
                 if "timed out" in str(exc) and attempt < self._max_retries - 1:
+                    # Another worker may have exhausted the budget while this call ran.
+                    if _retry_budget_exceeded(self._budget):
+                        raise BudgetExceeded("Budget exceeded before retry") from exc
                     logger.warning(
                         "Attempt %d/%d timed out, retrying...",
                         attempt + 1, self._max_retries,

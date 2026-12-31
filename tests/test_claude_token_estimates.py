@@ -40,8 +40,8 @@ def _assessment_prompt(execute):
 
 
 @contextmanager
-def _assessment_attempts(budget, *attempts):
-    processes = []
+def _assessment_attempts(budget, *attempts, first_process=None):
+    processes = [first_process] if first_process is not None else []
     for returncode, stdout, stderr in attempts:
         proc = MagicMock(returncode=returncode)
         proc.communicate = AsyncMock(return_value=(stdout, stderr))
@@ -181,6 +181,83 @@ def test_assess_retries_cli_timeout_without_a_response(stdout):
     charge.assert_called_once_with(
         estimate_tokens(_assessment_prompt(execute)), estimate_tokens(retry.decode()),
     )
+
+
+@pytest.mark.parametrize("project_cap, daily_cap, retry", [
+    (1.00, 50.00, False),
+    (10.00, 1.00, False),
+    (10.00, 50.00, True),
+])
+def test_assess_rechecks_shared_budget_before_timeout_retry(project_cap, daily_cap, retry):
+    budget = BudgetTracker(
+        per_project_cap=project_cap, daily_cap=daily_cap, input_cost_per_million=1_000,
+    )
+    backend = ClaudeCodeBackend(budget=budget)
+    raw = b'{"result":{"task_summary":"ok"},"input_tokens":2,"output_tokens":1}'
+
+    async def assess(letter):
+        result = backend.assess(ResearchReport, letter * 9_000, "Summarize the task")
+        if retry:
+            assert await result == (ResearchReport(task_summary="ok"), 2, 1)
+        else:
+            with pytest.raises(BudgetExceeded):
+                await result
+
+    async def timeout():
+        # Finish b while a's first CLI process is still in flight.
+        await asyncio.create_task(assess("b"))
+        return b"", b"timed out"
+
+    first = MagicMock(returncode=1)
+    first.communicate = timeout
+    with _assessment_attempts(
+        budget, (0, raw, b""), (0, raw, b""), first_process=first,
+    ) as (execute, charge):
+        asyncio.run(assess("a"))
+
+    assert execute.await_count == (3 if retry else 2)
+    submitted = [args[args.index("-p") + 1] for args, _ in execute.await_args_list]
+    assert "a" * 9_000 in submitted[0]
+    assert "b" * 9_000 in submitted[1]
+    if retry:
+        assert submitted[2] == submitted[0]
+    output_tokens = estimate_tokens(raw.decode())
+    assert charge.call_args_list == [
+        call(estimate_tokens(prompt), output_tokens) for prompt in submitted[1:]
+    ]
+    assert budget.project_tokens == (
+        sum(estimate_tokens(prompt) for prompt in submitted[1:]),
+        (2 if retry else 1) * output_tokens,
+    )
+    assert budget.project_spend == budget.tokens_to_dollars(*budget.project_tokens)
+
+
+@pytest.mark.parametrize("cap", ["per_project_cap", "daily_cap"])
+@pytest.mark.parametrize("input_rate, retry", [(1.00, True), (1.0000000000000002, False)])
+def test_assess_retry_checks_exact_spend_after_timeout_cleanup(cap, input_rate, retry):
+    budget = BudgetTracker(
+        input_cost_per_million=input_rate, output_cost_per_million=2, **{cap: 0.025},
+    )
+    backend = ClaudeCodeBackend(budget=budget)
+    raw = b'{"result":{"task_summary":"ok"},"input_tokens":2,"output_tokens":1}'
+
+    async def wait():
+        # Both charges display as $0.025. Only the second rate exceeds the cap.
+        assert budget.record_tokens(5_000, 10_000) is retry
+        assert budget.project_spend == budget.daily_spend == getattr(budget, cap)
+
+    first = MagicMock(pid=123)
+    first.communicate = AsyncMock(side_effect=asyncio.TimeoutError)
+    first.wait = AsyncMock(side_effect=wait)
+    with _assessment_attempts(budget, (0, raw, b""), first_process=first) as (execute, charge):
+        # At exact equality the retry itself puts spend over the cap.
+        with pytest.raises(BudgetExceeded):
+            asyncio.run(backend.assess(ResearchReport, "Sort tiles", "Summarize the task"))
+
+    first.kill.assert_called_once_with()
+    first.wait.assert_awaited_once()
+    assert execute.await_count == (2 if retry else 1)
+    assert charge.call_count == (2 if retry else 1)
 
 
 def test_assess_failed_cli_usage_can_stop_retry_at_daily_limit():
