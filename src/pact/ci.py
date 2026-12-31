@@ -147,9 +147,13 @@ from tempfile import TemporaryDirectory
 runner = '''
 import json
 import sys
+from importlib import reload
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+from types import ModuleType
 
 import pytest
+from _pytest.pathlib import ImportPathMismatchError
 
 root, component, report, *selected = map(Path, sys.argv[1:])
 tests = Path("tests").absolute()
@@ -166,6 +170,10 @@ explicit = set(selected).union(parent for path in selected for parent in path.pa
 class Selection:
     loop_finished = False
     collected = None
+
+    def __init__(self):
+        self.module_files = {{}}
+        self.isolated = {{}}
 
     def pytest_cmdline_main(self, config):
         config.args = [str(root)]
@@ -196,12 +204,73 @@ class Selection:
             self.collected = 0
             return 0
 
-        # Nested suites may share a basename as well as session fixtures.
-        modules = [path.name for path in files if path.suffix == ".py"]
-        if len(modules) != len(set(modules)):
-            config.option.importmode = "importlib"
-            # importlib leaves test-local helpers off sys.path.
-            sys.path.extend(sorted({{str(path.parent) for path in files}}))
+    def pytest_collectstart(self, collector):
+        # Keep imports inside the collector so pytest reports collection errors.
+        if isinstance(collector, pytest.Module) and collector.path.suffix == ".py":
+            load = collector._getobj
+            collector._getobj = lambda: self.load_test(collector, load)
+
+    def load_test(self, collector, load):
+        path = collector.path
+        try:
+            module = load()
+        except collector.CollectError as exc:
+            # Prepend and append reject a name bound to another file.
+            if not isinstance(exc.__cause__, ImportPathMismatchError):
+                raise
+            module = sys.modules.get(exc.__cause__.args[0])
+            if id(module) not in self.module_files:
+                raise
+
+        # Importlib can silently reuse a test (e.g. v1.0 and v1_0). Compare
+        # the actual module and file, keeping aliases of one file together.
+        if not isinstance(module, ModuleType):
+            return module
+        previous = self.module_files.setdefault(id(module), path)
+        if previous == path or path.samefile(previous):
+            return module
+
+        plugins = collector.config.pluginmanager
+        prefix = ""
+        init = path.parent / "__init__.py"
+        if path != init and init.is_file():
+            # The first import may have left a namespace placeholder where
+            # the second file needs its real package for relative imports.
+            parent = sys.modules.get(getattr(module.__spec__, "parent", None))
+            origin = getattr(getattr(parent, "__spec__", None), "origin", None)
+            if origin and Path(origin).is_dir():
+                parent = reload(parent)
+                origin = parent.__spec__.origin
+            if not origin or not init.samefile(origin):
+                parent = self.load_file(plugins, init)
+            prefix = parent.__name__ + "."
+        return self.load_file(plugins, path, prefix)
+
+    def load_file(self, plugins, path, prefix=""):
+        # Load the exact file under a distinct name, retaining pytest's
+        # assertion rewriting and the component's session fixtures.
+        info = path.stat()
+        key = info.st_dev, info.st_ino
+        if key in self.isolated:
+            return self.isolated[key]
+        name = prefix + "_pact_test_" + str(len(self.isolated))
+        while name in sys.modules:
+            name += "_"
+        hook = plugins.rewrite_hook
+        spec = spec_from_file_location(
+            name, path, loader=hook if hasattr(hook, "exec_module") else None,
+            submodule_search_locations=[] if path.name == "__init__.py" else None,
+        )
+        module = module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+            plugins.consider_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+        self.isolated[key] = module
+        return module
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_ignore_collect(self, collection_path):

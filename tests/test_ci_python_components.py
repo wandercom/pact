@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import yaml
 
 from pact.ci import generate_ci_workflow
@@ -300,6 +301,186 @@ def test_nested_tests_share_the_component_session_fixture(tmp_path):
     _write(tmp_path, "tests/wren/goodhart/goodhart_test.py", _case("test_song", "song"))
 
     result = _run_step(tmp_path, "setup", "wren", "song")
+    assert result.returncode == 0, result.stdout
+
+
+def test_same_named_unpackaged_modules_share_the_component_session(tmp_path):
+    _session_fixture(tmp_path, "tests/wren/conftest.py")
+    _write(tmp_path, "tests/wren/contract_test.py", _case("test_size", "wren"))
+    _write(tmp_path, "tests/wren/first/test_size.py", _case("test_first", "first"))
+    _write(tmp_path, "tests/wren/second/test_size.py", _case("test_second", "second"))
+
+    result = _run_step(tmp_path, "setup", "wren", "first", "second")
+    assert result.returncode == 0, result.stdout
+
+
+def test_dotted_directory_does_not_mask_a_failing_package_module(tmp_path):
+    _write(tmp_path, "pytest.ini", "")
+    _write(tmp_path, "tests/__init__.py", "")
+    _write(tmp_path, "tests/wren/__init__.py", "")
+    _write(tmp_path, "tests/wren/v1_0/__init__.py", "")
+    _write(tmp_path, "tests/test_overview.py", _case("test_overview", "overview"))
+    _write(tmp_path, "tests/wren/contract_test.py", _case("test_size", "wren"))
+    _write(tmp_path, "tests/wren/v1.0/test_size.py", _case("test_first", "first"))
+    _write(
+        tmp_path, "tests/wren/v1_0/test_size.py",
+        _case("test_second", "second", "assert 4 == 5"),
+    )
+
+    result = _run_step(tmp_path, "overview", "wren", "first", "second")
+    assert result.returncode == 1, result.stdout
+    assert "assert 4 == 5" in result.stdout
+
+
+def test_package_with_same_filename_does_not_shadow_a_local_helper(tmp_path):
+    _write(tmp_path, "tests/wren/contract_test.py", _case("test_size", "wren"))
+    _write(tmp_path, "tests/wren/alpha/__init__.py", "")
+    _write(tmp_path, "tests/wren/alpha/helper.py", "tone = 'gray'\n")
+    _write(tmp_path, "tests/wren/alpha/test_size.py", _case("test_first", "first"))
+    _write(tmp_path, "tests/wren/zeta/helper.py", "tone = 'amber'\n")
+    _write(
+        tmp_path, "tests/wren/zeta/test_size.py",
+        "import helper\n" + _case("test_second", "second", "assert helper.tone == 'amber'"),
+    )
+
+    result = _run_step(tmp_path, "wren", "first", "second")
+    assert result.returncode == 0, result.stdout
+
+
+def test_same_file_under_two_paths_is_imported_once(tmp_path):
+    _write(tmp_path, "tests/wren/contract_test.py", _case("test_size", "wren"))
+    _write(
+        tmp_path, "tests/wren/first/test_size.py",
+        "open('imported', 'x').close()\n" + _case("test_size", "size"),
+    )
+    alias = tmp_path / "tests/wren/second/test_size.py"
+    alias.parent.mkdir()
+    alias.symlink_to("../first/test_size.py")
+
+    result = _run_step(tmp_path, "wren", "size", "size")
+    assert result.returncode == 0, result.stdout
+    assert "first/test_size.py::test_size PASSED" in result.stdout
+    assert "second/test_size.py::test_size PASSED" in result.stdout
+
+
+@pytest.mark.parametrize("mode", ["prepend", "append", "importlib"])
+def test_nested_modules_keep_distinct_identities_in_each_import_mode(tmp_path, mode):
+    _write(tmp_path, "pytest.ini", f"[pytest]\naddopts = --import-mode={mode}\n")
+    _write(tmp_path, "tests/wren/contract_test.py", _case("test_size", "wren"))
+    for folder in ("v1.0", "v1_0"):
+        _write(
+            tmp_path, f"tests/wren/{folder}/test_size.py",
+            "import sys\n"
+            + _case("test_size", folder, "assert sys.modules[__name__].__file__ == __file__"),
+        )
+
+    result = _run_step(tmp_path, "wren", "v1.0", "v1_0")
+    assert result.returncode == 0, result.stdout
+
+
+def test_importlib_keeps_distinct_dotted_filenames_in_package_and_plain_directory(tmp_path):
+    _write(tmp_path, "pytest.ini", "[pytest]\naddopts = --import-mode=importlib\n")
+    _write(tmp_path, "tests/__init__.py", "")
+    _write(tmp_path, "tests/wren/__init__.py", "")
+    _write(tmp_path, "tests/wren/v1_0/__init__.py", "")
+    _write(tmp_path, "tests/wren/contract_test.py", _case("test_size", "wren"))
+    _write(tmp_path, "tests/wren/v1.0/test_size.v1.py", _case("test_first", "first"))
+    _write(tmp_path, "tests/wren/v1_0/test_size.v1.py", _case("test_second", "second"))
+
+    result = _run_step(tmp_path, "wren", "first", "second")
+    assert result.returncode == 0, result.stdout
+
+
+def test_ignored_file_does_not_change_import_name(tmp_path):
+    _write(
+        tmp_path, "pytest.ini",
+        "[pytest]\naddopts = --import-mode=importlib\nnorecursedirs = v1_0\n",
+    )
+    _write(tmp_path, "tests/wren/contract_test.py", _case("test_size", "wren"))
+    _write(
+        tmp_path, "tests/wren/v1.0/test_size.py",
+        _case("test_size", "first", "assert __name__ == 'tests.wren.v1_0.test_size'"),
+    )
+    _write(tmp_path, "tests/wren/v1_0/test_size.py", _case("test_ignored", "ignored"))
+
+    result = _run_step(tmp_path, "wren", "first")
+    assert result.returncode == 0, result.stdout
+
+
+def test_duplicate_file_is_not_replaced_by_a_same_named_package(tmp_path):
+    _write(tmp_path, "tests/wren/contract_test.py", _case("test_size", "wren"))
+    _write(tmp_path, "tests/wren/first/test_size.py", _case("test_first", "first"))
+    _write(tmp_path, "tests/wren/second/test_size/__init__.py", "")
+    _write(
+        tmp_path, "tests/wren/second/test_size.py",
+        _case("test_second", "second", "assert len('wren') == 5"),
+    )
+
+    result = _run_step(tmp_path, "wren", "first", "second")
+    assert result.returncode == 1, result.stdout
+    assert "assert 4 == 5" in result.stdout
+
+
+def test_importlib_does_not_depend_on_module_file_metadata(tmp_path):
+    _write(tmp_path, "pytest.ini", "[pytest]\naddopts = --import-mode=importlib\n")
+    _write(tmp_path, "tests/wren/contract_test.py", _case("test_size", "wren"))
+    _write(
+        tmp_path, "tests/wren/test_metadata.py",
+        "__file__ = []\n"
+        "def test_metadata():\n"
+        "    with open('metadata.ran', 'a') as log:\n"
+        "        print('metadata', file=log)\n",
+    )
+
+    result = _run_step(tmp_path, "wren", "metadata")
+    assert result.returncode == 0, result.stdout
+
+
+def test_module_identity_does_not_require_hashable_objects(tmp_path):
+    _write(
+        tmp_path, "tests/wren/contract_test.py",
+        "import sys\nfrom types import ModuleType\n\n"
+        "class Suite(ModuleType):\n"
+        "    __hash__ = None\n\n"
+        "sys.modules[__name__].__class__ = Suite\n"
+        + _case("test_contract", "contract"),
+    )
+    _write(
+        tmp_path, "tests/wren/conftest.py",
+        "from types import SimpleNamespace\nimport pytest\n\n"
+        + _case("test_note", "note")
+        + "test_note.__module__ = 'extra'\n\n"
+        "class Notes(pytest.Module):\n"
+        "    def _getobj(self):\n"
+        "        return SimpleNamespace(__name__='extra', test_note=test_note)\n\n"
+        "def pytest_collect_file(file_path, parent):\n"
+        "    if file_path.name == 'extra.py':\n"
+        "        return Notes.from_parent(parent, path=file_path)\n",
+    )
+    _write(tmp_path, "tests/wren/extra.py", "")
+
+    result = _run_step(tmp_path, "contract", "note")
+    assert result.returncode == 0, result.stdout
+
+
+def test_importlib_collision_keeps_package_initialization(tmp_path):
+    _write(tmp_path, "pytest.ini", "[pytest]\naddopts = --import-mode=importlib\n")
+    _write(tmp_path, "tests/__init__.py", "")
+    _write(tmp_path, "tests/wren/__init__.py", "")
+    _write(tmp_path, "tests/wren/contract_test.py", _case("test_size", "wren"))
+    _write(
+        tmp_path, "tests/wren/v1_0/__init__.py",
+        "open('initialized', 'x').close()\ntone = 'amber'\n",
+    )
+    for name in ("size", "color"):
+        _write(tmp_path, f"tests/wren/v1.0/test_{name}.py", _case("test_plain", name))
+        _write(
+            tmp_path, f"tests/wren/v1_0/test_{name}.py",
+            "from . import tone\n"
+            + _case("test_package", f"package-{name}", "assert tone == 'amber'"),
+        )
+
+    result = _run_step(tmp_path, "wren", "size", "color", "package-size", "package-color")
     assert result.returncode == 0, result.stdout
 
 
