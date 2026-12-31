@@ -1,0 +1,299 @@
+"""OpenAPI rate-limit checks across YAML response keys and local references."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from pact.production import initialize_production_pack, validate_production_pack
+from pact.production_static import run_static_checks
+from pact.schemas_production import StaticCheckResult
+from tests.test_attempt_diff import _OPEN, _intercept
+from tests.test_production import _make_ready_pack, _write_yaml
+from tests.test_production_recheck import _validate
+from tests.test_production_static import _result
+
+
+RATE_LIMIT = "static.openapi_rate_limit_shape"
+MISSING_HEADER = "At least one 429 response has no Retry-After header"
+HOLD = "#/components/responses/Hold"
+WAIT = "#/components/responses/Wait"
+DELAY_HEADER = "#/components/headers/Delay"
+DELAY = "#/components/schemas/Delay"
+
+
+def _write_spec(
+    root: Path, paths: dict, *, components: dict | None = None, filename: str = "openapi.yaml",
+) -> None:
+    spec = {
+        "openapi": "3.0.3",
+        "info": {"title": "Ponds", "version": "1"},
+        "components": {
+            "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
+            **(components or {}),
+        },
+        "paths": paths,
+    }
+    path = root / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix == ".json":
+        path.write_text(json.dumps(spec))
+    else:
+        _write_yaml(path, spec)
+
+
+def _get(responses: dict) -> dict:
+    return {"get": {"responses": responses}}
+
+
+def _retry_after(header: object) -> dict:
+    return {"description": "rate limited", "headers": {"Retry-After": header}}
+
+
+def _response(schema: dict) -> dict:
+    return _retry_after({"schema": schema})
+
+
+def _assert_rate_limit(
+    results: list[StaticCheckResult], status: str, severity: str, filename: str = "openapi.yaml",
+) -> None:
+    checks = [check for check in results if check.check_id == RATE_LIMIT]
+    assert len(checks) == 1, checks
+    check = checks[0]
+    assert check.status == status, check
+    assert check.severity == severity
+    assert check.evidence == [filename]
+    if status == "fail":
+        assert check.reason == MISSING_HEADER
+    elif status == "not_detected":
+        assert check.reason == "No 429 response declared"
+
+
+@pytest.fixture
+def no_external_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    def guard(path: Path) -> None:
+        if "delays.yaml" in str(path):
+            pytest.fail(f"Unexpected external reference lookup: {path}")
+
+    _intercept(monkeypatch, [*_OPEN, (os, "open"), (os, "stat"), (os, "lstat")], guard)
+
+
+def test_numeric_429_counts_as_an_error_response(tmp_path: Path) -> None:
+    _write_spec(tmp_path, {"/ponds": _get({429: _response({"type": "integer"})})})
+
+    results = run_static_checks(tmp_path)
+
+    assert _result(results, "static.openapi_error_responses").status == "pass"
+    _assert_rate_limit(results, "pass", "info")
+
+
+@pytest.mark.parametrize("response", [
+    pytest.param({"description": "rate limited"}, id="missing-headers"),
+    pytest.param({"description": "rate limited", "headers": None}, id="null-headers"),
+    pytest.param({"description": "rate limited", "headers": ["Retry-After"]}, id="headers-list"),
+    pytest.param(_retry_after(None), id="null-retry-after"),
+    pytest.param(_retry_after("5"), id="scalar-retry-after"),
+    pytest.param({"description": "rate limited", "headers": {"Other": {}}}, id="unrelated-header"),
+    pytest.param(None, id="null-response"),
+    pytest.param([], id="response-list"),
+])
+def test_numeric_429_requires_retry_after_object(tmp_path: Path, response) -> None:
+    paths = {"/rafts": {"post": {"responses": {429: response}}}}
+    _write_spec(tmp_path, paths, filename="api/openapi.yml")
+
+    _assert_rate_limit(run_static_checks(tmp_path), "fail", "warning", "api/openapi.yml")
+
+
+@pytest.mark.parametrize("west_first", [False, True], ids=["east-first", "west-first"])
+def test_missing_header_across_operations(tmp_path: Path, west_first: bool) -> None:
+    paths = {
+        "/east": _get({"429": _response({"type": "integer"})}),
+        "/west": _get({429: {"description": "rate limited"}}),
+    }
+    if west_first:
+        paths = dict(reversed(paths.items()))
+    _write_spec(tmp_path, paths)
+
+    _assert_rate_limit(run_static_checks(tmp_path), "fail", "warning")
+
+
+@pytest.mark.parametrize("numeric_first", [False, True], ids=["quoted-first", "numeric-first"])
+@pytest.mark.parametrize("numeric, targets", [
+    pytest.param({"description": "rate limited"}, {}, id="missing-headers"),
+    pytest.param({"$ref": HOLD}, {}, id="missing-hold"),
+    pytest.param({"$ref": HOLD}, {"Hold": {"$ref": HOLD}}, id="cyclic-hold"),
+    pytest.param({"$ref": HOLD}, {"Hold": []}, id="malformed-hold"),
+    pytest.param({"$ref": []}, {}, id="malformed-response-ref"),
+    pytest.param(
+        {"$ref": f"delays.yaml{HOLD}"}, {"Hold": _response({"type": "integer"})}, id="external-hold",
+    ),
+])
+def test_quoted_429_cannot_hide_invalid_numeric_429(
+    tmp_path: Path, no_external_lookup, numeric_first, numeric, targets,
+) -> None:
+    responses = {"429": _response({"type": "integer"}), 429: numeric}
+    if numeric_first:
+        responses = dict(reversed(responses.items()))
+    _write_spec(tmp_path, {"/docks": _get(responses)}, components={"responses": targets})
+
+    _assert_rate_limit(run_static_checks(tmp_path), "fail", "warning")
+
+
+@pytest.mark.parametrize("method", ["get", "post", "put", "patch", "delete", "head", "options"])
+def test_numeric_429_cannot_hide_invalid_quoted_429(tmp_path: Path, method: str) -> None:
+    responses = {429: _response({"type": "integer"}), "429": {"description": "rate limited"}}
+    _write_spec(tmp_path, {"/docks": {method: {"responses": responses}}})
+
+    _assert_rate_limit(run_static_checks(tmp_path), "fail", "warning")
+
+
+def test_numeric_429_follows_response_and_header_references(tmp_path: Path) -> None:
+    paths = {"/lilies": _get({429: {"$ref": "#/components/responses/Pause"}})}
+    components = {
+        "responses": {
+            "Pause": {"$ref": "#/components/responses/Rest"},
+            "Rest": _retry_after({"$ref": DELAY_HEADER}),
+        },
+        "headers": {"Delay": {"schema": {"type": "integer"}}},
+    }
+    _write_spec(tmp_path, paths, components=components, filename="openapi.yml")
+
+    _assert_rate_limit(run_static_checks(tmp_path), "pass", "info", "openapi.yml")
+
+
+def test_production_accepts_shared_response_and_schema(tmp_path: Path) -> None:
+    initialize_production_pack(tmp_path)
+    paths = {
+        "/reeds": _get({"429": _response({"type": "integer"}), 429: {"$ref": WAIT}}),
+        "/marsh": _get({"429": {"$ref": WAIT}}),
+    }
+    components = {
+        "responses": {"Wait": _response({"allOf": [{"$ref": DELAY}]})},
+        "schemas": {"Delay": {"type": "integer"}},
+    }
+    _write_spec(tmp_path, paths, components=components)
+    _make_ready_pack(tmp_path)
+
+    report = validate_production_pack(tmp_path)
+
+    _assert_rate_limit(report.static_checks, "pass", "info")
+    assert _result(report.static_checks, "static.openapi_auth_schemes").status == "pass"
+    assert report.passed is True, report.findings
+
+
+@pytest.mark.parametrize("schemas", [
+    pytest.param({}, id="missing-delay"),
+    pytest.param({"Delay": {"$ref": DELAY}}, id="cyclic-delay"),
+    pytest.param({"Delay": {"$ref": f"delays.yaml{DELAY}"}}, id="external-delay"),
+    pytest.param({"Delay": {"$ref": "#/components/schemas/Seconds"}}, id="missing-next-schema"),
+    pytest.param({"Delay": {"allOf": [{"$ref": DELAY}]}}, id="cycle-through-all-of"),
+    pytest.param({"Delay": "integer"}, id="malformed-delay"),
+])
+def test_inline_json_429_checks_later_all_of_member(
+    tmp_path: Path, no_external_lookup, schemas,
+) -> None:
+    schema = {"allOf": [{"type": "integer"}, {"$ref": DELAY}]}
+    paths = {"/shells": _get({"429": _response(schema)})}
+    _write_spec(tmp_path, paths, components={"schemas": schemas}, filename="openapi.json")
+
+    _assert_rate_limit(run_static_checks(tmp_path), "fail", "warning", "openapi.json")
+
+
+@pytest.fixture
+def rushes_pack(tmp_path: Path) -> Path:
+    initialize_production_pack(tmp_path)
+    paths = {"/rushes": _get({"429": _response({"type": "integer"}), 429: {"$ref": WAIT}})}
+    schema = {"allOf": [{"type": "integer"}, {"allOf": [{"$ref": DELAY}]}]}
+    _write_spec(tmp_path, paths, components={"responses": {"Wait": _response(schema)}})
+    _make_ready_pack(tmp_path)
+    return tmp_path
+
+
+def test_missing_nested_schema_blocks_production(rushes_pack: Path) -> None:
+    report = validate_production_pack(rushes_pack)
+
+    _assert_rate_limit(report.static_checks, "fail", "warning")
+    assert _result(report.static_checks, "static.openapi_auth_schemes").status == "pass"
+    assert report.passed is False
+    errors = [finding for finding in report.findings if finding.severity == "error"]
+    assert [(e.artifact_id, e.item_id) for e in errors] == [("static_checks", RATE_LIMIT)]
+    assert MISSING_HEADER in errors[0].message
+
+
+def test_validate_command_exits_one_for_missing_nested_schema(rushes_pack: Path, capsys) -> None:
+    report = _validate(rushes_pack, capsys, passed=False)
+
+    errors = [f["item_id"] for f in report["findings"] if f["severity"] == "error"]
+    assert errors == [RATE_LIMIT]
+
+
+@pytest.mark.parametrize("headers", [
+    pytest.param({}, id="missing-header-target"),
+    pytest.param({"Delay": None}, id="null-header-target"),
+    pytest.param({"Delay": []}, id="header-target-list"),
+    pytest.param({"Delay": {"$ref": None}}, id="malformed-header-ref"),
+    pytest.param({"Delay": {"$ref": DELAY_HEADER}}, id="cyclic-header"),
+    pytest.param({"Delay": {"$ref": "delays.yaml"}}, id="external-header"),
+    pytest.param({"Delay": {"schema": {"$ref": DELAY}}}, id="missing-header-schema-target"),
+])
+def test_invalid_retry_after_reference(tmp_path: Path, no_external_lookup, headers) -> None:
+    paths = {"/lilies": _get({"429": _retry_after({"$ref": DELAY_HEADER})})}
+    _write_spec(tmp_path, paths, components={"headers": headers})
+
+    _assert_rate_limit(run_static_checks(tmp_path), "fail", "warning")
+
+
+def test_header_and_schema_chains_can_reuse_a_target_in_sibling_branches(tmp_path: Path) -> None:
+    paths = {"/lilies": _get({"429": _retry_after({"$ref": DELAY_HEADER})})}
+    components = {
+        "headers": {
+            "Delay": {"$ref": "#/components/headers/Rest"},
+            "Rest": {"schema": {"allOf": [{"$ref": DELAY}, {"allOf": [{"$ref": DELAY}]}]}},
+        },
+        "schemas": {
+            "Delay": {"$ref": "#/components/schemas/Seconds"},
+            "Seconds": {"type": "integer"},
+        },
+    }
+    _write_spec(tmp_path, paths, components=components)
+
+    _assert_rate_limit(run_static_checks(tmp_path), "pass", "info")
+
+
+@pytest.mark.parametrize("schema", [
+    pytest.param({"$ref": []}, id="malformed-schema-ref"),
+    pytest.param({"allOf": [{"$ref": DELAY}, {"type": "integer"}]}, id="first-all-of"),
+    pytest.param({"anyOf": [{"type": "integer"}, {"$ref": DELAY}]}, id="any-of"),
+    pytest.param({"oneOf": [{"type": "integer"}, {"$ref": DELAY}]}, id="one-of"),
+    pytest.param({"not": {"$ref": DELAY}}, id="not"),
+    pytest.param({"type": "array", "items": {"$ref": DELAY}}, id="items"),
+    pytest.param({"type": "object", "properties": {"seconds": {"$ref": DELAY}}}, id="property"),
+    pytest.param({"type": "object", "additionalProperties": {"$ref": DELAY}}, id="additional"),
+])
+def test_missing_reference_in_declared_schema_branch(tmp_path: Path, schema: dict) -> None:
+    _write_spec(tmp_path, {"/shells": _get({"429": _response(schema)})})
+
+    _assert_rate_limit(run_static_checks(tmp_path), "fail", "warning")
+
+
+def test_unrelated_schemas_and_literal_examples_are_ignored(tmp_path: Path) -> None:
+    schema = {"type": "object", "example": {"$ref": "#/components/schemas/Literal"}}
+    response = _response(schema)
+    response["headers"]["Other"] = {"schema": {"$ref": DELAY}}
+    components = {"schemas": {"Unused": {"$ref": DELAY}}}
+    _write_spec(tmp_path, {"/ponds": _get({"429": response})}, components=components)
+
+    _assert_rate_limit(run_static_checks(tmp_path), "pass", "info")
+
+
+def test_only_exact_429_keys_declare_a_rate_limit(tmp_path: Path) -> None:
+    responses = {404: {}, "4XX": {}, "4290": {}, "0429": {}, "429 ": {}}
+    _write_spec(tmp_path, {"/ponds": _get(responses)})
+
+    results = run_static_checks(tmp_path)
+
+    assert _result(results, "static.openapi_error_responses").status == "pass"
+    _assert_rate_limit(results, "not_detected", "suggestion")
