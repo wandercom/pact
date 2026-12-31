@@ -1,0 +1,385 @@
+"""Compare assessment reports across thresholds on the same Python sources."""
+
+from __future__ import annotations
+
+import json
+import random
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+
+import pytest
+
+from pact import assessor
+from pact.assessor import assess_codebase, render_assessment_markdown
+from pact.schemas_assess import AssessmentCategory, AssessmentReport, ModuleMetrics
+from pact.schemas_tasks import FindingSeverity
+from tests.test_assessor import _make_py
+
+
+@pytest.fixture
+def shallow_project(tmp_path: Path) -> Path:
+    root = tmp_path / "depth" / "sample"
+    _make_py(root, "__init__.py", "")
+    _make_py(root, "core.py", "".join(
+        f"def part{i}():\n    value = {i}\n    value += 1\n    return value\n"
+        for i in range(4)
+    ))
+    _make_py(root.parent, "tests/test_core.py", "def test_core(): pass\n")
+    return root
+
+
+@pytest.fixture
+def sample(tmp_path: Path) -> Path:
+    root = tmp_path / "imports" / "sample"
+    _make_py(root, "__init__.py", "")
+    _make_py(root, "core.py", "def item():\n    return 1\n")
+    return root
+
+
+def _module_rows(markdown: str) -> list[str]:
+    heading = "## Top Modules by Fan-In"
+    assert markdown.count(heading) == 1
+    table = markdown.split(heading)[1].strip().splitlines()
+    assert table[:2] == [
+        "| Module | LOC | Public | Depth | Fan-In | Fan-Out |",
+        "|--------|-----|--------|-------|--------|---------|",
+    ]
+    return [line for line in table[2:] if line.startswith("|")]
+
+
+def _check_depth(report: AssessmentReport, warning: bool):
+    assert report.module_metrics == [
+        ModuleMetrics(
+            path="core.py", loc=16, public_functions=4, interface_size=4, depth_ratio=4.0,
+        ),
+    ]
+    markdown = render_assessment_markdown(report)
+    if warning:
+        (finding,) = report.findings
+        assert finding.category == AssessmentCategory.shallow_module
+        assert finding.severity == FindingSeverity.warning
+        assert (finding.module_path, finding.metric_value) == ("core.py", 4.0)
+        assert "## Warnings (1)" in markdown
+        assert "No architectural findings." not in markdown
+    else:
+        assert report.findings == []
+        assert "No architectural findings." in markdown
+        assert "## Warnings" not in markdown
+    assert _module_rows(markdown) == ["| core.py | 16 | 4 | 4.0 | 0 | 0 |"]
+
+
+def test_lowering_depth_threshold_keeps_the_module_row(shallow_project):
+    before = assess_codebase(shallow_project, thresholds={"shallow_depth_ratio": 5})
+    after = assess_codebase(shallow_project, thresholds={"shallow_depth_ratio": 4})
+    _check_depth(before, warning=True)
+    _check_depth(after, warning=False)
+
+
+def test_json_metrics_survive_the_last_warning(shallow_project, monkeypatch, capsys):
+    from pact.cli import main
+
+    def assess_json(depth):
+        monkeypatch.setattr("sys.argv", [
+            "pact", "assess", str(shallow_project), "--json", "--threshold",
+            f"shallow_depth_ratio={depth}",
+        ])
+        main()
+        return json.loads(capsys.readouterr().out)
+
+    before = assess_json(5)
+    after = assess_json(4)
+    assert len(before["findings"]) == 1
+    assert after["findings"] == []
+    assert before["module_metrics"] == after["module_metrics"] == [{
+        "path": "core.py", "loc": 16, "public_functions": 4, "public_classes": 0,
+        "interface_size": 4, "depth_ratio": 4.0, "fan_in": 0, "fan_out": 0, "imports": [],
+    }]
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_markdown_keeps_twenty_highest_fan_in_modules(tmp_path, quiet):
+    root = tmp_path / "sample"
+    # Each module imports all later ones, so module i has exactly i readers.
+    names = [f"test_part{i:02d}" for i in range(21)]
+    for i, name in enumerate(names):
+        imports = "".join(f"import {other}\n" for other in names[i + 1:])
+        _make_py(root, f"{name}.py", imports + "value = 1\n")
+    thresholds = {"hub_fan_in_warning": 21.0, "hub_fan_in_error": 22.0} if quiet else None
+    report = assess_codebase(root, thresholds=thresholds)
+    assert bool(report.findings) == (not quiet)
+    rows = _module_rows(render_assessment_markdown(report))
+    assert [(row.split("|")[1].strip(), int(row.split("|")[5])) for row in rows] == [
+        (f"test_part{i:02d}.py", i) for i in range(20, 0, -1)
+    ]
+
+
+def _write_readers(root: Path, source: str):
+    for i in range(6):
+        _make_py(root, f"read{i}.py", source)
+
+
+def _check_readers(
+    report: AssessmentReport,
+    targets: list[str],
+    fan_in: dict[str, int],
+    warning: bool,
+    prefix: str = "",
+):
+    # A short initializer can be a dependency without having a metrics row.
+    expected: dict[str, tuple[int, int, list[str]]] = {
+        path: (count, 0, []) for path, count in fan_in.items()
+    }
+    for i in range(6):
+        expected[f"{prefix}read{i}.py"] = (0, len(targets), sorted(targets))
+    assert len(report.module_metrics) == len(expected)
+    assert {
+        m.path: (m.fan_in, m.fan_out, m.imports) for m in report.module_metrics
+    } == expected
+    hubs = [
+        (f.module_path, f.metric_value, f.severity)
+        for f in report.findings if f.category == AssessmentCategory.hub_dependency
+    ]
+    assert sorted(hubs) == sorted(
+        (path, 6, FindingSeverity.warning)
+        for path, count in fan_in.items() if warning and count == 6
+    )
+
+
+def _compare_readers(
+    root: Path,
+    source: str,
+    targets: list[str],
+    fan_in: dict[str, int],
+    prefix: str = "",
+):
+    _write_readers(root / prefix, source)
+    before = assess_codebase(root, thresholds={"hub_fan_in_warning": 8})
+    after = assess_codebase(root, thresholds={"hub_fan_in_warning": 5})
+    _check_readers(before, targets, fan_in, warning=False, prefix=prefix)
+    _check_readers(after, targets, fan_in, warning=True, prefix=prefix)
+    assert before.module_metrics == after.module_metrics
+    at_limit = assess_codebase(root, thresholds={"hub_fan_in_warning": 6})
+    _check_readers(at_limit, targets, fan_in, warning=True, prefix=prefix)
+
+
+@pytest.mark.parametrize("source", [
+    pytest.param("from sample import core\n", id="absolute"),
+    pytest.param("from . import core as local\n", id="relative"),
+    pytest.param("from sample import core\nfrom . import core as local\n", id="both"),
+])
+def test_unbound_child_counts_once_per_reader(sample, source):
+    _compare_readers(sample, source, ["core.py"], {"core.py": 6})
+
+
+def test_relative_import_levels_distinguish_same_named_children(sample):
+    _make_py(sample, "box/__init__.py", "")
+    _make_py(sample, "box/core.py", "def item():\n    return 2\n")
+    _compare_readers(
+        sample, "from .. import core\nfrom . import core as local\n",
+        ["core.py", "box/core.py"], {"core.py": 6, "box/core.py": 6}, prefix="box/",
+    )
+
+
+@pytest.mark.parametrize("initializer", [
+    pytest.param("core: str\n", id="annotation"),
+    pytest.param("[core for core in range(2)]\n", id="comprehension"),
+    pytest.param("from . import core as core\n", id="direct-reexport"),
+])
+def test_short_initializer_leaves_child_as_target(sample, initializer):
+    _make_py(sample, "__init__.py", initializer)
+    _compare_readers(sample, "from sample import core\n", ["core.py"], {"core.py": 6})
+
+
+@pytest.mark.parametrize("package", ["sample", "."])
+@pytest.mark.parametrize("setup, condition", [
+    pytest.param("", "not TYPE_CHECKING", id="negated"),
+    pytest.param("", "(runtime := not TYPE_CHECKING)", id="assignment-expression"),
+    pytest.param("flags = {'type': TYPE_CHECKING}\n", "not flags.get('type')", id="lookup"),
+])
+def test_runtime_guard_binds_package_value(sample, package, setup, condition):
+    _make_py(sample, "__init__.py", (
+        "from typing import TYPE_CHECKING\n"
+        f"{setup}if {condition}:\n"
+        "    core = 'runtime'\n"
+    ))
+    _compare_readers(
+        sample, f"from {package} import core\ncore.upper()\n",
+        ["__init__.py"], {"__init__.py": 6, "core.py": 0},
+    )
+
+
+@pytest.mark.parametrize("package", ["sample", "."])
+def test_type_checking_only_binding_leaves_child_as_target(sample, package):
+    _make_py(sample, "__init__.py", (
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    core = 'runtime'\n"
+    ))
+    _compare_readers(
+        sample, f"from {package} import core\ncore.item()\n",
+        ["core.py"], {"__init__.py": 0, "core.py": 6},
+    )
+
+
+@pytest.mark.parametrize("package", ["sample", "."])
+def test_missing_inspect_name_binds_core_on_import_error(sample, package):
+    _make_py(sample, "__init__.py", (
+        "try:\n"
+        "    from inspect import getargspec\n"
+        "except ImportError:\n"
+        "    core = 'runtime'\n"
+    ))
+    _compare_readers(
+        sample, f"from {package} import core\ncore.upper()\n",
+        ["__init__.py"], {"__init__.py": 6, "core.py": 0},
+    )
+
+
+@pytest.mark.parametrize("package", ["sample", "."])
+@pytest.mark.parametrize("alias, target, fan_in", [
+    ("core", "__init__.py", {"__init__.py": 6, "core.py": 0}),
+    ("parser", "core.py", {"__init__.py": 0, "core.py": 6}),
+])
+def test_import_fallback_uses_the_bound_alias(sample, package, alias, target, fan_in):
+    _make_py(sample, "core.py", "def loads(text):\n    return text\n")
+    _make_py(sample, "__init__.py", (
+        "try:\n"
+        f"    import tomllib as {alias}\n"
+        "except ImportError:\n"
+        f"    import json as {alias}\n"
+    ))
+    _compare_readers(sample, f"from {package} import core\ncore.loads\n", [target], fan_in)
+
+
+@pytest.mark.parametrize("initializer, fan_in", [
+    pytest.param(
+        "import sys\n"
+        "if sys.platform == 'win32':\n"
+        "    core = 'winter'\n"
+        "else:\n"
+        "    core = 'summer'\n",
+        {"__init__.py": 6, "core.py": 0, "leaf.py": 6}, id="both-branches",
+    ),
+    pytest.param("core = 'winter'\n", {"core.py": 0, "leaf.py": 6}, id="short"),
+])
+def test_resolve_each_name_in_one_import(sample, initializer, fan_in):
+    _make_py(sample, "__init__.py", initializer)
+    _make_py(sample, "leaf.py", "value = 1\n")
+    _compare_readers(sample, "from sample import core, leaf\n", ["__init__.py", "leaf.py"], fan_in)
+
+
+@pytest.mark.parametrize("package", ["sample", "."])
+def test_child_importing_itself_adds_no_edge(sample, package):
+    _make_py(sample, "core.py", f"from {package} import core\ndef item(): return 1\n")
+    _compare_readers(sample, "from sample import core\n", ["core.py"], {"core.py": 6})
+
+
+def test_later_value_replaces_direct_child_export(sample):
+    _make_py(sample, "__init__.py", "from . import core as core\ncore = 'winter'\n")
+    _compare_readers(
+        sample, "from sample import core\ncore.upper()\n", ["__init__.py"], {"core.py": 0},
+    )
+
+
+def test_possible_runtime_value_is_not_resolved_by_executing_package(sample, monkeypatch):
+    monkeypatch.syspath_prepend(str(sample.parent))
+    marker = sample.parent / "executed"
+    _make_py(sample, "__init__.py", (
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).touch()\n"
+        "if '--winter' in sys.argv:\n"
+        "    core = 'winter'\n"
+    ))
+    _compare_readers(
+        sample, "from sample import core\n",
+        ["__init__.py"], {"__init__.py": 6, "core.py": 0},
+    )
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("module", ["child", "reader"])
+def test_assessment_does_not_execute_source_modules(sample, module, monkeypatch):
+    monkeypatch.syspath_prepend(str(sample.parent))
+    marker = sample.parent / "executed"
+    side_effect = f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
+    source = "from sample import core\n"
+    if module == "child":
+        _make_py(sample, "core.py", side_effect + "def item():\n    return 1\n")
+    else:
+        source = side_effect + source
+    _compare_readers(sample, source, ["core.py"], {"core.py": 6})
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_threshold_sequence(shallow_project, sample, seed):
+    _write_readers(sample, "from sample import core\n")
+    projects = {
+        shallow_project: ("shallow_depth_ratio", 5.0, 4.0),
+        sample: ("hub_fan_in_warning", 8.0, 5.0),
+    }
+    actions = [
+        (root, action) for root in projects
+        for action in ("lower", "raise", "reset", "repeat", "concurrent")
+    ] * 5
+    random.Random(seed).shuffle(actions)
+    defaults = assessor.DEFAULT_THRESHOLDS.copy()
+    settings: dict[Path, dict[str, float] | None] = {root: None for root in projects}
+    callers = []
+    reports = []
+    barrier = Barrier(2)
+
+    def together(root, options):
+        barrier.wait()
+        if options is None:
+            return assess_codebase(root)
+        return assess_codebase(root, thresholds=options)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for step, (root, action) in enumerate(actions):
+            key, high, low = projects[root]
+            if action == "lower":
+                settings[root] = {key: low}
+            elif action == "raise":
+                settings[root] = {key: high}
+            elif action == "reset":
+                settings[root] = None
+
+            # Repeat reuses the same caller dictionary. Concurrent calls use
+            # contrasting thresholds on the very same files.
+            options = settings[root]
+            if action == "concurrent":
+                custom = {key: low}
+                callers.append((custom, custom.copy()))
+                default_run = pool.submit(together, root, None)
+                custom_run = pool.submit(together, root, custom)
+                results = [(default_run.result(), high), (custom_run.result(), low)]
+            else:
+                if options is not None:
+                    callers.append((options, options.copy()))
+                threshold = high if options is None else options[key]
+                results = [(assess_codebase(root, thresholds=options), threshold)]
+
+            for report, threshold in results:
+                reports.append((root, threshold, report, report.model_dump_json()))
+            context = (seed, step, action)
+            assert assessor.DEFAULT_THRESHOLDS == defaults, context
+            for supplied, original in callers:
+                assert supplied == original, context
+            for _, _, previous, snapshot in reports:
+                assert previous.model_dump_json() == snapshot, context
+
+    # Finish every action before checking the saved results against the two projects.
+    for root, threshold, report, snapshot in reports:
+        if root == shallow_project:
+            _check_depth(report, warning=threshold == 5)
+        else:
+            _check_readers(report, ["core.py"], {"core.py": 6}, warning=threshold == 5)
+            rows = _module_rows(render_assessment_markdown(report))
+            assert rows[0] == "| core.py | 2 | 1 | 2.0 | 6 | 0 |"
+            assert sorted(rows[1:]) == [
+                f"| read{i}.py | 1 | 0 | 1.0 | 0 | 1 |" for i in range(6)
+            ]
+        assert report.model_dump_json() == snapshot

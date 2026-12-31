@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import ast
 import logging
+from collections.abc import Sequence
+from dataclasses import dataclass
+from importlib.util import resolve_name
 from pathlib import Path
 
 from pact.schemas_assess import (
@@ -85,6 +88,7 @@ def _extract_imports(tree: ast.Module) -> list[tuple[str, list[str]]]:
     Returns list of (module_name, [imported_names]) tuples.
     For `import X`, imported_names is empty.
     For `from X import a, b`, imported_names is ['a', 'b'].
+    Relative bases retain their leading dots, including a bare `.` or `..`.
     """
     imports: list[tuple[str, list[str]]] = []
     for node in ast.walk(tree):
@@ -92,9 +96,8 @@ def _extract_imports(tree: ast.Module) -> list[tuple[str, list[str]]]:
             for alias in node.names:
                 imports.append((alias.name, []))
         elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                names = [alias.name for alias in node.names]
-                imports.append((node.module, names))
+            module = "." * node.level + (node.module or "")
+            imports.append((module, [alias.name for alias in node.names]))
     return imports
 
 
@@ -175,6 +178,341 @@ def _resolve_import(
     return None
 
 
+@dataclass(frozen=True)
+class _Child:
+    """A module re-exported by its own package."""
+
+    name: str
+
+
+class _PackageBindings(ast.NodeVisitor):
+    """Track possible runtime bindings in an initializer, without importing it.
+
+    An absent name or a same-name child lets a reader depend on the child.
+    Any other value, including an unknown one (None), belongs to the package.
+    Retain simple guard values so type-only branches do not introduce bindings.
+    """
+
+    _typing = object()
+    _namespace = object()
+
+    def __init__(self, package: str, bare: str) -> None:
+        self.package = package
+        self.bare = bare
+        self.values: dict[str, object] = {}
+        self.imported_children: set[str] = set()
+
+    @staticmethod
+    def _export(values: dict[str, object], name: str) -> object:
+        if name in values:
+            return values[name]
+        if "*" in values or "__getattr__" in values:
+            return None
+        return _Child(name)
+
+    def exposes_child(self, name: str) -> bool:
+        return self._export(self.values, name) == _Child(name)
+
+    def _visit_all(self, nodes: Sequence[ast.AST]) -> None:
+        for node in nodes:
+            self.visit(node)
+
+    def _merge(self, *outcomes: dict[str, object]) -> dict[str, object]:
+        """Keep a child only if every reachable branch leaves it available."""
+        merged = {}
+        for name in {key for outcome in outcomes for key in outcome}:
+            values = [self._export(outcome, name) for outcome in outcomes]
+            first = values[0]
+            # Equal but distinct dictionaries can be mutated through different aliases.
+            if isinstance(first, dict):
+                agreed = all(v is first for v in values)
+            else:
+                agreed = all(v == first for v in values)
+            merged[name] = first if agreed else None
+        return merged
+
+    def _alternatives(self, *branches: Sequence[ast.AST]) -> None:
+        before = self.values
+        outcomes = []
+        for branch in branches:
+            self.values = before.copy()
+            self._visit_all(branch)
+            outcomes.append(self.values)
+        self.values = self._merge(*outcomes)
+
+    @staticmethod
+    def _truth(value: object) -> bool | None:
+        if isinstance(value, ast.Constant):
+            return bool(value.value)
+        return value if isinstance(value, bool) else None
+
+    def visit_If(self, node: ast.If) -> None:
+        test = self._truth(self.visit(node.test))
+        if test is not None:
+            self._visit_all(node.body if test else node.orelse)
+        else:
+            self._alternatives(node.body, node.orelse)
+
+    def visit_IfExp(self, node: ast.IfExp) -> object:
+        test = self._truth(self.visit(node.test))
+        if test is not None:
+            return self.visit(node.body if test else node.orelse)
+        self._alternatives([node.body], [node.orelse])
+        return None
+
+    def visit_While(self, node: ast.While) -> None:
+        if self._truth(self.visit(node.test)) is not False:
+            self._alternatives([], node.body)
+        self._visit_all(node.orelse)
+
+    def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
+        self.visit(node.iter)
+        if not (isinstance(node.iter, (ast.List, ast.Tuple)) and not node.iter.elts):
+            self._alternatives([], [node.target, *node.body])
+        self._visit_all(node.orelse)
+
+    visit_AsyncFor = visit_For
+
+    def visit_Match(self, node: ast.Match) -> None:
+        self.visit(node.subject)
+        self._alternatives([], *([case] for case in node.cases))
+
+    def visit_match_case(self, node: ast.match_case) -> None:
+        for pattern in ast.walk(node.pattern):
+            if isinstance(pattern, (ast.MatchAs, ast.MatchStar)) and pattern.name:
+                self.values[pattern.name] = None
+            elif isinstance(pattern, ast.MatchMapping) and pattern.rest:
+                self.values[pattern.rest] = None
+        if node.guard is None or self._truth(self.visit(node.guard)) is not False:
+            self._visit_all(node.body)
+
+    def visit_Try(self, node: ast.Try | ast.TryStar) -> None:
+        # An import can fail even when its module exists (missing attribute).
+        failure = self.values.copy()
+        for statement in node.body:
+            if isinstance(statement, (ast.Import, ast.ImportFrom, ast.Raise)):
+                failure = self._merge(failure, self.values)
+            self.visit(statement)
+        self._visit_all(node.orelse)
+        if node.handlers:
+            success = self.values
+            self.values = failure
+            self._alternatives(*([h] for h in node.handlers))
+            self.values = self._merge(success, self.values)
+        self._visit_all(node.finalbody)
+
+    visit_TryStar = visit_Try
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if node.name:
+            self.values[node.name] = None
+        self._visit_all(node.body)
+        if node.name:
+            self.values.pop(node.name, None)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            package, _, name = alias.name.rpartition(".")
+            local = alias.asname or alias.name.split(".")[0]
+            if alias.name in ("typing", "typing_extensions"):
+                self.values[local] = self._typing
+            elif alias.asname and package and package in (self.package, self.bare):
+                self.values[local] = _Child(name)
+            else:
+                self.values[local] = None
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        module = resolve_name("." * node.level + (node.module or ""), self.package)
+        for alias in node.names:
+            local = alias.asname or alias.name
+            if alias.name == "*":
+                self.values = {"*": None}
+            elif module in ("typing", "typing_extensions") and alias.name == "TYPE_CHECKING":
+                self.values[local] = False
+            elif module in (self.package, self.bare):
+                # An initializer can import a child and later replace its value.
+                value = self._export(self.values, alias.name)
+                if value == _Child(alias.name):
+                    self.imported_children.add(alias.name)
+                    self.values[alias.name] = value
+                self.values[local] = value
+            else:
+                self.values[local] = None
+
+    def visit_Name(self, node: ast.Name) -> object:
+        if isinstance(node.ctx, ast.Store):
+            self.values[node.id] = None
+        elif isinstance(node.ctx, ast.Del):
+            self.values.pop(node.id, None)
+        return self.values.get(node.id)
+
+    def visit_Assign(self, node: ast.Assign | ast.AnnAssign | ast.NamedExpr) -> object:
+        if node.value is None:  # An annotation alone does not assign a value.
+            return None
+        value = self.visit(node.value)
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            if isinstance(target, ast.Name):
+                self.values[target.id] = value
+            elif isinstance(target, ast.Subscript):
+                self._assign_item(target, value)
+            else:
+                self.visit(target)
+        return value
+
+    visit_AnnAssign = visit_Assign
+    visit_NamedExpr = visit_Assign
+
+    def _assign_item(self, target: ast.Subscript, value: object) -> None:
+        mapping = self.visit(target.value)
+        key = self.visit(target.slice)
+        if mapping is self._namespace:
+            if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                self.values[key.value] = value
+            else:
+                self.values = {"*": None}
+        elif isinstance(mapping, dict):
+            updated = {**mapping, key.value: value} if isinstance(key, ast.Constant) else None
+            self._replace_mapping(mapping, updated)
+
+    def _replace_mapping(
+        self, mapping: dict[object, object], updated: dict[object, object] | None,
+    ) -> None:
+        # A mutation affects every alias in this branch, but no other branch.
+        for name, current in self.values.items():
+            if current is mapping:
+                self.values[name] = updated
+
+    def visit_FunctionDef(
+        self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
+    ) -> None:
+        self._visit_all(node.decorator_list)
+        if isinstance(node, ast.ClassDef):
+            self._visit_all(node.bases)
+            self._visit_all(node.keywords)
+        else:
+            self.visit(node.args)
+        self.values[node.name] = None  # The body has its own scope.
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+    visit_ClassDef = visit_FunctionDef
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        self.visit(node.args)
+
+    def visit_comprehension(self, node: ast.comprehension) -> None:
+        # The loop target is local to the comprehension.
+        self.visit(node.iter)
+        self._visit_all(node.ifs)
+
+    def visit_Constant(self, node: ast.Constant) -> ast.Constant | bool:
+        return node.value if isinstance(node.value, bool) else node
+
+    def visit_Attribute(self, node: ast.Attribute) -> bool | None:
+        value = self.visit(node.value)
+        if value is self._typing and node.attr == "TYPE_CHECKING":
+            return False
+        if isinstance(value, dict) and node.attr in (
+            "clear", "pop", "popitem", "setdefault", "update", "__setitem__", "__delitem__",
+        ):
+            self._replace_mapping(value, None)
+        return None
+
+    def visit_UnaryOp(self, node: ast.UnaryOp) -> bool | None:
+        value = self._truth(self.visit(node.operand))
+        if isinstance(node.op, ast.Not) and value is not None:
+            return not value
+        return None
+
+    def visit_BoolOp(self, node: ast.BoolOp) -> bool | None:
+        stop = isinstance(node.op, ast.Or)
+        result: bool | None = not stop
+        skipped = None
+        for operand in node.values:
+            value = self._truth(self.visit(operand))
+            if value is stop:
+                result = stop
+                break
+            if value is None:
+                # A later assignment expression may be short-circuited.
+                if skipped is None:
+                    skipped = self.values.copy()
+                else:
+                    skipped = self._merge(skipped, self.values)
+                result = None
+        if skipped is not None:
+            self.values = self._merge(skipped, self.values)
+        return result
+
+    def visit_Compare(self, node: ast.Compare) -> bool | None:
+        values = [self.visit(node.left), *(self.visit(expr) for expr in node.comparators)]
+        if len(values) != 2 or not all(isinstance(v, (ast.Constant, bool)) for v in values):
+            return None
+        left, right = (v.value if isinstance(v, ast.Constant) else v for v in values)
+        op = node.ops[0]
+        if isinstance(op, (ast.Is, ast.IsNot)) and not all(isinstance(v, bool) for v in values):
+            return None
+        if isinstance(op, (ast.Eq, ast.Is)):
+            return left == right
+        if isinstance(op, (ast.NotEq, ast.IsNot)):
+            return left != right
+        return None
+
+    def visit_Dict(self, node: ast.Dict) -> dict[object, object] | None:
+        mapping = {}
+        known = True
+        for key, expr in zip(node.keys, node.values):
+            index = self.visit(key) if key is not None else None
+            value = self.visit(expr)
+            if isinstance(index, ast.Constant):
+                mapping[index.value] = value
+            else:
+                known = False  # Unpacking or a computed key may override another entry.
+        return mapping if known else None
+
+    def visit_Subscript(self, node: ast.Subscript) -> object:
+        mapping = self.visit(node.value)
+        key = self.visit(node.slice)
+        if isinstance(mapping, dict):
+            if not isinstance(node.ctx, ast.Load):
+                self._replace_mapping(mapping, None)
+            elif isinstance(key, ast.Constant):
+                return mapping.get(key.value)
+        return None
+
+    def visit_Call(self, node: ast.Call) -> object:
+        if isinstance(node.func, ast.Name) and node.func.id in ("globals", "locals"):
+            return self._namespace
+        if (
+            isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+            and len(node.args) in (1, 2) and not node.keywords
+        ):
+            mapping = self.visit(node.func.value)
+            key = self.visit(node.args[0])
+            default = self.visit(node.args[1]) if len(node.args) == 2 else ast.Constant(value=None)
+            if isinstance(mapping, dict) and isinstance(key, ast.Constant):
+                return mapping.get(key.value, default)
+        else:
+            self.generic_visit(node)
+        return None
+
+
+def _package_bindings(init: Path, root: Path) -> _PackageBindings:
+    """Find names that may shadow child modules, even in a tiny __init__.py."""
+    bare = _module_path_to_import_name(init, root)
+    package = f"{root.name}.{bare}" if bare else root.name
+    bindings = _PackageBindings(package, bare)
+    try:
+        if init.is_file():
+            tree = ast.parse(init.read_text(encoding="utf-8", errors="replace"))
+            bindings.visit(tree)
+            return bindings
+    except (OSError, SyntaxError, ImportError, RecursionError):
+        logger.debug("Could not analyze package bindings in %s", init)
+    bindings.values = {"*": None}  # Cannot rule out a package binding.
+    return bindings
+
+
 def _build_import_graph(
     root: Path,
     modules: list[Path],
@@ -188,24 +526,43 @@ def _build_import_graph(
     # Build lookup: dotted name -> relative path
     # Register both the bare name (e.g., "health") and with root dir as
     # package prefix (e.g., "pact.health") so we match either style.
-    known_modules: dict[str, str] = {}
     root_pkg = root.name  # e.g., "pact" if root is src/pact
 
-    for mod_path in modules:
-        dotted = _module_path_to_import_name(mod_path, root)
-        rel = str(mod_path.relative_to(root))
-        known_modules[dotted] = rel
-        # Also register with parent package prefix
-        if dotted:
-            known_modules[f"{root_pkg}.{dotted}"] = rel
+    # Structural initializers can supply names without having a metrics row.
+    initializers = (
+        path for path in root.rglob("__init__.py")
+        if not any(part in SKIP_DIRS for part in path.parts)
+    )
+    known_modules = {
+        _module_path_to_import_name(path, root): str(path.relative_to(root))
+        for path in [*modules, *initializers]
+    }
+    known_modules.update({
+        f"{root_pkg}.{name}" if name else root_pkg: path
+        for name, path in known_modules.items()
+    })
 
-    # Register the root package itself
-    init = root / "__init__.py"
-    if init.exists():
-        known_modules[root_pkg] = "__init__.py"
+    bindings: dict[str, _PackageBindings] = {}
+
+    def resolve(module: str, name: str | None, importer: str) -> str | None:
+        if not name or name == "*":
+            return _resolve_import(module, known_modules)
+        child = known_modules.get(f"{module}.{name}")
+        if child is None:
+            return _resolve_import(module, known_modules)
+        base = known_modules.get(module)
+        if not base:  # Namespace package without an initializer.
+            return child
+        if Path(base).name != "__init__.py":
+            return base
+        if base not in bindings:
+            bindings[base] = _package_bindings(root / base, root)
+        package = bindings[base]
+        if importer == base and name in package.imported_children:
+            return child
+        return child if package.exposes_child(name) else base
 
     graph: dict[str, set[str]] = {m.path: set() for m in metrics.values()}
-
     for mod_path in modules:
         rel = str(mod_path.relative_to(root))
         try:
@@ -214,11 +571,16 @@ def _build_import_graph(
         except (SyntaxError, Exception):
             continue
 
-        imports = _extract_imports(tree)
-        for module_name, _names in imports:
-            resolved = _resolve_import(module_name, known_modules)
-            if resolved and resolved != rel:
-                graph.setdefault(rel, set()).add(resolved)
+        package = ".".join((root_pkg, *mod_path.parent.relative_to(root).parts))
+        for module_name, names in _extract_imports(tree):
+            try:
+                module_name = resolve_name(module_name, package)
+            except ImportError:  # Relative import beyond the assessed root.
+                continue
+            for name in names or [None]:
+                resolved = resolve(module_name, name, rel)
+                if resolved and resolved != rel:
+                    graph.setdefault(rel, set()).add(resolved)
 
     return graph
 
@@ -647,7 +1009,8 @@ def render_assessment_markdown(report: AssessmentReport) -> str:
 
     if not report.findings:
         lines.append("No architectural findings.")
-        return "\n".join(lines)
+        if report.module_metrics:
+            lines.append("")
 
     # Group by severity
     for severity, label in [
