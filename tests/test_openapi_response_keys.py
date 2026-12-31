@@ -231,3 +231,92 @@ def test_missing_error_response_does_not_imply_a_missing_retry_header(tmp_path: 
     assert result.status == "not_detected"
     assert result.severity == "suggestion"
     assert result.reason == "No 429 response declared"
+
+
+def test_429_reference_to_a_path_template_requires_encoded_braces(tmp_path: Path) -> None:
+    reference = {"$ref": "#/paths/~1beds~1{bed}/get/responses/429"}
+    paths = {
+        "/beds/{bed}": {
+            "parameters": [
+                {"name": "bed", "in": "path", "required": True, "schema": {"type": "string"}},
+            ],
+            "get": {"responses": {429: _retry_response()}},
+        },
+        "/ferns": {"get": {"responses": {"429": reference}}},
+    }
+    _write_openapi(tmp_path / "openapi.yaml", paths)
+
+    _assert_missing_retry_after(tmp_path)
+
+    reference["$ref"] = "#/paths/~1beds~1%7Bbed%7D/get/responses/429"
+    _write_openapi(tmp_path / "openapi.yaml", paths)
+    result = _rate_limit(run_static_checks(tmp_path))
+    assert result.status == "pass"
+    assert result.severity == "info"
+
+
+@pytest.mark.parametrize("target", [
+    pytest.param({"headers": _retry_response()["headers"]}, id="missing-description"),
+    pytest.param({**_retry_response(), "description": 429}, id="numeric-description"),
+])
+def test_429_reference_requires_a_string_description(tmp_path: Path, target: dict) -> None:
+    paths = {"/moss": {"get": {"responses": {429: {"$ref": "#/components/responses/Wait"}}}}}
+    _write_openapi(tmp_path / "openapi.yaml", paths, {"Wait": target})
+
+    _assert_missing_retry_after(tmp_path)
+
+
+@pytest.mark.parametrize("header", [
+    pytest.param(None, id="null"),
+    pytest.param("later", id="string"),
+    pytest.param([], id="list"),
+    pytest.param({}, id="empty-object"),
+    pytest.param({"schema": None}, id="null-schema"),
+    pytest.param({"schema": True}, id="boolean-schema-in-openapi-3-0"),
+    pytest.param({"schema": {}, "content": {"text/plain": {}}}, id="schema-and-content"),
+    pytest.param({"content": {"text/plain": None}}, id="null-media-type"),
+    pytest.param({"name": "delay", "in": "query", "schema": {"type": "integer"}}, id="parameter"),
+    pytest.param({"$ref": "#/components/headers/Missing"}, id="missing-target"),
+    pytest.param({"$ref": "#/components/responses/Wait/headers/Retry-After"}, id="cycle"),
+    pytest.param({"$ref": "headers.yaml#/Delay"}, id="external"),
+])
+def test_429_reference_requires_a_retry_after_header_object(tmp_path: Path, header: object) -> None:
+    paths = {"/moss": {"get": {"responses": {429: {"$ref": "#/components/responses/Wait"}}}}}
+    target = {"description": "rate limited", "headers": {"Retry-After": header}}
+    _write_openapi(tmp_path / "openapi.yaml", paths, {"Wait": target})
+
+    _assert_missing_retry_after(tmp_path)
+
+
+def test_429_response_can_reference_a_shared_retry_after_header(tmp_path: Path) -> None:
+    paths = {"/moss": {"get": {"responses": {429: {"$ref": "#/components/responses/Wait"}}}}}
+    header = {"$ref": "#/components/responses/Rest/headers/Retry-After"}
+    target = {"description": "rate limited", "headers": {"Retry-After": header}}
+    _write_openapi(tmp_path / "openapi.yaml", paths, {"Wait": target, "Rest": _retry_response()})
+
+    result = _rate_limit(run_static_checks(tmp_path))
+
+    assert result.status == "pass"
+    assert result.severity == "info"
+
+
+@pytest.mark.parametrize("version, header", [
+    pytest.param({"swagger": "2.0"}, {"type": "integer"}, id="swagger-type"),
+    pytest.param({"openapi": "3.0.3"}, {"content": {"text/plain": {}}}, id="content"),
+    pytest.param({"openapi": "3.1.0"}, {"schema": True}, id="boolean-schema"),
+])
+def test_inline_retry_after_header_shapes(tmp_path: Path, version: dict, header: dict) -> None:
+    response = {"description": "rate limited", "headers": {"Retry-After": header}}
+    _write_yaml(
+        tmp_path / "openapi.yaml",
+        {
+            **version,
+            "info": {"title": "Garden API", "version": "1"},
+            "paths": {"/buds": {"get": {"responses": {"429": response}}}},
+        },
+    )
+
+    result = _rate_limit(run_static_checks(tmp_path))
+
+    assert result.status == "pass"
+    assert result.severity == "info"

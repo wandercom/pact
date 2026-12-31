@@ -52,6 +52,8 @@ _OPENAPI_NAMES = {
     "swagger.yaml",
     "swagger.yml",
 }
+# RFC 3986 fragments allow pchar, "/" and "?" before percent-decoding.
+_LOCAL_REF_RE = re.compile(r"#(?:[A-Za-z0-9._~!$&'()*+,;=:@/?-]|%[0-9A-Fa-f]{2})+")
 _MANIFEST_NAMES = {
     "pyproject.toml",
     "package.json",
@@ -155,7 +157,7 @@ def _operations(spec: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _resolve_local_ref(spec: dict[str, Any], ref: str) -> object:
     """Look up a JSON pointer only within the loaded OpenAPI document."""
-    if not ref.startswith("#") or re.search(r"#|%(?![0-9A-Fa-f]{2})", ref[1:]):
+    if not _LOCAL_REF_RE.fullmatch(ref):
         return None
     try:
         pointer = unquote(ref[1:], errors="strict")
@@ -178,16 +180,43 @@ def _resolve_local_ref(spec: dict[str, Any], ref: str) -> object:
     return target
 
 
-def _has_retry_after(spec: dict[str, Any], response: object) -> bool:
+def _resolve_openapi_object(spec: dict[str, Any], value: object) -> dict[str, Any] | None:
+    """Follow local response or header references to their final object."""
     seen: set[str] = set()
-    while isinstance(response, dict) and "$ref" in response:
-        ref = response["$ref"]
+    while isinstance(value, dict) and "$ref" in value:
+        ref = value["$ref"]
         if not isinstance(ref, str) or ref in seen:
-            return False
+            return None
         seen.add(ref)
-        response = _resolve_local_ref(spec, ref)
-    headers = response.get("headers") if isinstance(response, dict) else None
-    return isinstance(headers, dict) and "Retry-After" in headers
+        value = _resolve_local_ref(spec, ref)
+    return value if isinstance(value, dict) else None
+
+
+def _has_retry_after(spec: dict[str, Any], response: object) -> bool:
+    resolved = _resolve_openapi_object(spec, response)
+    if resolved is None or not isinstance(resolved.get("description"), str):
+        return False
+    headers = resolved.get("headers")
+    if not isinstance(headers, dict):
+        return False
+    header = _resolve_openapi_object(spec, headers.get("Retry-After"))
+    # Unlike a parameter, a header gets its name and location from the headers map.
+    if header is None or "name" in header or "in" in header:
+        return False
+
+    # Swagger 2 declares the type directly. OpenAPI 3 uses either schema or content.
+    if "swagger" in spec:
+        return header.get("type") in ("string", "number", "integer", "boolean", "array")
+    if "content" in header:
+        content = header["content"]
+        if "schema" in header or not isinstance(content, dict) or len(content) != 1:
+            return False
+        media_type, media = next(iter(content.items()))
+        return isinstance(media_type, str) and isinstance(media, dict)
+    schema = header.get("schema")
+    if isinstance(schema, bool):
+        return str(spec.get("openapi")).startswith(("3.1.", "3.2."))
+    return isinstance(schema, dict)
 
 
 def _openapi_results(root: Path) -> list[StaticCheckResult]:
