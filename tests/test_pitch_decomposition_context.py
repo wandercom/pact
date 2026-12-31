@@ -41,6 +41,41 @@ def test_saved_light_pitch_keeps_problem_and_exclusions(tmp_path):
     assert "No automatic renaming" in ctx
 
 
+def test_saved_problem_escapes_nul_for_cli():
+    pitch = ShapingPitch.model_validate_json(
+        r'{"problem":"Split records at \u0000","appetite":"small"}'
+    )
+
+    ctx = build_pitch_context_for_handoff(pitch)
+    assert "\x00" not in ctx
+    assert r"Problem: Split records at \u0000" in ctx
+    assert "Appetite: small" in ctx
+
+
+def test_handoff_preserves_literal_escapes_and_multiline_text():
+    problem = r"Keep \0, \x00 and \u0000 literal" + "\nSplit at → instead"
+    pitch = ShapingPitch(problem=problem, appetite=Appetite.small)
+
+    ctx = build_pitch_context_for_handoff(pitch)
+    assert problem in ctx
+
+
+def test_handoff_escapes_repeated_nuls_in_nested_fields():
+    pitch = ShapingPitch(
+        problem="Read delimited records",
+        appetite=Appetite.small,
+        solution_breadboard=Breadboard(
+            affordances=[Affordance(name="Split", description="A\x00\x00B")],
+        ),
+        no_gos=["Drop \x00"],
+    )
+
+    ctx = build_pitch_context_for_handoff(pitch)
+    assert "\x00" not in ctx
+    assert r"A\u0000\u0000B" in ctx
+    assert r"Drop \u0000" in ctx
+
+
 def test_breadboard_keeps_affordance_without_places():
     pitch = ShapingPitch(
         problem="Rows scroll out of view",

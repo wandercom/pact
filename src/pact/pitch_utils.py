@@ -115,4 +115,5 @@ def build_pitch_context_for_handoff(pitch: ShapingPitch) -> str:
         if fit.notes:
             sections.append(f"  Notes: {fit.notes}")
 
-    return "\n".join(sections)
+    # Claude Code passes the prompt as a process argument, which cannot contain NUL.
+    return "\n".join(sections).replace("\x00", r"\u0000")
