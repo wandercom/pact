@@ -5,19 +5,23 @@ from pathlib import Path
 import pytest
 
 from pact.boundary_register import verify_entries
-from tests.test_boundary_register import _file_record, _obs_record, _write
+from pact.contracts import validate_boundary_register
+from tests.test_boundary_register import _file_record, _obs_record, _write, _write_register
 from tests.test_boundary_register_evidence_and_roles import _entry, _side
 
 
-def _verify(root: Path, *records: dict) -> list[str]:
-    subject = _side(root, "presents", "blue-reader")
-    denial = {
+def _denial(*records: dict) -> dict:
+    return {
         "party": "gate",
         "role": "denies",
         "value": "cedar-access",
         "records": list(records),
     }
-    return verify_entries([_entry("absent", [subject, denial])], root)
+
+
+def _verify(root: Path, *records: dict) -> list[str]:
+    subject = _side(root, "presents", "blue-reader")
+    return verify_entries([_entry("absent", [subject, _denial(*records)])], root)
 
 
 def _observation(root: Path, text: str) -> dict:
@@ -40,6 +44,92 @@ def test_unrelated_observation_cannot_prove_denial(tmp_path: Path):
     errors = _verify(tmp_path, record)
 
     _assert_missing_policy(errors, "policies.txt")
+
+
+@pytest.mark.parametrize("text, missing", [("cedar-access\n", False), ("maple-access\n", True)])
+def test_duplicate_presenters_naming_one_subject_still_check_policy(tmp_path: Path, text, missing):
+    subject = _side(tmp_path, "presents", "blue-reader")
+    backup = dict(subject, party="backup")
+    denial = _denial(_observation(tmp_path, text))
+    _write_register(tmp_path, [_entry("absent", [subject, backup, denial])])
+
+    errors = validate_boundary_register({}, tmp_path)
+
+    assert any("exactly one 'presents'" in e and "found 2" in e for e in errors), errors
+    if missing:
+        assert any(
+            "boundary[reader-access] side[2 gate/denies] record[0]" in e
+            and "observation 'policies.txt' does not contain 'cedar-access' as a token" in e
+            for e in errors
+        ), errors
+    assert len(errors) == (2 if missing else 1), errors
+
+
+@pytest.mark.parametrize("values", [
+    [], [""], [["blue-reader"]], ["blue-reader", None], ["blue-reader", ["blue-reader"]],
+    ["blue-reader", "blue-reader", "Blue-reader"],
+])
+def test_missing_or_ambiguous_subject_only_checks_denial_record_shape(tmp_path: Path, values):
+    record = _observation(tmp_path, "blue-reader Blue-reader\n")
+    presenters = [
+        {"party": f"reader-{i}", "role": "presents", "value": value, "records": [record]}
+        for i, value in enumerate(values)
+    ]
+    denial = _denial(dict(record, path="missing.txt"), {"kind": "unknown"})
+
+    errors = verify_entries([_entry("absent", [*presenters, denial])], tmp_path)
+
+    error, = [e for e in errors if "gate/denies]" in e]
+    assert "record[1]" in error and "record kind" in error
+
+
+@pytest.mark.parametrize("field, value, reason", [
+    pytest.param("path", "bad\0path", "record path", id="nul"),
+    pytest.param("path", "bad\ud800path", "record path", id="surrogate"),
+    pytest.param("path", "/\ud800", "must be relative", id="absolute"),
+    pytest.param("path", "../\ud800", "must not contain", id="parent"),
+    pytest.param("path", "missing/\ud800", "record file", id="missing-directory"),
+    # YAML hex integers can exceed Python's decimal formatting limit.
+    pytest.param("line", 1 << 16000, "beyond the end", id="huge-line"),
+    pytest.param("line", -(1 << 16000), "1-based integer", id="negative-line"),
+    pytest.param("sha256", 1 << 16000, "64 hex characters", id="invalid-digest"),
+    pytest.param("observed_at", 1 << 16000, "RFC3339", id="invalid-timestamp"),
+])
+def test_bad_denial_field_does_not_interrupt_verification(tmp_path: Path, field, value, reason):
+    subject = _side(tmp_path, "presents")
+    observation = _observation(tmp_path, "maple-access\n")
+    first = _file_record(tmp_path, "policies.txt", 1) if field == "line" else observation
+    denial = _denial({**first, field: value}, observation)
+    entry = _entry("absent", [subject, dict(subject, party="backup"), denial])
+
+    errors = verify_entries([entry], tmp_path)
+
+    assert any("exactly one 'presents'" in e and "found 2" in e for e in errors), errors
+    assert any("side[2 gate/denies] record[0]" in e and reason in e for e in errors), errors
+    assert any("side[2 gate/denies] record[1]" in e and "'cedar-access'" in e for e in errors), errors
+    if field == "path":
+        assert any(repr(value) in e for e in errors), errors
+
+
+def test_denial_stat_failure_does_not_hide_later_records(tmp_path: Path, monkeypatch):
+    subject = _side(tmp_path, "presents")
+    _write(tmp_path, "rules.txt", "cedar-access\n")
+    first = _file_record(tmp_path, "rules.txt", 1)
+    denial = _denial(first, _observation(tmp_path, "maple-access\nblue-reader\n"))
+    entry = _entry("absent", [subject, dict(subject, party="backup"), denial])
+    is_file = Path.is_file
+
+    def fail_for_rules(path):
+        if path.name == "rules.txt":
+            raise OSError("metadata unavailable")
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", fail_for_rules)
+    errors = verify_entries([entry], tmp_path)
+
+    assert any("record[0]" in e and "rules.txt" in e and "could not be read" in e for e in errors), errors
+    assert any("record[1]" in e and "'cedar-access'" in e for e in errors), errors
+    assert any("record[1]" in e and "isolation violated" in e and "blue-reader" in e for e in errors), errors
 
 
 def test_denial_needs_policy_on_the_cited_line(tmp_path: Path):

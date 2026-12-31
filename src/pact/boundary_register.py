@@ -286,19 +286,21 @@ class _FileCache:
             return None, "record path is empty"
         posix, win = PurePosixPath(rel), PureWindowsPath(rel)
         if posix.is_absolute() or win.is_absolute() or win.drive or rel.startswith("~"):
-            return None, f"record path '{rel}' must be relative to the project root"
+            return None, f"record path {rel!r} must be relative to the project root"
         if ".." in posix.parts or ".." in win.parts:
-            return None, f"record path '{rel}' must not contain '..'"
+            return None, f"record path {rel!r} must not contain '..'"
         candidate = self.root / rel
         try:
             resolved = candidate.resolve(strict=True)
+        except ValueError:
+            return None, f"record path {rel!r} is invalid"
         except (OSError, RuntimeError):
-            return None, f"record file '{rel}' does not exist"
+            return None, f"record file {rel!r} does not exist"
         if resolved != self.root and self.root not in resolved.parents:
             return None, f"record path '{rel}' resolves outside the project root"
-        if not resolved.is_file():
-            return None, f"record path '{rel}' is not a regular file"
         try:
+            if not resolved.is_file():
+                return None, f"record path '{rel}' is not a regular file"
             with resolved.open("rb") as fh:
                 data = fh.read(MAX_RECORD_BYTES + 1)
         except OSError as exc:
@@ -340,13 +342,13 @@ def _verify_record(
     path = rec.get("path")
     sha = rec.get("sha256")
     if not isinstance(sha, str) or not SHA256_RE.match(sha):
-        errors.append(f"{where}: sha256 must be 64 hex characters (got {sha!r})")
+        errors.append(f"{where}: sha256 must be 64 hex characters (got {_field_text(sha)})")
 
     line_no: int | None = None
     if kind == "file":
         line = rec.get("line")
         if isinstance(line, bool) or not isinstance(line, int) or line < 1:
-            errors.append(f"{where}: file record needs 'line' as a 1-based integer (got {line!r})")
+            errors.append(f"{where}: file record needs 'line' as a 1-based integer (got {_field_text(line)})")
         else:
             line_no = line
     else:
@@ -357,7 +359,7 @@ def _verify_record(
         if not _valid_rfc3339(observed_at):
             errors.append(
                 f"{where}: observation record needs 'observed_at' as an RFC3339 timestamp "
-                f"(got {observed_at!r})"
+                f"(got {_field_text(observed_at)})"
             )
 
     data, reason = files.read(path if isinstance(path, str) else "")
@@ -389,7 +391,9 @@ def _verify_record(
             return errors
         lines = text.split("\n")
         if line_no > len(lines):
-            errors.append(f"{where}: line {line_no} is beyond the end of '{path}' ({len(lines)} lines)")
+            errors.append(
+                f"{where}: line {_field_text(line_no)} is beyond the end of '{path}' ({len(lines)} lines)"
+            )
             return errors
         cited = lines[line_no - 1].rstrip("\r")
         if not contains_token(cited, value):
@@ -579,10 +583,13 @@ def _check_absent(label: str, sides: list, well_formed: list, files: _FileCache)
     if others:
         errors.append(f"{label}: relation 'absent' allows only presents and denies sides (got {others})")
 
-    subject = presents[0].get("value") if len(presents) == 1 else None
+    # Multiple presenters are invalid, but they can still name one exact subject.
+    subject = presents[0].get("value") if presents else None
+    if not isinstance(subject, str) or any(p.get("value") != subject for p in presents):
+        subject = None
     for s_index, side, s_label in well_formed:
         role = side.get("role")
-        forbidden = subject if role == "denies" and isinstance(subject, str) else None
+        forbidden = subject if role == "denies" else None
         for r_index, rec in enumerate(side["records"]):
             where = f"{s_label} record[{r_index}]"
             # Without a unique subject, check only the shape of denial records.
