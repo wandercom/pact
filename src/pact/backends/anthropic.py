@@ -18,9 +18,12 @@ import json
 import logging
 import os
 import re
-from typing import TypeVar
+from collections.abc import Mapping, Sequence
+from copy import deepcopy
+from types import UnionType
+from typing import Annotated, Any, TypeVar, Union, get_args, get_origin
 
-from pydantic import BaseModel, ValidationError
+from pydantic import AliasChoices, AliasPath, BaseModel, Json, TypeAdapter, ValidationError
 
 from pact.budget import BudgetExceeded, BudgetTracker
 
@@ -135,7 +138,7 @@ class AnthropicBackend:
                 )
             missed_tool_call = False
 
-            raw_input = self._coerce_fields(raw_input)
+            raw_input = self._coerce_fields(raw_input, schema)
 
             try:
                 parsed = schema.model_validate(raw_input)
@@ -197,50 +200,151 @@ class AnthropicBackend:
         return "\n".join(lines)
 
     @classmethod
-    def _coerce_fields(cls, data):
-        """Recursively parse string fields that look like JSON.
+    def _coerce_fields(cls, data, annotation):
+        """Decode stringified containers only where the schema requires them.
 
-        LLMs sometimes return structured fields (lists, dicts) as JSON
-        strings instead of native objects.  This walks the entire tree
-        so nested structures are also fixed.
+        A regex or default may itself be valid JSON. Follow the declared
+        field and item types even inside a container we just decoded.
         """
-        if isinstance(data, dict):
-            return {k: cls._coerce_fields(v) for k, v in data.items()}
-        if isinstance(data, list):
-            return [cls._coerce_fields(item) for item in data]
+        if not isinstance(data, (str, list, dict)):
+            return data
+
+        origin = get_origin(annotation) or annotation
+        args = get_args(annotation)
+        if origin is Annotated:
+            # Pydantic's Json[T] expects the original string as input.
+            if any(isinstance(meta, Json) for meta in args[1:]):
+                return data
+            return cls._coerce_fields(data, args[0])
+        if origin in (Union, UnionType):
+            return cls._coerce_union(data, annotation)
+        if getattr(annotation, "__pydantic_root_model__", False):
+            return cls._coerce_fields(data, annotation.model_fields["root"].rebuild_annotation())
+
+        model = isinstance(annotation, type) and issubclass(annotation, BaseModel)
+        mapping = origin in (dict, Mapping)
+        sequence = origin in (list, tuple, set, frozenset, Sequence)
+        if not (model or mapping or sequence):
+            return data
+
         if isinstance(data, str):
-            stripped = data.strip()
-            if stripped and stripped[0] in ("[", "{"):
+            parsed = cls._repair_json(data.strip())
+            if parsed is None:
+                return data
+            data = parsed
+
+        if isinstance(data, dict) and model:
+            return cls._coerce_model(data, annotation)
+        if isinstance(data, dict) and mapping and args:
+            return {k: cls._coerce_fields(v, args[1]) for k, v in data.items()}
+        if isinstance(data, list) and sequence and args:
+            if origin is tuple and args[-1] is not Ellipsis:
+                return [
+                    cls._coerce_fields(item, args[i]) if i < len(args) else item
+                    for i, item in enumerate(data)
+                ]
+            return [cls._coerce_fields(item, args[0]) for item in data]
+        return data
+
+    @classmethod
+    def _coerce_model(cls, data: dict, model: type[BaseModel]) -> dict:
+        """Follow validation aliases without modifying the tool reply or extras."""
+        result = data.copy()
+        config = model.model_config
+        by_name = config.get("validate_by_name", config.get("populate_by_name", False))
+        for name, field in model.model_fields.items():
+            alias = field.validation_alias
+            if alias is None or not config.get("validate_by_alias", True):
+                if name in data:
+                    result[name] = cls._coerce_fields(data[name], field.rebuild_annotation())
+                continue
+
+            aliases = alias.choices if isinstance(alias, AliasChoices) else [alias]
+            for key in (*aliases, name) if by_name else aliases:
+                path = key.path if isinstance(key, AliasPath) else [key]
+                # Commit a path only if the whole alias is present.
+                candidate = result.copy()
+                parent = candidate
                 try:
-                    parsed = json.loads(stripped)
-                    return cls._coerce_fields(parsed)
-                except (json.JSONDecodeError, ValueError):
-                    pass
-                # Common LLM JSON malformations: trailing commas, control chars
-                repaired = cls._repair_json(stripped)
-                if repaired is not None:
-                    return cls._coerce_fields(repaired)
+                    for part in path[:-1]:
+                        child = parent[part]
+                        if isinstance(child, str):
+                            child = cls._repair_json(child.strip())
+                        parent[part] = child.copy()
+                        parent = parent[part]
+                    value = parent[path[-1]]
+                except (KeyError, IndexError, TypeError, AttributeError):
+                    continue
+                parent[path[-1]] = cls._coerce_fields(value, field.rebuild_annotation())
+                result = candidate
+                break
+        return result
+
+    @classmethod
+    def _coerce_union(cls, data, annotation):
+        """Prefer an already valid union value over a speculative repair."""
+        args = get_args(annotation)
+        if Any in args or object in args or (isinstance(data, str) and str in args):
+            return data
+        choices = [arg for arg in args if arg not in (str, type(None))]
+        if not choices:
+            return data
+        if len(choices) == 1:
+            return cls._coerce_fields(data, choices[0])
+
+        candidates = [cls._coerce_fields(data, choice) for choice in choices]
+        if all(candidate == candidates[0] for candidate in candidates[1:]):
+            return candidates[0]
+        # A union may accept the contents as text once just the outer
+        # container is decoded. Try that before repairing any nested values.
+        options = [data]
+        if isinstance(data, str):
+            options.append(cls._repair_json(data.strip()))
+        options.extend(candidate for candidate in candidates if candidate is not data)
+        adapter = TypeAdapter(annotation)
+        for value in options:
+            if value is None:
+                continue
+            try:
+                # Before validators can mutate their input.
+                adapter.validate_python(deepcopy(value))
+                return value
+            except ValidationError:
+                continue
         return data
 
     @staticmethod
     def _repair_json(s: str):
-        """Attempt common repairs on malformed JSON from LLMs."""
-        # Remove trailing commas before ] or }
-        fixed = re.sub(r",\s*([}\]])", r"\1", s)
-        # Replace unescaped control characters (tabs, newlines inside strings)
-        # by walking through and escaping bare control chars
+        """Decode a JSON container, allowing common LLM syntax errors."""
+        if not s.startswith(("[", "{")):
+            return None
         try:
-            parsed = json.loads(fixed)
-            return parsed
+            return json.loads(s)
+        except RecursionError:
+            return None
         except (json.JSONDecodeError, ValueError):
             pass
-        # Try replacing single quotes with double quotes (only outer-level)
+
+        # Match whole quoted strings so a trailing comma repair never
+        # changes literal text such as "[1,]" inside an encoded list.
+        def repair(match: re.Match) -> str:
+            token = match[0]
+            if token.startswith(","):
+                return ""
+            if token.startswith("'"):
+                # Keep existing escapes and quote any embedded JSON text.
+                body = re.sub(r'(\\.)|"', lambda m: m[1] or r'\"', token[1:-1])
+                return '"' + body.replace(r"\'", "'") + '"'
+            return token
+
+        fixed = re.sub(
+            r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|,\s*(?=[}\]])''',
+            repair, s,
+        )
         try:
-            parsed = json.loads(fixed.replace("'", '"'))
-            return parsed
-        except (json.JSONDecodeError, ValueError):
-            pass
-        return None
+            return json.loads(fixed)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            return None
 
     async def _call_llm(
         self,
@@ -555,7 +659,7 @@ class AnthropicBackend:
                 )
             missed_tool_call = False
 
-            raw_input = self._coerce_fields(raw_input)
+            raw_input = self._coerce_fields(raw_input, schema)
 
             try:
                 parsed = schema.model_validate(raw_input)
