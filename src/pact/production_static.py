@@ -180,8 +180,8 @@ def _resolve_local_ref(spec: dict[str, Any], ref: str) -> object:
     return target
 
 
-def _resolve_openapi_object(spec: dict[str, Any], value: object) -> dict[str, Any] | None:
-    """Follow local response or header references to their final object."""
+def _resolve_ref_chain(spec: dict[str, Any], value: object) -> object:
+    """Follow local references, preserving boolean schemas for the version check."""
     seen: set[str] = set()
     while isinstance(value, dict) and "$ref" in value:
         ref = value["$ref"]
@@ -189,19 +189,19 @@ def _resolve_openapi_object(spec: dict[str, Any], value: object) -> dict[str, An
             return None
         seen.add(ref)
         value = _resolve_local_ref(spec, ref)
-    return value if isinstance(value, dict) else None
+    return value
 
 
 def _has_retry_after(spec: dict[str, Any], response: object) -> bool:
-    resolved = _resolve_openapi_object(spec, response)
-    if resolved is None or not isinstance(resolved.get("description"), str):
+    resolved = _resolve_ref_chain(spec, response)
+    if not isinstance(resolved, dict) or not isinstance(resolved.get("description"), str):
         return False
     headers = resolved.get("headers")
     if not isinstance(headers, dict):
         return False
-    header = _resolve_openapi_object(spec, headers.get("Retry-After"))
+    header = _resolve_ref_chain(spec, headers.get("Retry-After"))
     # Unlike a parameter, a header gets its name and location from the headers map.
-    if header is None or "name" in header or "in" in header:
+    if not isinstance(header, dict) or "name" in header or "in" in header:
         return False
 
     # Swagger 2 declares the type directly. OpenAPI 3 uses either schema or content.
@@ -212,8 +212,14 @@ def _has_retry_after(spec: dict[str, Any], response: object) -> bool:
         if "schema" in header or not isinstance(content, dict) or len(content) != 1:
             return False
         media_type, media = next(iter(content.items()))
-        return isinstance(media_type, str) and isinstance(media, dict)
-    schema = header.get("schema")
+        if not isinstance(media_type, str) or not isinstance(media, dict):
+            return False
+        if "schema" not in media:
+            return True
+        schema = media["schema"]
+    else:
+        schema = header.get("schema")
+    schema = _resolve_ref_chain(spec, schema)
     if isinstance(schema, bool):
         return str(spec.get("openapi")).startswith(("3.1.", "3.2."))
     return isinstance(schema, dict)

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -12,20 +10,25 @@ from pact.production import initialize_production_pack, validate_production_pack
 from pact.production_static import run_static_checks
 from pact.schemas_production import StaticCheckResult
 from tests.test_production import _make_ready_pack, _write_yaml
-from tests.test_production_recheck import NOW, fixed_clock as fixed_clock
+from tests.test_production_recheck import fixed_clock as fixed_clock
 from tests.test_production_static import _result
 
 
-def _write_openapi(path: Path, paths: dict, responses: dict | None = None) -> None:
+def _write_openapi(
+    path: Path, paths: dict, responses: dict | None = None, schemas: dict | None = None,
+) -> None:
+    components = {
+        "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
+        "responses": responses or {},
+    }
+    if schemas is not None:
+        components["schemas"] = schemas
     _write_yaml(
         path,
         {
             "openapi": "3.0.3",
             "info": {"title": "Garden API", "version": "1"},
-            "components": {
-                "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
-                "responses": responses or {},
-            },
+            "components": components,
             "paths": paths,
         },
     )
@@ -119,9 +122,9 @@ def test_numeric_429_cannot_hide_quoted_429_with_other_headers(tmp_path: Path) -
     _assert_missing_retry_after(tmp_path)
 
 
-@pytest.mark.parametrize("clock_step_ms", [-1, 1], ids=["backward", "forward"])
+@pytest.mark.parametrize("missing_error", [False, True], ids=["unchanged", "missing-error"])
 def test_shared_429_reference_passes_production_validation(
-    tmp_path: Path, clock_step_ms: int,
+    tmp_path: Path, missing_error: bool,
 ) -> None:
     initialize_production_pack(tmp_path)
     reeds = {"429": _retry_response(), 429: {"$ref": "#/components/responses/Wait"}}
@@ -141,19 +144,54 @@ def test_shared_429_reference_passes_production_validation(
     assert result.severity == "info"
     assert report.passed is True, report.findings
 
-    # Only manifest freshness can change when the clock steps across the stamp.
-    with patch("pact.production_validation.datetime", wraps=datetime) as clock:
-        clock.now.return_value = NOW + timedelta(milliseconds=clock_step_ms)
-        recheck = validate_production_pack(tmp_path)
+    # An operation without an error response must not change the 429 result.
+    if missing_error:
+        paths["/seeds"] = {"get": {"responses": {"200": {"description": "ok"}}}}
+        _write_openapi(tmp_path / "openapi.yaml", paths, {"Wait": _retry_response()})
+        _make_ready_pack(tmp_path)
+    recheck = validate_production_pack(tmp_path)
 
     assert _rate_limit(recheck.static_checks) == result
-    if clock_step_ms < 0:
+    if missing_error:
         assert recheck.passed is False
         assert [finding.message for finding in recheck.findings] == [
-            "Manifest validated_at must not be in the future.",
+            "OpenAPI error responses defined: "
+            "1 operation(s) have no 4xx, 5xx, or default response",
         ]
     else:
         assert recheck.passed is True, recheck.findings
+
+
+@pytest.mark.parametrize("schemas", [
+    pytest.param(None, id="missing"),
+    pytest.param({"Delay": {"type": "integer"}}, id="defined"),
+])
+def test_retry_after_schema_reference_controls_production_validation(
+    tmp_path: Path, schemas: dict | None,
+) -> None:
+    initialize_production_pack(tmp_path)
+    wait = _retry_response()
+    wait["headers"]["Retry-After"]["schema"] = {"$ref": "#/components/schemas/Delay"}
+    paths = {"/moss": {"get": {"responses": {"429": {"$ref": "#/components/responses/Wait"}}}}}
+    _write_openapi(tmp_path / "openapi.yaml", paths, {"Wait": wait}, schemas)
+    _make_ready_pack(tmp_path)
+
+    report = validate_production_pack(tmp_path)
+
+    result = _rate_limit(report.static_checks)
+    if schemas is None:
+        assert result.status == "fail"
+        assert result.severity == "warning"
+        assert result.reason == "At least one 429 response has no Retry-After header"
+        assert report.passed is False
+        assert [finding.message for finding in report.findings] == [
+            "OpenAPI 429 response includes Retry-After: "
+            "At least one 429 response has no Retry-After header",
+        ]
+    else:
+        assert result.status == "pass"
+        assert result.severity == "info"
+        assert report.passed is True, report.findings
 
 
 def test_numeric_429_follows_a_chain_of_local_references(tmp_path: Path) -> None:
@@ -208,12 +246,20 @@ def test_malformed_429_response_counts_as_missing_retry_after(tmp_path: Path, re
     _assert_missing_retry_after(tmp_path)
 
 
-def test_external_429_reference_is_not_read(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("schema_ref", [False, True], ids=["response", "schema"])
+def test_external_429_reference_is_not_read(tmp_path: Path, monkeypatch, schema_ref: bool) -> None:
     project = tmp_path / "project"
     project.mkdir()
     external = tmp_path / "responses.yaml"
     _write_openapi(external, {}, {"Wait": _retry_response()})
-    response = {"$ref": "../responses.yaml#/components/responses/Wait"}
+    reference = "../responses.yaml#/components/responses/Wait"
+    if schema_ref:
+        response = _retry_response()
+        response["headers"]["Retry-After"]["schema"] = {
+            "$ref": f"{reference}/headers/Retry-After/schema",
+        }
+    else:
+        response = {"$ref": reference}
     paths = {"/reeds": {"get": {"responses": {"429": response}}}}
     _write_openapi(project / "openapi.yaml", paths, {"Wait": _retry_response()})
     original = Path.open
@@ -293,8 +339,19 @@ def test_429_reference_requires_a_string_description(tmp_path: Path, target: dic
     pytest.param({}, id="empty-object"),
     pytest.param({"schema": None}, id="null-schema"),
     pytest.param({"schema": True}, id="boolean-schema-in-openapi-3-0"),
+    pytest.param({"schema": {"$ref": None}}, id="malformed-schema-reference"),
+    pytest.param({"schema": {"$ref": "schemas.yaml#/Delay"}}, id="external-schema"),
+    pytest.param({
+        "schema": {"$ref": "#/components/responses/Wait/headers/Retry-After/schema"},
+    }, id="schema-cycle"),
+    pytest.param({
+        "schema": {"$ref": "#/components/responses/Wait/description"},
+    }, id="scalar-schema"),
     pytest.param({"schema": {}, "content": {"text/plain": {}}}, id="schema-and-content"),
     pytest.param({"content": {"text/plain": None}}, id="null-media-type"),
+    pytest.param({
+        "content": {"text/plain": {"schema": {"$ref": "#/components/schemas/Delay"}}},
+    }, id="missing-content-schema"),
     pytest.param({"name": "delay", "in": "query", "schema": {"type": "integer"}}, id="parameter"),
     pytest.param({"$ref": "#/components/headers/Missing"}, id="missing-target"),
     pytest.param({"$ref": "#/components/responses/Wait/headers/Retry-After"}, id="cycle"),
@@ -320,17 +377,35 @@ def test_429_response_can_reference_a_shared_retry_after_header(tmp_path: Path) 
     assert result.severity == "info"
 
 
-@pytest.mark.parametrize("version, header", [
+@pytest.mark.parametrize("spec, header", [
     pytest.param({"swagger": "2.0"}, {"type": "integer"}, id="swagger-type"),
     pytest.param({"openapi": "3.0.3"}, {"content": {"text/plain": {}}}, id="content"),
     pytest.param({"openapi": "3.1.0"}, {"schema": True}, id="boolean-schema"),
+    pytest.param(
+        {"openapi": "3.1.0", "components": {"schemas": {"Delay": False}}},
+        {"schema": {"$ref": "#/components/schemas/Delay"}},
+        id="referenced-boolean-schema",
+    ),
+    pytest.param(
+        {
+            "openapi": "3.0.3",
+            "components": {
+                "schemas": {
+                    "Delay": {"$ref": "#/components/schemas/Seconds"},
+                    "Seconds": {"type": "integer"},
+                },
+            },
+        },
+        {"content": {"text/plain": {"schema": {"$ref": "#/components/schemas/Delay"}}}},
+        id="content-schema-chain",
+    ),
 ])
-def test_inline_retry_after_header_shapes(tmp_path: Path, version: dict, header: dict) -> None:
+def test_inline_retry_after_header_shapes(tmp_path: Path, spec: dict, header: dict) -> None:
     response = {"description": "rate limited", "headers": {"Retry-After": header}}
     _write_yaml(
         tmp_path / "openapi.yaml",
         {
-            **version,
+            **spec,
             "info": {"title": "Garden API", "version": "1"},
             "paths": {"/buds": {"get": {"responses": {"429": response}}}},
         },
