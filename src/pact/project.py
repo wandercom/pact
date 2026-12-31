@@ -60,6 +60,7 @@ import shutil
 import stat
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Callable
 from uuid import uuid4
 
@@ -122,6 +123,40 @@ design.json linguist-generated=true
 analysis.json linguist-generated=true
 checklist.json linguist-generated=true
 """
+
+
+ImplementationFiles = dict[Path, tuple[int, int, int, int, int]]
+
+
+def implementation_files(root: Path) -> ImplementationFiles:
+    """Index regular files by relative path and identity for change detection."""
+    files: ImplementationFiles = {}
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            entries = os.scandir(directory)
+        except FileNotFoundError:
+            # Attempts may lack src, and empty folders can vanish before descent.
+            if directory.exists():
+                raise
+            continue
+        with entries:
+            for entry in entries:
+                try:
+                    info = entry.stat()
+                except FileNotFoundError:
+                    if entry.is_symlink():
+                        continue  # Dangling link
+                    raise
+                if stat.S_ISREG(info.st_mode):
+                    files[Path(entry.path).relative_to(root)] = (
+                        info.st_dev, info.st_ino, info.st_size,
+                        info.st_mtime_ns, info.st_ctime_ns,
+                    )
+                elif stat.S_ISDIR(info.st_mode) and not entry.is_symlink():
+                    pending.append(Path(entry.path))
+    return files
 
 
 class ProjectManager:
@@ -944,38 +979,48 @@ class ProjectManager:
 
         Returns the archive attempt_id, or None if no impl exists.
         """
-        main_src = self.impl_src_dir(component_id)
-        if not main_src.exists() or not any(main_src.iterdir()):
-            return None
+        with self._file_lock("archive"):
+            main_src = self.impl_src_dir(component_id)
+            files = implementation_files(main_src)
+            if not files:
+                return None
 
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        archive_id = f"archived_{ts}"
-        archive_dir = self.attempt_dir(component_id, archive_id)
+            impl_dir = self.impl_dir(component_id)
+            now = datetime.now()
+            # Stage outside attempts so readers never see an unfinished copy.
+            with TemporaryDirectory(dir=impl_dir) as tmp:
+                staged = Path(tmp) / "attempt"
+                staged.mkdir()
+                shutil.copytree(main_src, staged / "src")
+                metadata = {
+                    "archived_at": now.isoformat(),
+                    "reason": reason,
+                    "type": "archived",
+                }
+                meta_path = staged / "metadata.json"
+                meta_path.write_text(json.dumps(metadata, indent=2, default=str))
+                for fname in ("metadata.json", "test_results.json"):
+                    existing = impl_dir / fname
+                    if existing.exists():
+                        shutil.copy2(existing, staged / f"original_{fname}")
 
-        # Move src to archive
-        archive_src = archive_dir / "src"
-        if archive_src.exists():
-            shutil.rmtree(archive_src)
-        shutil.copytree(main_src, archive_src)
+                if implementation_files(main_src) != files:
+                    raise OSError(f"Implementation changed while archiving: {main_src}")
 
-        # Save archive metadata
-        self.save_attempt_metadata(component_id, archive_id, {
-            "archived_at": datetime.now().isoformat(),
-            "reason": reason,
-            "type": "archived",
-        })
+                attempts = impl_dir / "attempts"
+                attempts.mkdir(exist_ok=True)
+                ts = now.strftime("%Y%m%d_%H%M%S")
+                base = f"archived_{ts}"
+                archive_id = base
+                suffix = 0
+                while os.path.lexists(attempts / archive_id):
+                    suffix += 1
+                    archive_id = f"{base}_{suffix:04d}"
+                staged.rename(attempts / archive_id)
 
-        # Copy existing metadata/results if present
-        for fname in ("metadata.json", "test_results.json"):
-            existing = self._impl_dir / component_id / fname
-            if existing.exists():
-                shutil.copy2(existing, archive_dir / f"original_{fname}")
-
-        # Clear main src
-        shutil.rmtree(main_src)
-        main_src.mkdir(exist_ok=True)
-
-        return archive_id
+            shutil.rmtree(main_src)
+            main_src.mkdir(exist_ok=True)
+            return archive_id
 
     def list_attempts(self, component_id: str) -> list[dict]:
         """List all attempts for a component (competitive + archived)."""

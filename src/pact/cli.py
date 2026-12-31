@@ -49,7 +49,7 @@ from pathlib import Path
 
 from pact.config import load_global_config, load_project_config
 from pact.lifecycle import format_run_summary
-from pact.project import ProjectManager
+from pact.project import ImplementationFiles, ProjectManager, implementation_files
 from pact.schemas import TestResults
 
 logger = logging.getLogger(__name__)
@@ -2385,88 +2385,103 @@ def cmd_resume(args: argparse.Namespace) -> None:
         print(f"Start daemon with: pact daemon {args.project_dir}")
 
 
+_DiffSource = tuple[str, Path, ImplementationFiles]
+
+
+def _compare_sources(first: _DiffSource, second: _DiffSource) -> str:
+    """Buffer the report until the file listing has been verified."""
+    import difflib
+    from io import StringIO
+
+    def read_lines(path: Path) -> list[str] | None:
+        try:
+            return path.read_text().splitlines(keepends=True)
+        except UnicodeDecodeError:
+            return None
+
+    label_a, src_a, files_a = first
+    label_b, src_b, files_b = second
+    report = StringIO()
+    report.write(f"\nDiff: {label_a} vs {label_b}\n")
+    report.write("=" * 60 + "\n")
+
+    for rel_path in sorted(files_a.keys() | files_b.keys()):
+        if rel_path not in files_b:
+            report.write(f"\n--- {rel_path} (only in {label_a})\n")
+            continue
+        if rel_path not in files_a:
+            report.write(f"\n+++ {rel_path} (only in {label_b})\n")
+            continue
+
+        lines_a = read_lines(src_a / rel_path)
+        lines_b = read_lines(src_b / rel_path)
+        if lines_a is None or lines_b is None:
+            report.write(f"\n[binary] {rel_path}\n")
+            continue
+
+        if lines_a != lines_b:
+            report.write("\n")
+            report.writelines(difflib.unified_diff(
+                lines_a, lines_b,
+                fromfile=f"{label_a}/{rel_path}",
+                tofile=f"{label_b}/{rel_path}",
+            ))
+    return report.getvalue()
+
+
 def cmd_diff(args: argparse.Namespace) -> None:
     """Show diff between competitive implementations or attempts."""
-    import difflib
-    from pathlib import Path
-
     project = ProjectManager(args.project_dir)
     component_id = args.component_id
-
-    attempts = project.list_attempts(component_id)
     main_src = project.impl_src_dir(component_id)
 
-    if not attempts and (not main_src.exists() or not any(main_src.iterdir())):
-        print(f"No implementations found for component: {component_id}")
-        return
-
-    # Collect all available sources
-    sources: list[tuple[str, Path]] = []
-
-    if main_src.exists() and any(main_src.iterdir()):
-        sources.append(("current", main_src))
-
-    for attempt in attempts:
-        attempt_src = Path(attempt["path"]) / "src"
-        if attempt_src.exists() and any(attempt_src.iterdir()):
+    def collect_sources() -> tuple[list[_DiffSource], bool]:
+        attempts = project.list_attempts(component_id)
+        candidates = [("current", main_src)]
+        for attempt in attempts:
             label = attempt["attempt_id"]
             attempt_type = attempt.get("type", "competitive")
-            sources.append((f"{label} ({attempt_type})", attempt_src))
+            candidates.append((f"{label} ({attempt_type})", Path(attempt["path"]) / "src"))
 
-    if len(sources) < 2:
-        if len(sources) == 1:
-            print(f"Only one implementation found: {sources[0][0]}")
-            src_dir = sources[0][1]
-            for f in sorted(src_dir.rglob("*")):
-                if f.is_file():
-                    print(f"  {f.relative_to(src_dir)}")
-        else:
+        sources = []
+        for label, root in candidates:
+            files = implementation_files(root)
+            if files:
+                sources.append((label, root, files))
+        return sources, bool(attempts)
+
+    # Recheck every source after reading. A move can change which pair qualifies,
+    # even when the moved file was unique to one side and never opened.
+    for retry in range(3):
+        try:
+            sources, has_attempts = collect_sources()
+            report = _compare_sources(*sources[:2]) if len(sources) >= 2 else ""
+            if (sources, has_attempts) == collect_sources():
+                break
+        except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+            if retry == 2:
+                raise
+    else:
+        raise OSError(f"Implementation files kept changing for component: {component_id}")
+
+    if not sources:
+        if has_attempts:
             print("No implementation sources found.")
+        else:
+            print(f"No implementations found for component: {component_id}")
+        return
+
+    if len(sources) == 1:
+        print(f"Only one implementation found: {sources[0][0]}")
+        for rel_path in sorted(sources[0][2]):
+            print(f"  {rel_path}")
         return
 
     print(f"Available implementations for {component_id}:")
-    for i, (label, _) in enumerate(sources):
+    for i, (label, _, _) in enumerate(sources):
         print(f"  [{i}] {label}")
 
-    # Diff first two by default
-    label_a, src_a = sources[0]
-    label_b, src_b = sources[1]
-
-    print(f"\nDiff: {label_a} vs {label_b}")
-    print("=" * 60)
-
-    # Collect files from both
-    files_a = {f.relative_to(src_a): f for f in src_a.rglob("*") if f.is_file()}
-    files_b = {f.relative_to(src_b): f for f in src_b.rglob("*") if f.is_file()}
-    all_files = sorted(set(files_a.keys()) | set(files_b.keys()))
-
-    for rel_path in all_files:
-        fa = files_a.get(rel_path)
-        fb = files_b.get(rel_path)
-
-        if fa and not fb:
-            print(f"\n--- {rel_path} (only in {label_a})")
-            continue
-        if fb and not fa:
-            print(f"\n+++ {rel_path} (only in {label_b})")
-            continue
-
-        try:
-            lines_a = fa.read_text().splitlines(keepends=True)
-            lines_b = fb.read_text().splitlines(keepends=True)
-        except (UnicodeDecodeError, OSError):
-            print(f"\n[binary] {rel_path}")
-            continue
-
-        diff = list(difflib.unified_diff(
-            lines_a, lines_b,
-            fromfile=f"{label_a}/{rel_path}",
-            tofile=f"{label_b}/{rel_path}",
-        ))
-        if diff:
-            print()
-            for line in diff:
-                print(line, end="")
+    print(report, end="")
 
 
 def cmd_tasks(args: argparse.Namespace) -> None:
