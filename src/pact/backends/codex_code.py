@@ -20,7 +20,7 @@ from pact.backends.agent_runtime import (
     wrap_worker_prompt,
 )
 from pact.backends.openai import _parse_response, _strict_schema
-from pact.budget import BudgetExceeded, BudgetTracker
+from pact.budget import BudgetExceeded, BudgetTracker, estimate_tokens
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -150,18 +150,18 @@ class CodexCodeBackend:
                 )
 
             raw = output_path.read_text() if output_path.exists() else stdout.decode()
+            in_tok, out_tok = self._record_usage(raw_prompt, raw)
             data = self._extract_json(raw)
-            in_tok = 0
-            out_tok = 0
-            if not self._budget.record_tokens_validated(
-                in_tok,
-                out_tok,
-                prompt_text=raw_prompt,
-                response_text=raw,
-            ):
-                raise BudgetExceeded("Budget exceeded after Codex CLI call")
             parsed = _parse_response(schema, data, original if output_schema is not None else None)
             return parsed, in_tok, out_tok
+
+    def _record_usage(self, prompt: str, response: str) -> tuple[int, int]:
+        """Charge and return estimates for the wrapped prompt and final message."""
+        in_tok = estimate_tokens(prompt)
+        out_tok = estimate_tokens(response)
+        if not self._budget.record_tokens(in_tok, out_tok):
+            raise BudgetExceeded("Budget exceeded after Codex CLI call")
+        return in_tok, out_tok
 
     @staticmethod
     def _extract_json(text: str) -> dict:
@@ -248,15 +248,7 @@ class CodexCodeBackend:
                 )
 
             raw = output_path.read_text() if output_path.exists() else stdout.decode()
-            in_tok = 0
-            out_tok = 0
-            if not self._budget.record_tokens_validated(
-                in_tok,
-                out_tok,
-                prompt_text=wrapped_prompt,
-                response_text=raw,
-            ):
-                raise BudgetExceeded("Budget exceeded after Codex CLI call")
+            in_tok, out_tok = self._record_usage(wrapped_prompt, raw)
             return raw, in_tok, out_tok
 
     async def close(self) -> None:
