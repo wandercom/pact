@@ -3,11 +3,13 @@ import random
 
 import pytest
 
+from pact.boundary_register import verify_entries
 from pact.contracts import validate_contract_incremental
 from pact.decomposer import _enforce_type_registry
 from pact.project import ProjectManager
 from pact.schemas import ComponentContract, FieldSpec, FunctionContract, TypeRegistry, TypeSpec
 from pact.wavefront import ComponentPhase, WavefrontScheduler
+from tests.test_boundary_register import _equal_entry
 from tests.test_wavefront import _make_tree
 
 
@@ -241,6 +243,39 @@ def test_equivalent_numbers_in_boundary_metadata_preserve_progress():
     node.contract = replay
     _record(ws, log, "times", "contract")
     _check_reloads(ws, log, "test", "test", TIMES)
+
+
+@pytest.mark.parametrize("limit", ["1e309", "null"])
+def test_boundary_limit_replay(tmp_path, limit):
+    project = ProjectManager(tmp_path)
+    entry = _equal_entry(tmp_path)
+    entry["metadata"] = {"limit": None}
+    contract = ComponentContract(
+        component_id="api", name="api", description="Log API", version=1,
+        boundary_identifiers=[entry],
+    )
+    path = project.save_contract(contract)
+    ws = WavefrontScheduler(_make_tree([("api", "", [])]))
+    node = ws.tree.nodes["api"]
+    node.contract = contract
+    for phase in ("contract", "test", "implement"):
+        ws.advance("api", phase)
+    assert ws.is_complete()
+
+    path.write_text(contract.model_dump_json().replace('"limit":null', f'"limit":{limit}'))
+    loaded = project.load_contract("api")
+    assert loaded is not None
+    assert verify_entries(loaded.boundary_identifiers, tmp_path) == []
+    assert (loaded == contract) == (limit == "null")
+    node.contract = loaded
+    ws.advance("api", "contract")
+    if limit == "null":
+        assert ws.is_complete()
+        assert ws.compute_ready_set() == []
+    else:
+        assert ws.states["api"].current_phase == ComponentPhase.CONTRACT
+        assert not ws.is_complete()
+        assert ws.compute_ready_set() == [("api", "test")]
 
 
 def test_retry_interrupted_leaf_implementation(monkeypatch):

@@ -18,6 +18,8 @@ import json
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 
+from pydantic_core import to_jsonable_python
+
 from pact.schemas import DecompositionTree
 
 
@@ -163,8 +165,9 @@ class WavefrontScheduler:
             contract = self.tree.nodes[component_id].contract
             snapshot = None
             if contract is not None:
-                value = _normalize_numbers(contract.model_dump(mode="json"))
-                snapshot = json.dumps(value, sort_keys=True)
+                # JSON mode collapses non-finite metadata numbers into null.
+                value = _normalize_numbers(contract.model_dump())
+                snapshot = json.dumps(value, sort_keys=True, default=to_jsonable_python)
             if snapshot != state.contract_snapshot:
                 # Publish both together so a retry cannot see stale progress
                 # paired with the replacement contract.
