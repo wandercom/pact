@@ -6,8 +6,12 @@ point when parent-level tests fail.
 
 from __future__ import annotations
 
+import csv
 import json
 import logging
+import re
+from io import StringIO
+from string import punctuation
 
 from pact.agents.base import AgentBase
 from pact.agents.research import plan_and_evaluate, research_phase
@@ -32,32 +36,98 @@ Identify the divergent component and function when the evidence supports it.
 Distinguish hypotheses from observed calls and their results."""
 
 
+def _compact_field(value: str) -> str:
+    """Escape characters that cannot travel in an argv string."""
+    if re.search(r"[\x00\ud800-\udfff]", value):
+        return f"repr:{value!r}"
+    if value.startswith("repr:"):
+        return f"repr:{value}"
+    return value
+
+
+def _compact_traces(calls: list[tuple[int, IOTrace | None]]) -> str:
+    """Share column labels without dropping calls or duplicating names."""
+    # Deep chains need quadratic space if represented by indentation alone.
+    max_indent = 4
+    show_depth = any(depth > max_indent for depth, _ in calls)
+    rows = []
+    for depth, call in calls:
+        if call is None:
+            rows.append((depth, ["[cyclic trace reference omitted]"]))
+            continue
+        if "." in call.component_id or "." in call.function:
+            names = [call.component_id, call.function]
+        else:
+            names = [f"{call.component_id}.{call.function}"]
+        fields = [*names, repr(call.inputs), call.output, call.error]
+        rows.append((depth, [_compact_field(value) for value in fields]))
+
+    # CSV doubles embedded quotes. Avoid expanding quote-heavy outputs.
+    contents = "".join(field for _, row in rows for field in row)
+    quotes = ('"', "'", "`", "|", *punctuation.replace(",", ""))
+    quote = min(quotes, key=contents.count)
+    depth_column = "depth (root 0), " if show_depth else ""
+    out = StringIO(newline="")
+    out.write(
+        f"  CSV quoted with {quote!r}. "
+        f"Fields are {depth_column}call, inputs, output, error. "
+        "Dotted names have separate component and function columns. "
+        "Inputs and repr: fields use Python literals. A doubled repr: prefix is literal. "
+        "Newlines within fields are data.\n"
+    )
+    writer = csv.writer(out, quotechar=quote, quoting=csv.QUOTE_ALL, lineterminator="\n")
+    for depth, row in rows:
+        out.write("  " * (min(depth, max_indent) + 1))
+        writer.writerow([str(depth), *row] if show_depth else row)
+    return out.getvalue().removesuffix("\n")
+
+
 def _format_traces(traces: list[IOTrace]) -> str:
-    """Render one JSON record per call, indenting nested calls in recorded order."""
-    lines = []
+    """Render one record per call, indenting nested calls in recorded order."""
+    calls: list[tuple[int, IOTrace | None]] = []
     pending = [(trace, 0) for trace in traces]
     pending.reverse()
     ancestors: list[IOTrace] = []
     while pending:
         trace, depth = pending.pop()
-        indent = "  " * (depth + 1)
         # Only a reference back to a caller is a cycle. Siblings may repeat.
         del ancestors[depth:]
         if any(trace is caller for caller in ancestors):
-            lines.append(f"{indent}[cyclic trace reference omitted]")
+            calls.append((depth, None))
             continue
         ancestors.append(trace)
-        record = {
-            "call": f"{trace.component_id}.{trace.function}",
-            # Either name can itself contain dots.
-            "component_id": trace.component_id,
-            "function": trace.function,
-            "inputs": trace.inputs,
-            "output": trace.output,
-            "error": trace.error,
-        }
-        lines.append(f"{indent}{json.dumps(record)}")
+        calls.append((depth, trace))
         pending.extend((child, depth + 1) for child in reversed(trace.sub_traces))
+
+    # The CLI passes the whole prompt in argv. Above 64 KiB, check whether
+    # sharing the column labels saves space. A single large value may still
+    # be shorter in JSON. Stop rendering JSON once it exceeds the CSV size.
+    lines = []
+    size = 0
+    compact = ""
+    compact_size = 0
+    for depth, call in calls:
+        indent = "  " * (depth + 1)
+        if call is None:
+            line = f"{indent}[cyclic trace reference omitted]"
+        else:
+            record = {
+                "call": f"{call.component_id}.{call.function}",
+                # Either name can itself contain dots.
+                "component_id": call.component_id,
+                "function": call.function,
+                "inputs": call.inputs,
+                "output": call.output,
+                "error": call.error,
+            }
+            line = f"{indent}{json.dumps(record)}"
+        size += len(line) + (1 if lines else 0)  # JSON above is ASCII.
+        if size > 64 * 1024 and not compact:
+            compact = _compact_traces(calls)
+            compact_size = len(compact.encode("utf-8"))
+        if compact and size > compact_size:
+            return compact
+        lines.append(line)
     return "\n".join(lines)
 
 

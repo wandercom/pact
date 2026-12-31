@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import inspect
 import json
 import re
+from io import StringIO
+from itertools import takewhile
 from unittest.mock import patch
 
 import pytest
@@ -23,6 +26,10 @@ from pact.schemas import (
 from tests.test_agent_fence_order import recording_agent as recording_agent
 from tests.test_hierarchy import _make_contract, _make_tree
 from tests.test_project import tmp_project as tmp_project
+
+
+# Reproduce the reported macOS argv limit on any test runner.
+_CLI_ARG_LIMIT = 1_048_576
 
 
 def _weigh(count: str, output: str) -> IOTrace:
@@ -107,6 +114,155 @@ def test_observed_call_reaches_analyst_with_input_and_output(diagnose):
     for prompt in prompts:
         assert re.search(r"scale\.weigh.*\bcount\b\W+3\b.*\b12\b", prompt)
         assert not re.search(r"\berror\b\W+failed\b", prompt, re.IGNORECASE)
+
+
+@pytest.mark.parametrize("call_count", [1, 9_000, 18_000])
+def test_weigh_calls_fit_in_each_cli_prompt(recording_agent, call_count):
+    agent, assess = _analyst(recording_agent, "bag_total")
+    traces = [_weigh("3", "12") for _ in range(call_count)]
+    asyncio.run(analyze_trace(
+        agent, _make_contract("bag", ["scale"]), {"scale": _make_contract("scale", [])},
+        TestFailure(test_id="bag_total"), traces,
+    ))
+
+    assert [call.args[0] for call in assess.await_args_list] == [
+        ResearchReport, PlanEvaluation, TraceDiagnosis,
+    ]
+    for call in assess.await_args_list:
+        prompt = call.args[1]
+        assert len(prompt.encode("utf-8")) < _CLI_ARG_LIMIT
+        assert prompt.count("scale.weigh") == call_count
+        matches = re.findall(r"scale\.weigh.*\bcount\b\W+3\b.*\b12\b", prompt)
+        assert len(matches) == call_count
+
+
+@pytest.mark.parametrize(("field", "value", "repeats"), [
+    ("component_id", "x", 530_000),
+    ("function", "turn.", 110_000),
+    ("output", "📦", 100_000),
+    ("output", '["a","b"]', 90_000),
+    ("output", "%|📦", 140_000),
+    ("output", "'\"`", 290_000),
+    ("error", r"C:\a\b\c", 100_000),
+    ("error", r"repr:\a\b\c\d\e", 56_000),
+])
+def test_large_trace_fields_fit_without_losing_data(diagnose, field, value, repeats):
+    fields = _weigh("3", "12").model_dump()
+    fields[field] = value * repeats
+    trace = IOTrace(**fields)
+    _, prompts = diagnose({"bag_total": [trace]})
+
+    assert getattr(trace, field) == value * repeats
+    for prompt in prompts:
+        assert len(prompt.encode("utf-8")) < _CLI_ARG_LIMIT
+        assert getattr(trace, field) in prompt
+
+
+@pytest.mark.parametrize("chunk", ["C:\\a\\b\\c\n", "\t", "\n", "'\""])
+def test_large_escaped_output_does_not_overflow_cli(diagnose, chunk):
+    output = chunk * (880_000 // len(chunk))
+    _, prompts = diagnose({"bag_total": [_weigh("3", output)]})
+
+    for prompt in prompts:
+        assert len(prompt.encode("utf-8")) < _CLI_ARG_LIMIT
+        assert output in prompt
+
+
+def test_large_unicode_inputs_preserve_escaped_and_literal_results(diagnose):
+    output = "\x00\ud800"
+    literal = f"repr:{output!r}"
+    trace = IOTrace(
+        component_id="scale", function="weigh", inputs={"unit": "📦" * 100_000},
+        output=output, error=literal,
+    )
+    _, prompts = diagnose({"bag_total": [trace]})
+
+    for prompt in prompts:
+        assert len(prompt.encode("utf-8")) < _CLI_ARG_LIMIT
+        assert "\x00" not in prompt
+        assert repr(trace.inputs) in prompt
+        assert f'"{literal}","repr:{literal}"' in prompt
+
+
+def test_large_plain_output_keeps_the_shorter_named_record(diagnose):
+    trace = _weigh("3", "x" * 70_000)
+    _, prompts = diagnose({"bag_total": [trace]})
+
+    for prompt in prompts:
+        section = re.split(r"I/O [Tt]races:\n", prompt)[1].split("\n\n", 1)[0]
+        assert json.loads(section)["output"] == trace.output
+
+
+def test_large_trace_keeps_indentation_separate_from_component_names(diagnose):
+    prepare = IOTrace(
+        component_id="pack", function="prepare", output="x" * 70_000,
+        sub_traces=[_weigh("3", "12")],
+    )
+    other = IOTrace(
+        component_id="  scale", function="weigh", inputs={"count": "3"}, output="12",
+    )
+    _, prompts = diagnose({"bag_total": [prepare, other]})
+
+    for prompt in prompts:
+        nested, root = [line for line in prompt.splitlines() if "scale.weigh" in line]
+        assert nested != root
+        assert len(nested) - len(nested.lstrip()) > len(root) - len(root.lstrip())
+        assert "  scale.weigh" in root.lstrip()
+
+
+def _compact_records(prompt):
+    section = re.split(r"I/O [Tt]races:\n", prompt, maxsplit=1)[1]
+    header, rows = section.split("\n", 1)
+    quote = rows.lstrip()[0]
+    assert repr(quote) in header
+    reader = csv.reader(
+        StringIO(rows, newline=""), quotechar=quote, skipinitialspace=True, strict=True,
+    )
+    # Stop at a blank record, not an embedded newline in a recorded output.
+    return header, list(takewhile(bool, reader))
+
+
+def test_deep_trace_keeps_call_depth_without_exhausting_cli_argument(diagnose):
+    nested = _weigh("3", "12")
+    for _ in range(1_100):
+        nested = IOTrace(component_id="pack", function="prepare", sub_traces=[nested])
+    _, prompts = diagnose({"bag_total": [nested, _weigh("4", "17")]})
+
+    for prompt in prompts:
+        assert len(prompt.encode("utf-8")) < _CLI_ARG_LIMIT
+        header, records = _compact_records(prompt)
+        assert "depth" in header
+        assert [int(row[0]) for row in records] == [*range(1_101), 0]
+        expected = ["pack.prepare"] * 1_100 + ["scale.weigh"] * 2
+        assert [row[1] for row in records] == expected
+        assert [row[-2] for row in records[-2:]] == ["12", "17"]
+
+
+def test_large_trace_keeps_nested_fields_and_repeated_calls_distinct(diagnose):
+    inputs = {"a,b": "0", "A\tB": "-3", "": "雪"}
+    output = '12 ERROR: missing unit\n\n    "label.format","{}", "","missing unit"'
+    first = IOTrace(
+        component_id="pack.label", function="format", inputs=inputs, output=output,
+    )
+    second = IOTrace(
+        component_id="pack", function="label.format", output="12", error="missing unit",
+    )
+    prepare = IOTrace(
+        component_id="pack", function="prepare", output="x" * 70_000,
+        sub_traces=[first, second, first],
+    )
+    _, prompts = diagnose({"bag_total": [prepare, _weigh("3", "17")]})
+
+    for prompt in prompts:
+        _, records = _compact_records(prompt)
+        expected = ["pack.label", "format", repr(inputs), output, ""]
+        assert records == [
+            ["pack.prepare", "{}", prepare.output, ""],
+            expected,
+            ["pack", "label.format", "{}", "12", "missing unit"],
+            expected,
+            ["scale.weigh", "{'count': '3'}", "17", ""],
+        ]
 
 
 @pytest.mark.parametrize(("failures", "selected", "excluded"), [
