@@ -363,3 +363,83 @@ def test_weighted_edits_and_readers(tmp_path, seed):
                 assert reader.result() == expected, (seed, step, action)
             assert sorted(p for p in tmp_path.rglob("*") if p.is_file()) == files
             assert _contents(files) == before
+
+
+def test_ambiguous_dependency_reports_both_matches():
+    graph = {"Meter": [], "meter": [], "display": ["METER"]}
+    with pytest.raises(ValueError, match="METER.*Meter.*meter"):
+        select_affected_tests(["meter"], graph)
+
+
+def _rename_component(root, old, new):
+    for folder in ("contracts", "src", "tests"):
+        parent = root / folder
+        (parent / old).rename(parent / "moving").rename(parent / new)
+    interface = root / "contracts" / new / "interface.json"
+    interface.write_text(json.dumps({"component_id": new}))
+
+
+def test_recapture_frees_old_name_for_distinct_component(tmp_path):
+    # Transposed words exercise distinct paths even on case-folding volumes.
+    old, new = "water_meter", "meter_water"
+    _component(tmp_path, old)
+    capture_baseline(old, tmp_path)
+    directory = _saved(tmp_path).parent
+    (directory / f"{old}.json").chmod(0o640)
+    _rename_component(tmp_path, old, new)
+    saved = capture_baseline(new, tmp_path)
+    assert not (directory / f"{old}.json").exists()
+    assert stat.S_IMODE((directory / f"{new}.json").stat().st_mode) == 0o640
+    _component(tmp_path, old)
+    capture_baseline(old, tmp_path)
+    assert load_baseline(new, tmp_path) == saved
+    assert _selection(tmp_path) == CLEAN
+
+
+@pytest.mark.parametrize("links", [True, False])
+def test_first_failure_overlaps_renamed_success(tmp_path, monkeypatch, links):
+    old, new = "water_meter", "meter_water"
+    _component(tmp_path, old)
+    link = os.link
+    successes = []
+
+    def rename_and_pass(src, dst):
+        _rename_component(tmp_path, old, new)
+        successes.append(capture_baseline(new, tmp_path))
+        if not links:
+            raise OSError(errno.EOPNOTSUPP, "hard links unavailable")
+        return link(src, dst)
+
+    monkeypatch.setattr(os, "link", rename_and_pass)
+    assert not capture_baseline(old, tmp_path, test_passed=False).test_passed
+    assert len(successes) == 1
+    assert load_baseline(new, tmp_path) == successes[0]
+    assert _selection(tmp_path) == CLEAN
+
+
+def test_clean_component_without_contract_still_matches_exact_dependency(tmp_path):
+    _pair(tmp_path, "water_meter", "water_meter")
+    _component(tmp_path, "meter_water")
+    capture_baseline("meter_water", tmp_path)
+    directory = tmp_path / "contracts" / "water_meter"
+    (directory / "interface.json").unlink()
+    directory.rmdir()
+    capture_baseline("water_meter", tmp_path)
+    (tmp_path / "src" / "meter_water" / "reading.py").write_text("reading = 1\n")
+    assert _selection(tmp_path) == (["meter_water"], ["meter_water"])
+
+
+def test_snapshot_encoding_across_locales(tmp_path, monkeypatch):
+    cid = "café"
+    _component(tmp_path, cid)
+    saved = capture_baseline(cid, tmp_path)
+    read_text = Path.read_text
+
+    def local_read(path, encoding=None, **kwargs):
+        return read_text(path, encoding=encoding or "cp1252", **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", local_read)
+    assert load_baseline(cid, tmp_path) == saved
+    path = _saved(tmp_path).with_name(f"{cid}.json")
+    path.write_bytes(saved.model_dump_json().encode("cp1252"))
+    assert load_baseline(cid, tmp_path) == saved

@@ -90,7 +90,9 @@ def _resolve(name: str, known: set[str]) -> str | None:
     if not matches:
         words = sorted(lower.split("_"))
         matches = [cid for cid in known if sorted(cid.lower().split("_")) == words]
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous component {name!r} matches {sorted(matches)}")
+    return matches[0] if matches else None
 
 
 def _component_paths(project_dir: Path, requested: str | None = None) -> dict[str, Path]:
@@ -105,6 +107,20 @@ def _component_paths(project_dir: Path, requested: str | None = None) -> dict[st
     live.update(sources & saved)
     if requested is not None and requested in sources:
         live.add(requested)
+    # A first failure can finish linking the old name after a renamed
+    # success is already visible. Ignore only superseded failures, never
+    # unlink a file that another writer could have replaced with a pass.
+    for cid in saved - live:
+        match = _resolve(cid, live)
+        if match in saved:
+            current = _read_baseline(root / f"{match}.json")
+            old = root / f"{cid}.json"
+            previous = _read_baseline(old)
+            if current and current.test_passed and (
+                not old.exists() or (previous and not previous.test_passed)
+            ):
+                saved.remove(cid)
+
     paths = {cid: root / f"{cid}.json" for cid in live}
     for cid in saved:
         match = _resolve(cid, live)
@@ -124,8 +140,7 @@ def _baseline_target(component_id: str, project_dir: Path) -> tuple[str, Path]:
         return component_id, path
     if match != key:
         return match, paths[match]
-    # Use the new spelling when both paths refer to the same directory entry.
-    return component_id, path if path.exists() else paths[match]
+    return component_id, paths[match]
 
 
 def capture_baseline(component_id: str, project_dir: Path, test_passed: bool = True) -> ArtifactBaseline:
@@ -149,8 +164,13 @@ def capture_baseline(component_id: str, project_dir: Path, test_passed: bool = T
         if test_passed:
             if path.exists():
                 pending.chmod(stat.S_IMODE(path.stat().st_mode))
-            os.replace(pending, path)
+            target = path.parent / f"{os.path.normpath(component_id)}.json"
+            os.replace(pending, target)
+            if path != target and path.exists() and not path.samefile(target):
+                path.unlink()
             path.with_suffix(".failed").unlink(missing_ok=True)
+            if path != target:
+                target.with_suffix(".failed").unlink(missing_ok=True)
         else:
             # A concurrent success must win even after the existence check.
             try:
@@ -176,7 +196,12 @@ def _read_baseline(path: Path) -> ArtifactBaseline | None:
     if not path.exists():
         return None
     try:
-        return ArtifactBaseline.model_validate_json(path.read_text())
+        try:
+            data = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            # Older versions wrote snapshots using the platform encoding.
+            data = path.read_text()
+        return ArtifactBaseline.model_validate_json(data)
     except Exception:
         return None
 
@@ -408,7 +433,10 @@ def build_dependency_graph_from_contracts(
     Returns:
         Dict mapping component_id -> list of dependency component_ids.
     """
+    # Exact dependency targets include clean components without contracts.
     graph: dict[str, list[str]] = {}
+    if contracts_dir.name == "contracts":
+        graph.update({cid: [] for cid in _component_paths(contracts_dir.parent)})
     if not contracts_dir.exists():
         return graph
 
