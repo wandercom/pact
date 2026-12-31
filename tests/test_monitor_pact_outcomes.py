@@ -1,0 +1,346 @@
+"""Offline polls of a copied monitor with a recording Pact command."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from pact.lifecycle import format_run_summary
+from pact.schemas import RunState
+
+
+_RUNNING = "Daemon: running (PID 42424)"
+_MISSING = "Daemon: not running"
+_STALE = "Daemon: FIFO exists but process not found (stale?)"
+_PENDING = "Interview questions pending"
+_APPROVED = (
+    "Interview approved. Answer summary:\n"
+    "No daemon running. Start with: pact daemon <project-dir>"
+)
+
+# Bash's kill is a builtin. Intercept it in the monitor itself. A simulated
+# sleep lets a background fake daemon finish recording its call before resume.
+_SHELL = r"""
+kill() { echo "kill ${!#}" >> "$HOME/calls"; }
+sleep() { wait; }
+pact() { "$PYTHON" -BS "$HOME/pact.py" "$@"; }
+"""
+
+_PACT = r"""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+root = Path.home()
+if sys.argv[1] not in ("log", "components"):
+    with (root / "calls").open("a") as calls:
+        print(sys.argv[1], file=calls)
+
+parser = argparse.ArgumentParser()
+parser.add_argument("command")
+parser.add_argument("project_dir")
+parser.add_argument("--tail", type=int, default=0)
+parser.add_argument("--json", action="store_true")
+args = parser.parse_args()
+if Path(args.project_dir).resolve() != (root / "project").resolve():
+    (root / "unexpected").write_text("Wrong project directory")
+poll = int((root / "poll").read_text())
+statuses, logs, approval = json.loads((root / "scenario").read_text())
+
+if args.command == "status":
+    poll += 1
+    (root / "poll").write_text(str(poll))
+    # Mark the actual status boundary outside the monitor's command substitution.
+    with (root / "output").open("a") as output:
+        print("=== poll ===", file=output)
+    if poll > len(statuses) or args.json:
+        (root / "unexpected").write_text("Expected one plain status per poll")
+        print("Daemon: not running\n[bad] completed")
+    else:
+        code, text = statuses[poll - 1]
+        print(text)
+        if not code and logs[poll]:
+            print(f"\nAudit trail: {len(logs[poll])} entries")
+            for entry in logs[poll][-5:]:
+                print(f"  {entry['timestamp'][:19]} {entry['action']} — {entry['detail']}")
+        raise SystemExit(code)
+elif args.command == "log":
+    audit = logs[poll]
+    if not audit:
+        print("No audit entries.")
+    elif args.json:
+        print(json.dumps(audit[-args.tail:]))
+    else:
+        for entry in audit[-args.tail:]:
+            print(f"{entry['timestamp'][:19]}  {entry['action']:<20s}  {entry['detail']}")
+        if not args.tail:
+            print(f"\n{len(audit)} entries total")
+elif args.command == "components":
+    print("sprig                  Sprig view               [+] tested       parent   4/4")
+elif args.command == "approve":
+    code, text = approval
+    print(text)
+    raise SystemExit(code)
+"""
+
+
+def _status(run_id, status, phase, daemon=_RUNNING, *, reason="", health="") -> str:
+    state = RunState(
+        id=run_id, project_dir="project", status=status, phase=phase,
+        pause_reason=reason, health_snapshot={"_overall_status": health},
+    )
+    return f"{daemon}\n{format_run_summary(state)}"
+
+
+def _complete(run_id: str) -> str:
+    return _status(run_id, "completed", "complete")
+
+
+def _monitor(
+    tmp_path: Path, statuses, entries=(), *, additions=None, approval=(0, _APPROVED),
+    stuck_timeout=2**31, exit_code=0,
+) -> tuple[list[str], list[str]]:
+    script = tmp_path / "monitor-pact.sh"
+    shutil.copyfile(Path(__file__).resolve().parents[1] / script.name, script)
+    project = tmp_path / "project"
+    project.mkdir()
+    (tmp_path / "shell").write_text(_SHELL)
+    (tmp_path / "pact.py").write_text(_PACT)
+    (tmp_path / "poll").write_text("0")
+
+    # Poll zero is the history available even before the first status call.
+    responses = [(0, s) if isinstance(s, str) else s for s in statuses]
+    details = list(entries)
+    logs = []
+    for poll in range(len(responses) + 1):
+        details.extend((additions or {}).get(poll, ()))
+        logs.append([
+            {"timestamp": f"2025-01-01T12:00:{i:02d}", "action": "daemon_dispatch", "detail": text}
+            for i, text in enumerate(details, 1)
+        ])
+    (tmp_path / "scenario").write_text(json.dumps([responses, logs, approval]))
+
+    output = tmp_path / "output"
+    with output.open("a") as stream:
+        result = subprocess.run(
+            ["bash", str(script), str(project), "15"],
+            cwd=tmp_path, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
+            env={
+                "HOME": str(tmp_path), "PATH": os.defpath, "PYTHON": sys.executable,
+                "BASH_ENV": str(tmp_path / "shell"), "ANTHROPIC_API_KEY": "offline",
+                "STUCK_TIMEOUT": str(stuck_timeout),
+            },
+            timeout=30, check=False,
+        )
+    text = output.read_text()
+    unexpected = tmp_path / "unexpected"
+    assert not unexpected.exists(), unexpected.read_text()
+    assert result.returncode == exit_code, text
+    assert "entries total" not in text
+    calls = (tmp_path / "calls").read_text().splitlines()
+    startup, *polls = text.split("=== poll ===\n")
+    assert polls, text
+    polls[0] = startup + polls[0]
+    return calls, polls
+
+
+def test_fern_completed_without_daemon_prints_summary_only(tmp_path):
+    done = _status("a1", "completed", "complete", _MISSING)
+    calls, (report,) = _monitor(tmp_path, [done])
+    assert calls == ["status"]
+    assert "BUILD COMPLETE" in report
+    summary = report.partition("BUILD COMPLETE")[2]
+    assert "Sprig view" in summary
+    assert "4/4" in summary
+
+
+def test_certified_header_prints_summary_without_recovery(tmp_path):
+    # The monitor accepts this header even though RunState has no certified literal.
+    done = f"{_STALE}\n[a1] certified       $0.0000\n  Phase: complete"
+    calls, (report,) = _monitor(tmp_path, [done])
+    assert calls == ["status"]
+    assert "BUILD COMPLETE" in report
+    assert "Sprig view" in report.partition("BUILD COMPLETE")[2]
+
+
+def test_completed_run_ignores_past_interview_and_activity_in_audit(tmp_path):
+    entries = ["Resuming from paused: Interview questions pending", "active component"]
+    calls, (report,) = _monitor(tmp_path, [_complete("a1")], entries, stuck_timeout=1)
+    assert calls == ["status"]
+    assert "BUILD COMPLETE" in report
+
+
+def test_reed_failure_reports_last_twenty_whole_entries_without_restart(tmp_path):
+    failed = _status("b2", "failed", "implement", _MISSING)
+    entries = [f"e{i:02d}" for i in range(1, 24)]
+    entries[3] += "\nblue rim"
+    calls, (report,) = _monitor(tmp_path, [failed], entries, exit_code=1)
+    assert calls == ["status"]
+    assert "BUILD FAILED" in report
+    assert not re.search(r"\be0[123]\b", report)
+    history = report.partition("BUILD FAILED")[2]
+    assert re.findall(r"\be\d\d\b|blue rim", history) == [
+        "e04", "blue rim", *entries[4:],
+    ]
+    assert re.search(r"\be04\b[^\n]*\n[^\n]*blue rim", history)
+
+
+def test_mint_failed_run_takes_precedence_over_critical_health(tmp_path):
+    failed = _status("c3", "failed", "implement", health="critical")
+    calls, (report,) = _monitor(tmp_path, [failed], ["cut", "fold"], exit_code=1)
+    assert calls == ["status"]
+    assert "BUILD FAILED" in report
+    history = report.partition("BUILD FAILED")[2]
+    assert re.findall(r"\b(?:cut|fold)\b", history) == ["cut", "fold"]
+
+
+@pytest.mark.parametrize("daemon", [_STALE, _MISSING])
+def test_oak_active_outage_restarts_then_resumes(tmp_path, daemon):
+    active = _status("d4", "active", "decompose", daemon)
+    calls, polls = _monitor(tmp_path, [active, _complete("d4")])
+    assert calls == ["status", "daemon", "resume", "status"]
+    assert "BUILD COMPLETE" in polls[1]
+
+
+def test_restart_once_per_outage_until_running_again(tmp_path):
+    down = _status("d4", "active", "decompose", _MISSING)
+    up = _status("d4", "active", "decompose")
+    calls, _ = _monitor(tmp_path, [down, down, up, down, _complete("d4")])
+    assert calls == [
+        "status", "daemon", "resume", "status", "status", "status", "daemon", "resume", "status",
+    ]
+
+
+def test_active_outage_and_critical_health_resume_only_once(tmp_path):
+    down = _status("d4", "active", "implement", _MISSING, health="critical")
+    calls, _ = _monitor(tmp_path, [down, _complete("d4")])
+    assert calls == ["status", "daemon", "resume", "status"]
+
+
+@pytest.mark.parametrize("daemon", [_STALE, _MISSING])
+def test_lark_pending_interview_approved_before_restarting_and_waking_daemon(tmp_path, daemon):
+    paused = _status("e5", "paused", "interview", daemon, reason=_PENDING)
+    calls, polls = _monitor(tmp_path, [paused, _complete("e5")])
+    assert calls == ["status", "approve", "daemon", "resume", "status"]
+    assert "BUILD COMPLETE" in polls[1]
+
+
+def test_running_interview_needs_only_approval(tmp_path):
+    paused = _status("e5", "paused", "interview", reason=f"{_PENDING} — waiting for user answers")
+    approved = "Interview approved. Answer summary:\nDaemon signaled to continue."
+    calls, _ = _monitor(tmp_path, [paused, _complete("e5")], approval=(0, approved))
+    assert calls == ["status", "approve", "status"]
+
+
+@pytest.mark.parametrize("daemon,health", [(_STALE, ""), (_MISSING, ""), (_RUNNING, "critical")])
+def test_failed_approval_cannot_be_bypassed_by_recovery(tmp_path, daemon, health):
+    paused = _status("e5", "paused", "interview", daemon, reason=_PENDING, health=health)
+    conflict = "Interview conflict — the draft changed. Please retry."
+    calls, _ = _monitor(tmp_path, [paused, _complete("e5")], approval=(1, conflict))
+    assert calls == ["status", "approve", "status"]
+
+
+def test_birch_failed_status_is_retried_without_recovery(tmp_path):
+    calls, polls = _monitor(tmp_path, [(2, ""), _complete("f6")])
+    assert calls == ["status", "status"]
+    assert "BUILD COMPLETE" in polls[1]
+
+
+def test_nonzero_status_cannot_authorize_recovery_from_partial_output(tmp_path):
+    partial = _status("f6", "active", "decompose", _MISSING)
+    calls, _ = _monitor(tmp_path, [(1, partial), _complete("f6")])
+    assert calls == ["status", "status"]
+
+
+def test_failed_command_cannot_supply_a_terminal_result(tmp_path):
+    partial = _status("f6", "failed", "decompose")
+    calls, polls = _monitor(tmp_path, [(1, partial), _complete("f6")])
+    assert calls == ["status", "status"]
+    assert "BUILD FAILED" not in polls[0]
+    assert "BUILD COMPLETE" in polls[1]
+
+
+def test_missing_run_header_is_retried_without_starting_a_daemon(tmp_path):
+    empty = f"{_MISSING}\nNo active run. Use 'pact daemon' to start."
+    calls, _ = _monitor(tmp_path, [empty, _complete("f6")])
+    assert calls == ["status", "status"]
+
+
+@pytest.mark.parametrize("detail", ["Daemon: not running", "Previous run:\n[b2] failed"])
+def test_audit_detail_cannot_override_daemon_line_or_run_header(tmp_path, detail):
+    active = _status("a7", "active", "decompose")
+    calls, _ = _monitor(tmp_path, [active, _complete("a7")], [detail])
+    assert calls == ["status", "status"]
+
+
+def test_elm_phase_change_replays_six_whole_entries_and_components(tmp_path):
+    entries = [f"m{i:02d}" for i in range(1, 8)]
+    entries[4] += "\ngreen edge"
+    statuses = [_status("e7", "active", phase) for phase in ("decompose", "implement")]
+    calls, polls = _monitor(tmp_path, [*statuses, _complete("e7")], entries)
+    assert calls == ["status"] * 3
+    assert re.findall(r"\bm\d\d\b|green edge", polls[1]) == [
+        "m02", "m03", "m04", "m05", "green edge", "m06", "m07",
+    ]
+    assert re.search(r"\bm05\b[^\n]*\n[^\n]*green edge", polls[1])
+    assert "Sprig view" in polls[1]
+
+
+def test_ash_fifth_poll_repeats_tail_then_only_new_multiline_entry(tmp_path):
+    active = _status("a8", "active", "decompose")
+    calls, polls = _monitor(
+        tmp_path, [active] * 6 + [_complete("a8")], ["seed"], additions={6: ["bud\nleaf"]},
+    )
+    assert calls == ["status"] * 7
+    assert [re.findall(r"\b(?:seed|bud|leaf)\b", poll) for poll in polls[1:6]] == [
+        [], [], [], ["seed"], ["bud", "leaf"],
+    ]
+    assert re.search(r"\bbud\b[^\n]*\n[^\n]*\bleaf\b", polls[5])
+
+
+def test_every_fifth_poll_limits_unchanged_tail_to_six_entries(tmp_path):
+    active = _status("a8", "active", "decompose")
+    entries = [f"s{i:02d}" for i in range(1, 8)]
+    entries[1] += "\nfirst petal"
+    calls, polls = _monitor(tmp_path, [active] * 10 + [_complete("a8")], entries)
+    assert calls == ["status"] * 11
+    for number, poll in enumerate(polls[1:10], 2):
+        expected = ["s02", "first petal", *entries[2:]] if number in (5, 10) else []
+        assert re.findall(r"\bs\d\d\b|first petal", poll) == expected, number
+
+
+def test_multiple_new_entries_keep_their_details_and_are_not_replayed(tmp_path):
+    active = _status("a8", "active", "decompose")
+    calls, polls = _monitor(
+        tmp_path, [active] * 3 + [_complete("a8")], ["seed"],
+        additions={2: ["bud\nleaf\nstem", "bloom\npetal"]},
+    )
+    assert calls == ["status"] * 4
+    words = r"\b(?:seed|bud|leaf|stem|bloom|petal)\b"
+    assert re.findall(words, polls[1]) == ["bud", "leaf", "stem", "bloom", "petal"]
+    assert not re.search(words, polls[2])
+
+
+def test_health_gate_resumes_paused_run(tmp_path):
+    paused = _status(
+        "b9", "paused", "implement", reason="Health check: dysmemic pressure", health="critical",
+    )
+    calls, _ = _monitor(tmp_path, [paused, _complete("b9")])
+    assert calls == ["status", "resume", "status"]
+
+
+def test_active_hang_replaces_running_daemon_and_shows_integration_components(tmp_path):
+    active = _status("ca", "active", "integrate")
+    calls, polls = _monitor(tmp_path, [active, active, _complete("ca")], ["idle"], stuck_timeout=1)
+    assert [call for call in calls if call != "status"] == ["kill 42424", "daemon", "resume"]
+    assert calls[-1] == "status"
+    assert "BUILD COMPLETE" in polls[-1]
+    assert "Sprig view" in polls[0]
