@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -10,6 +12,7 @@ from pact.production import initialize_production_pack, validate_production_pack
 from pact.production_static import run_static_checks
 from pact.schemas_production import StaticCheckResult
 from tests.test_production import _make_ready_pack, _write_yaml
+from tests.test_production_recheck import NOW, fixed_clock as fixed_clock
 from tests.test_production_static import _result
 
 
@@ -116,7 +119,10 @@ def test_numeric_429_cannot_hide_quoted_429_with_other_headers(tmp_path: Path) -
     _assert_missing_retry_after(tmp_path)
 
 
-def test_shared_429_reference_passes_production_validation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("clock_step_ms", [-1, 1], ids=["backward", "forward"])
+def test_shared_429_reference_passes_production_validation(
+    tmp_path: Path, clock_step_ms: int,
+) -> None:
     initialize_production_pack(tmp_path)
     reeds = {"429": _retry_response(), 429: {"$ref": "#/components/responses/Wait"}}
     marsh = {"429": {"$ref": "#/components/responses/Wait"}}
@@ -134,6 +140,20 @@ def test_shared_429_reference_passes_production_validation(tmp_path: Path) -> No
     assert result.status == "pass"
     assert result.severity == "info"
     assert report.passed is True, report.findings
+
+    # Only manifest freshness can change when the clock steps across the stamp.
+    with patch("pact.production_validation.datetime", wraps=datetime) as clock:
+        clock.now.return_value = NOW + timedelta(milliseconds=clock_step_ms)
+        recheck = validate_production_pack(tmp_path)
+
+    assert _rate_limit(recheck.static_checks) == result
+    if clock_step_ms < 0:
+        assert recheck.passed is False
+        assert [finding.message for finding in recheck.findings] == [
+            "Manifest validated_at must not be in the future.",
+        ]
+    else:
+        assert recheck.passed is True, recheck.findings
 
 
 def test_numeric_429_follows_a_chain_of_local_references(tmp_path: Path) -> None:
