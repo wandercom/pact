@@ -25,8 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pact.events import EventBus
-from pact.project import ProjectManager
-from pact.scheduler import Scheduler
+from pact.project import InterviewConflict, ProjectManager
+from pact.scheduler import INTERVIEW_PAUSE, Scheduler
 from pact.schemas import RunState
 
 logger = logging.getLogger(__name__)
@@ -297,22 +297,23 @@ class Daemon:
             fifo_task = asyncio.create_task(self._fifo_read_async())
             poll_task = asyncio.create_task(self._poll_integrations_loop())
 
-            done, pending = await asyncio.wait(
-                {fifo_task, poll_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-
-            for task in pending:
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-
-            for task in done:
-                return task.result()
-
-            return None
+            try:
+                done, _ = await asyncio.wait(
+                    {fifo_task, poll_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if fifo_task in done:
+                    signal = fifo_task.result()
+                    if signal or poll_task not in done:
+                        return signal
+                # An exhausted or stale poll isn't a FIFO timeout. Keep the
+                # reader open for the user who approves the current draft.
+                signal = poll_task.result()
+                return signal if signal is not None else await fifo_task
+            finally:
+                fifo_task.cancel()
+                poll_task.cancel()
+                await asyncio.gather(fifo_task, poll_task, return_exceptions=True)
 
         # Default: just wait on FIFO
         return await self._fifo_read_async()
@@ -326,23 +327,45 @@ class Daemon:
         """Poll integrations for human responses."""
         from pact.human.context import check_for_human_response
 
+        if self.max_poll_attempts <= 0:
+            return None
+        state = self.project.load_state() if self.project.has_state() else None
+        general_pause = state is not None and (
+            state.phase != "interview"
+            or (state.status == "paused" and not state.pause_reason.startswith(INTERVIEW_PAUSE))
+        )
+        interview = None if general_pause else self.project.load_interview()
+        seen: set[str] = set()
         for _ in range(self.max_poll_attempts):
             await asyncio.sleep(self.poll_interval)
-
             response = await check_for_human_response(self.event_bus)
-            if response:
-                # Save as interview answer if applicable
-                interview = self.project.load_interview()
-                if interview and not interview.approved:
-                    for q in interview.questions:
-                        if q not in interview.user_answers:
-                            interview.user_answers[q] = response
-                            break
-                    interview.approved = True
-                    self.project.save_interview(interview)
+            if not response or response in seen:
+                continue
+            if general_pause:
+                return "resume"
 
-                logger.info("Integration poll found response: %s", response[:100])
-                return "approved"
+            # Integrations can return the same latest reply on every poll.
+            seen.add(response)
+
+            if interview and not interview.approved:
+                for q in interview.questions:
+                    if q not in interview.user_answers:
+                        interview.user_answers[q] = response
+                        break
+                interview.approved = interview.answered_count == len(interview.questions)
+                try:
+                    self.project.save_interview(interview)
+                except InterviewConflict as exc:
+                    logger.info("%s", exc)
+                else:
+                    logger.info("Saved integration response to the interview")
+                    if not interview.approved:
+                        continue
+
+            # Never reuse this response against a changed draft or wake the
+            # scheduler on the strength of an uncommitted approval.
+            current = self.project.load_interview()
+            return "approved" if current and current.approved else None
 
         return None
 

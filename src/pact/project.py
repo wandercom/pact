@@ -63,7 +63,7 @@ import shutil
 import stat
 from datetime import datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkstemp
 from typing import TYPE_CHECKING, Callable
 from uuid import uuid4
 
@@ -86,6 +86,7 @@ from pact.schemas import (
     DecompositionTree,
     DesignDocument,
     InterviewResult,
+    InterviewVersion,
     RunState,
 )
 
@@ -130,6 +131,13 @@ checklist.json linguist-generated=true
 
 FileFingerprint = tuple[int, int, int, int, int]
 ImplementationFiles = dict[Path, FileFingerprint]
+
+
+class InterviewConflict(RuntimeError):
+    """The interview changed after this writer took its snapshot."""
+
+    def __init__(self, message: str = "Interview conflict — the draft changed. Please retry.") -> None:
+        super().__init__(message)
 
 
 class ImplementationChanged(OSError):
@@ -812,14 +820,91 @@ class ProjectManager:
                 )
         return tree
 
-    def save_interview(self, result: InterviewResult) -> None:
-        self._decomp_dir.mkdir(parents=True, exist_ok=True)
-        self.interview_path.write_text(result.model_dump_json(indent=2))
+    def interview_version(self) -> InterviewVersion:
+        """Snapshot the exact destination and bytes, including an absent draft."""
+        path = self.interview_path.resolve()
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            data = None
+        return path, data
 
-    def load_interview(self) -> InterviewResult | None:
-        if not self.interview_path.exists():
+    def save_interview(
+        self, result: InterviewResult, *, expected: InterviewVersion | None = None,
+    ) -> None:
+        """Commit one document if its original version is still current.
+
+        Loaded drafts carry their own snapshot. Generation supplies the one
+        taken before calling the agent, even when no interview existed.
+        """
+        path = self.interview_path.resolve()
+        version = expected or result._source
+        if version is None:
+            # Without a read-time snapshot we can only create a new draft.
+            # A detached revision must not resurrect a deleted interview.
+            if result.revision:
+                raise InterviewConflict()
+            version = (path, None)
+        destination, original = version
+        if path != destination:
+            raise InterviewConflict()
+
+        # Stage edits separately so failed writes leave the caller's draft
+        # retryable. Only the comparison and publication need the lock.
+        saved = result.model_copy(update={
+            "revision": uuid4().hex, "audited_answers": list(result.audited_answers),
+        })
+        saved.bind_questions()
+        saved.audited_answers = saved.current_audits()
+        data = saved.model_dump_json(indent=2).encode("utf-8")
+
+        if original is None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        # The resolved directory survives atomic replacement and is shared
+        # even when the writers have different project-local .pact locks.
+        try:
+            fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            raise InterviewConflict() from None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if (
+                self.interview_version() != version
+                or not os.path.samestat(os.fstat(fd), path.parent.stat())
+            ):
+                raise InterviewConflict()
+
+            # Publish with the existing mode already set so shared readers
+            # never see a private replacement, even briefly.
+            temp_fd, name = mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+            try:
+                with os.fdopen(temp_fd, "wb") as pending:
+                    pending.write(data)
+                    pending.flush()
+                    if original is not None:
+                        os.fchmod(pending.fileno(), stat.S_IMODE(path.stat().st_mode))
+                    os.fsync(pending.fileno())
+                os.replace(name, path)
+            finally:
+                Path(name).unlink(missing_ok=True)
+        finally:
+            os.close(fd)
+
+        result.questions = saved.questions
+        result.question_rows = saved.question_rows
+        result.audited_answers = saved.audited_answers
+        result.revision = saved.revision
+        result._source = (path, data)
+
+    def load_interview(self, version: InterviewVersion | None = None) -> InterviewResult | None:
+        version = version or self.interview_version()
+        _, data = version
+        if data is None:
             return None
-        return InterviewResult.model_validate_json(self.interview_path.read_text())
+        result = InterviewResult.model_validate_json(data)
+        result.audited_answers = result.current_audits()
+        result._source = version
+        return result
 
     def save_decisions(self, decisions: list[dict]) -> None:
         path = self._decomp_dir / "decisions.json"

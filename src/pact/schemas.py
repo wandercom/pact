@@ -7,13 +7,19 @@ single source of truth for all inter-agent communication.
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Iterable
 from datetime import datetime
 from enum import StrEnum
-from typing import Literal
+from pathlib import Path
+from typing import Literal, Self, SupportsIndex
+from uuid import uuid4
 
 import json as _json
+import re
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from pact.boundary_register import BoundaryEntry
 from pact.readiness import ReadinessProfile
@@ -391,6 +397,7 @@ class TestResults(BaseModel):
 
 class AnswerSource(StrEnum):
     """Where an answer came from — provenance tracking."""
+    UNKNOWN = "unknown"
     USER_INTERACTIVE = "user_interactive"
     AUTO_ASSUMPTION = "auto_assumption"
     INTEGRATION_SLACK = "integration_slack"
@@ -406,6 +413,115 @@ class AuditedAnswer(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0, description="Match confidence for auto-filled")
     timestamp: str = Field(default="", description="ISO 8601 timestamp")
     matched_assumption: str | None = Field(default=None, description="Which assumption was matched, if any")
+    row_id: SkipJsonSchema[str] = ""
+
+
+class QuestionRow(BaseModel):
+    """Stable identity and original wording of one occurrence in the saved list."""
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    text: str
+
+
+class _QuestionText(str):
+    """Carry identity through ordinary list edits while remaining a string key."""
+    row_id: str
+
+
+class _QuestionList(list[str]):
+    """Bare strings inserted into this list are new, even after a clear."""
+
+    def insert(self, index: SupportsIndex, text: str, /) -> None:
+        # A move (pop then insert) keeps the ID. A copy must not take the
+        # original's ID, even if inserted before it.
+        if isinstance(text, _QuestionText) and any(
+            isinstance(q, _QuestionText) and q.row_id == text.row_id for q in self
+        ):
+            text = str(text)
+        super().insert(index, text)
+
+    def append(self, text: str, /) -> None:
+        self.insert(len(self), text)
+
+    def extend(self, texts: Iterable[str], /) -> None:
+        for text in list(texts):
+            self.append(text)
+
+    def __iadd__(self, texts: Iterable[str]) -> Self:
+        self.extend(texts)
+        return self
+
+
+def _legacy_row_id(identifier: str, rows: list[QuestionRow]) -> str | None:
+    """Resolve zero-based q_000 and one-based q1 before any edits."""
+    match = re.fullmatch(r"q(_?)([0-9]+)", identifier.strip(), re.IGNORECASE)
+    if not match:
+        return None
+    digits = match[2].lstrip("0") or "0"
+    if len(digits) > len(str(len(rows))):
+        return None
+    index = int(digits) - (0 if match[1] else 1)
+    return rows[index].id if 0 <= index < len(rows) else None
+
+
+def _ordered_matches(left: list[str], right: list[str]) -> dict[int, int]:
+    """Keep only placements forced by the surrounding unchanged questions."""
+    # For texts with no lost copies on the right, the left occurrences
+    # must form a subsequence. Compare its earliest and latest embeddings.
+    counts, available = Counter(left), Counter(right)
+    required = {q for q in counts if counts[q] <= available[q]}
+
+    def scan(step: int) -> dict[int, int]:
+        candidates = iter(range(len(right))[::step])
+        pairs = {}
+        for i in range(len(left))[::step]:
+            if left[i] not in required:
+                continue
+            for j in candidates:
+                if right[j] == left[i]:
+                    pairs[i] = j
+                    break
+            else:
+                return {}  # Rows moved out of order.
+        return pairs
+
+    first, last = scan(1), scan(-1)
+    return {i: j for i, j in first.items() if last.get(i) == j}
+
+
+def _match_question_rows(
+    rows: list[QuestionRow], questions: list[str],
+) -> tuple[dict[int, QuestionRow], set[str]]:
+    """Return known survivors and texts with unresolved old occurrences."""
+    if not rows:
+        return {}, set()
+    if isinstance(questions, _QuestionList) or any(isinstance(q, _QuestionText) for q in questions):
+        by_id = {row.id: row for row in rows}
+        counts = Counter(q.row_id for q in questions if isinstance(q, _QuestionText))
+        unresolved = {row.text for row in rows if counts[row.id] > 1}
+        return {
+            i: by_id[q.row_id] for i, q in enumerate(questions)
+            if isinstance(q, _QuestionText) and counts[q.row_id] == 1
+            and q.row_id in by_id and by_id[q.row_id].text == q
+        }, unresolved
+
+    before = [row.text for row in rows]
+    if before == questions:
+        return dict(enumerate(rows)), set()
+
+    # Distinct questions can move freely. For duplicates without explicit
+    # identities, check both deletions and insertions for an unambiguous fit.
+    old, new = Counter(before), Counter(questions)
+    unique = {row.text: row for row in rows if old[row.text] == new[row.text] == 1}
+    matched = {i: unique[q] for i, q in enumerate(questions) if q in unique}
+    matched.update({i: rows[j] for i, j in _ordered_matches(questions, before).items()})
+    matched.update({i: rows[j] for j, i in _ordered_matches(before, questions).items()})
+    # An unmatched new copy could be any unmatched old copy of that text.
+    # Preserve this uncertainty across saves instead of guessing a source.
+    retained = {row.id for row in matched.values()}
+    return matched, {row.text for row in rows if row.id not in retained}
+
+
+InterviewVersion = tuple[Path, bytes | None]
 
 
 class InterviewResult(BaseModel):
@@ -420,6 +536,70 @@ class InterviewResult(BaseModel):
     audited_answers: list[AuditedAnswer] = []
     processing_register: str = ""
     readiness_profile: ReadinessProfile = Field(default_factory=ReadinessProfile)
+
+    # Persistence metadata is local to Pact, never requested from an agent.
+    question_rows: SkipJsonSchema[list[QuestionRow]] = []
+    revision: SkipJsonSchema[str] = ""
+    _source: InterviewVersion | None = PrivateAttr(default=None)
+
+    @property
+    def answered_count(self) -> int:
+        return sum(q in self.user_answers for q in self.questions)
+
+    def model_post_init(self, __context: object) -> None:
+        # Bind positional legacy audits before a caller can edit the list.
+        self.bind_questions(original=self.question_rows)
+
+    def bind_questions(self, *, original: list[QuestionRow] | None = None) -> None:
+        """Carry identities through edits and bind any newly supplied audits."""
+        matched, unresolved = _match_question_rows(self.question_rows, self.questions)
+        counts = Counter(row.id for row in self.question_rows)
+        rows = []
+        texts = []
+        for i, q in enumerate(self.questions):
+            row = matched.get(i)
+            if row is None or not row.id or counts[row.id] != 1:
+                row = QuestionRow(text=q)
+            rows.append(row)
+            text = _QuestionText(q)
+            text.row_id = row.id
+            texts.append(text)
+
+        unplaced = set()
+        for i, audit in enumerate(self.audited_answers):
+            if not audit.row_id:
+                row_id = _legacy_row_id(audit.question_id, original or rows)
+                if row_id:
+                    self.audited_answers[i] = audit.model_copy(update={"row_id": row_id})
+                elif not self.question_rows:
+                    # A legacy file may have lost a copy before its first
+                    # load. A position past the end makes the remaining
+                    # attribution for that value uncertain.
+                    unplaced.add(audit.answer)
+
+        if unresolved or unplaced:
+            for i, row in enumerate(rows):
+                answer = self.user_answers.get(row.text)
+                if answer is not None and (
+                    answer in unplaced or (i not in matched and row.text in unresolved)
+                ):
+                    self.audited_answers.append(AuditedAnswer(
+                        question_id=f"q_{i:03d}", row_id=row.id, answer=answer,
+                        source=AnswerSource.UNKNOWN, confidence=0.0,
+                    ))
+
+        self.questions = _QuestionList(texts)
+        self.question_rows = rows
+
+    def current_audits(self) -> list[AuditedAnswer]:
+        """Use the latest record for each surviving row only while its answer matches."""
+        latest = {a.row_id: a for a in self.audited_answers}
+        records = []
+        for i, row in enumerate(self.question_rows):
+            audit = latest.get(row.id)
+            if audit and audit.answer == self.user_answers.get(row.text):
+                records.append(audit.model_copy(update={"question_id": f"q_{i:03d}"}))
+        return records
 
 
 # ── Interview V2 Models ─────────────────────────────────────────────

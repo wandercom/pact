@@ -52,10 +52,12 @@ from pact.implementer import (
 from pact.test_harness import run_contract_tests
 from pact.integrator import integrate_all, integrate_all_iterative
 from pact.lifecycle import advance_phase, format_run_summary
-from pact.project import ProjectManager
-from pact.schemas import ComponentTask, DecompositionTree, RunState, TestResults
+from pact.project import InterviewConflict, ProjectManager
+from pact.schemas import ComponentTask, DecompositionTree, InterviewResult, RunState, TestResults
 
 logger = logging.getLogger(__name__)
+
+INTERVIEW_PAUSE = "Interview questions pending"
 
 # ── Phase Classification ──────────────────────────────────────────
 
@@ -567,19 +569,10 @@ class Scheduler:
         Establishes processing register before domain analysis.
         Register comes from: config override > existing interview > LLM establishment.
         """
-        existing = self.project.load_interview()
+        version = self.project.interview_version()
+        existing = self.project.load_interview(version)
         if existing and existing.approved:
-            if (
-                state.status == "paused"
-                and state.pause_reason.startswith("Interview questions pending")
-            ):
-                state.status = "active"
-                state.pause_reason = ""
-            # Carry register forward from existing interview
-            if existing.processing_register:
-                state.processing_register = existing.processing_register
-            advance_phase(state)
-            return state
+            return self._apply_interview(state, existing)
 
         # Config override for register (user can set in pact.yaml)
         config_register = self.project_config.processing_register
@@ -592,8 +585,13 @@ class Scheduler:
                 processing_register=config_register,
                 readiness_profile=self.project_config.readiness,
             )
-            state.processing_register = result.processing_register
-            self.project.save_interview(result)
+            result.approved = not result.questions
+            try:
+                self.project.save_interview(result, expected=version)
+            except InterviewConflict as exc:
+                logger.info("%s", exc)
+                return self._apply_interview(state, self.project.load_interview())
+
             self.project.append_audit(
                 "interview",
                 f"{len(result.questions)} questions, register={result.processing_register}",
@@ -611,16 +609,24 @@ class Scheduler:
                 except Exception:
                     pass
 
-            if not result.questions:
-                result.approved = True
-                self.project.save_interview(result)
-                advance_phase(state)
-            else:
-                state.interview_result = result
-                state.pause("Interview questions pending — waiting for user answers")
+            return self._apply_interview(state, result)
         finally:
             await agent.close()
 
+    @staticmethod
+    def _apply_interview(state: RunState, result: InterviewResult | None) -> RunState:
+        """Only a committed approval can move the run past the interview."""
+        state.interview_result = result
+        if result and result.processing_register:
+            state.processing_register = result.processing_register
+        if not result or not result.approved:
+            state.pause(f"{INTERVIEW_PAUSE} — waiting for user answers")
+            return state
+
+        if state.status == "paused" and state.pause_reason.startswith(INTERVIEW_PAUSE):
+            state.status = "active"
+            state.pause_reason = ""
+        advance_phase(state)
         return state
 
     async def _phase_shape(self, state: RunState, sops: str) -> RunState:
