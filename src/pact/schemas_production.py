@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, Field
@@ -91,11 +92,22 @@ class ArchitectureLaws(BaseModel):
     laws: list[ArchitectureLaw] = Field(default_factory=list)
 
 
+# The shared placeholder check would join the operators in "latency < 200 ms
+# and success > 99%". Mask just the comparison operator so a <placeholder>
+# elsewhere in the same rule still fails validation.
+_NUMERIC_BOUND = r"=?\s*[+-]?\.?\d"
+_LESS_THAN_RE = re.compile(
+    rf"<(?={_NUMERIC_BOUND}[^<>]*[<>]{_NUMERIC_BOUND})"
+    r"|<=?(?=\s[^<>]*\s(?:and|or)\s+[\w.]+\s+[<>]=?\s+\w)",
+    re.IGNORECASE,
+)
+
+
 def _validate_required_text(value: str) -> str:
     # Import here because production_validation imports these schemas.
     from pact.production_validation import _is_placeholder
 
-    if _is_placeholder(value):
+    if _is_placeholder(_LESS_THAN_RE.sub(" ", value)):
         raise ValueError("Text must not be blank or contain a placeholder.")
     return value
 

@@ -110,3 +110,24 @@ def test_preflight_requires_real_text(ready, capsys, preflight, section, field, 
     _write_yaml(ready / "production" / "preflight.yaml", preflight)
 
     _assert_invalid(ready, capsys, "preflight")
+
+
+@pytest.mark.parametrize("thresholds", [
+    "latency < 200 ms and success > 99%",
+    "latency < target and success > baseline",
+])
+def test_gate_and_preflight_accept_comparisons(ready, capsys, sample_gate, preflight, thresholds):
+    sample_gate["items"][0]["description"] = thresholds
+    preflight["red_lines"][-1]["rule"] = f"Require {thresholds}."
+    preflight["contingencies"][-1]["rule"] = "Retry if attempts<3, delay<=5 and failures>=1."
+    _write_yaml(ready / "production" / "done_gate.yaml", sample_gate)
+    _write_yaml(ready / "production" / "preflight.yaml", preflight)
+
+    _validate(ready, capsys, True)
+
+
+def test_threshold_comparisons_do_not_hide_a_placeholder(ready, capsys, preflight):
+    preflight["red_lines"][-1]["rule"] = "latency < 200 ms and success > 99% for <sample group>"
+    _write_yaml(ready / "production" / "preflight.yaml", preflight)
+
+    _assert_invalid(ready, capsys, "preflight")
