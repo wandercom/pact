@@ -49,7 +49,13 @@ from pathlib import Path
 
 from pact.config import load_global_config, load_project_config
 from pact.lifecycle import format_run_summary
-from pact.project import ImplementationFiles, ProjectManager, implementation_files
+from pact.project import (
+    ImplementationChanged,
+    ImplementationFiles,
+    ProjectManager,
+    implementation_files,
+    open_implementation_file,
+)
 from pact.schemas import TestResults
 
 logger = logging.getLogger(__name__)
@@ -2393,14 +2399,16 @@ def _compare_sources(first: _DiffSource, second: _DiffSource) -> str:
     import difflib
     from io import StringIO
 
-    def read_lines(path: Path) -> list[str] | None:
+    def read_lines(source: _DiffSource, name: Path) -> list[str] | None:
+        _, root, files = source
         try:
-            return path.read_text().splitlines(keepends=True)
+            with open_implementation_file(root / name, files[name], "r") as stream:
+                return stream.read().splitlines(keepends=True)
         except UnicodeDecodeError:
             return None
 
-    label_a, src_a, files_a = first
-    label_b, src_b, files_b = second
+    label_a, _, files_a = first
+    label_b, _, files_b = second
     report = StringIO()
     report.write(f"\nDiff: {label_a} vs {label_b}\n")
     report.write("=" * 60 + "\n")
@@ -2413,8 +2421,8 @@ def _compare_sources(first: _DiffSource, second: _DiffSource) -> str:
             report.write(f"\n+++ {rel_path} (only in {label_b})\n")
             continue
 
-        lines_a = read_lines(src_a / rel_path)
-        lines_b = read_lines(src_b / rel_path)
+        lines_a = read_lines(first, rel_path)
+        lines_b = read_lines(second, rel_path)
         if lines_a is None or lines_b is None:
             report.write(f"\n[binary] {rel_path}\n")
             continue
@@ -2433,7 +2441,7 @@ def cmd_diff(args: argparse.Namespace) -> None:
     """Show diff between competitive implementations or attempts."""
     project = ProjectManager(args.project_dir)
     component_id = args.component_id
-    main_src = project.impl_src_dir(component_id)
+    main_src = project.project_dir / "src" / component_id
 
     def collect_sources() -> tuple[list[_DiffSource], bool]:
         attempts = project.list_attempts(component_id)
@@ -2443,11 +2451,13 @@ def cmd_diff(args: argparse.Namespace) -> None:
             attempt_type = attempt.get("type", "competitive")
             candidates.append((f"{label} ({attempt_type})", Path(attempt["path"]) / "src"))
 
-        sources = []
+        sources: list[_DiffSource] = []
         for label, root in candidates:
-            files = implementation_files(root)
+            files = implementation_files(root, project.project_dir)
             if files:
-                sources.append((label, root, files))
+                # Later sources contribute a label only. Their membership
+                # matters, but edits within them cannot change the diff.
+                sources.append((label, root, files if len(sources) < 2 else {}))
         return sources, bool(attempts)
 
     # Recheck every source after reading. A move can change which pair qualifies,
@@ -2458,7 +2468,7 @@ def cmd_diff(args: argparse.Namespace) -> None:
             report = _compare_sources(*sources[:2]) if len(sources) >= 2 else ""
             if (sources, has_attempts) == collect_sources():
                 break
-        except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        except (ImplementationChanged, FileNotFoundError, NotADirectoryError, IsADirectoryError):
             if retry == 2:
                 raise
     else:

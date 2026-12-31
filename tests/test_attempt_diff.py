@@ -18,7 +18,7 @@ from datetime import datetime
 from itertools import zip_longest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -64,10 +64,47 @@ def _diff(project: ProjectManager) -> str:
 
 
 def _lines(output: str) -> list[str]:
-    return [line.strip() for line in output.splitlines() if line.strip() and line != "=" * 60]
+    # Only the source list has display indentation. Within a diff, even a
+    # single space can represent a blank context line.
+    header, _, diff = output.partition("=" * 60 + "\n")
+    lines = [line.removeprefix("  ") for line in header.splitlines() if line]
+    lines.extend(line for line in diff.splitlines() if line)
+    return lines
 
 
 class TestImplementationSources:
+    def test_linked_sources_are_excluded(self, tmp_project: ProjectManager):
+        current = tmp_project.impl_src_dir("unit")
+        other = tmp_project.impl_src_dir("other")
+        target = _write(other, "other.py", b"unrelated")
+        (current / "linked").symlink_to(other, target_is_directory=True)
+        assert "No implementations found" in _diff(tmp_project)
+        assert tmp_project.archive_current_impl("unit", "links only") is None
+
+        _write(current, "a.py", b"live")
+        assert _lines(_diff(tmp_project)) == ["Only one implementation found: current", "a.py"]
+        key = tmp_project.archive_current_impl("unit", "rebuild")
+        assert key is not None
+        archived = tmp_project.attempt_src_dir("unit", key)
+        assert list(archived.iterdir()) == [archived / "a.py"]
+        assert (archived / "a.py").read_bytes() == b"live"
+        assert target.read_bytes() == b"unrelated"
+
+    def test_file_link_alone_is_not_an_implementation(self, tmp_project: ProjectManager):
+        current = tmp_project.impl_src_dir("unit")
+        target = _write(tmp_project.impl_src_dir("other"), "other.py", b"unrelated")
+        (current / "alias.py").symlink_to(target)
+        assert "No implementations found" in _diff(tmp_project)
+        assert tmp_project.archive_current_impl("unit", "links only") is None
+
+    def test_linked_source_root(self, tmp_project: ProjectManager):
+        other = tmp_project.impl_src_dir("other")
+        target = _write(other, "other.py", b"unrelated")
+        (other.parent / "unit").symlink_to(other, target_is_directory=True)
+        assert "No implementations found" in _diff(tmp_project)
+        assert tmp_project.archive_current_impl("unit", "linked source") is None
+        assert target.read_bytes() == b"unrelated"
+
     def test_deleted_last_nested_file(self, tmp_project: ProjectManager):
         src = tmp_project.impl_src_dir("unit")
         _write(src, "lib/inner/a.py", b"x").unlink()
@@ -130,6 +167,31 @@ def _check_archives(project: ProjectManager, first: str, second: str, second_fil
 
 @pytest.mark.usefixtures("same_second")
 class TestArchivePublication:
+    @pytest.mark.parametrize("trigger", ["publication", "cleanup"])
+    def test_live_edit(self, tmp_project: ProjectManager, monkeypatch, trigger):
+        current = tmp_project.impl_src_dir("unit")
+        original = _write(current, "lib/a.py", b"initial")
+        _write(current, "b.py", b"unchanged")
+        rename = Path.rename
+
+        def publish(path, target):
+            if trigger == "cleanup" and path == original:
+                original.write_bytes(b"updated")
+            result = rename(path, target)
+            if result.parent.name == "attempts":
+                if trigger == "publication":
+                    original.write_bytes(b"updated")
+                _write(current, "lib/new.py", b"new")
+            return result
+
+        monkeypatch.setattr(Path, "rename", publish)
+        key = tmp_project.archive_current_impl("unit", "rebuild")
+        assert key is not None
+        assert _files(tmp_project.attempt_src_dir("unit", key)) == {
+            "lib/a.py": b"initial", "b.py": b"unchanged",
+        }
+        assert _files(current) == {"lib/a.py": b"updated", "lib/new.py": b"new"}
+
     def test_repeated_clock(self, tmp_project: ProjectManager):
         _save_current(tmp_project, "a.py", b"first", 1)
         first = _archive(tmp_project, "first")
@@ -210,6 +272,103 @@ def _failed_diff(project: ProjectManager) -> str:
 
 
 class TestDiffCollection:
+    def test_directory_replaced_only_during_open(self, tmp_project: ProjectManager, monkeypatch):
+        current = tmp_project.impl_src_dir("unit")
+        saved = tmp_project.attempt_src_dir("unit", "abcd1234")
+        original = _write(current, "lib/a.py", b"live\n")
+        _write(saved, "lib/a.py", b"saved\n")
+        replacement = tmp_project.impl_src_dir("other")
+        _write(replacement, "a.py", b"wrong\n")
+        parked = replacement.parent / "parked"
+        real_open = io.open
+        swapped = False
+
+        def swap(path, *args, **kwargs):
+            nonlocal swapped
+            if path != original or swapped:
+                return real_open(path, *args, **kwargs)
+            swapped = True
+            original.parent.rename(parked)
+            replacement.rename(original.parent)
+            try:
+                return real_open(path, *args, **kwargs)
+            finally:
+                original.parent.rename(replacement)
+                parked.rename(original.parent)
+
+        monkeypatch.setattr(io, "open", swap)
+        report = _diff(tmp_project)
+        assert swapped
+        assert "wrong" not in report
+        assert _lines(report)[-2:] == ["-live", "+saved"]
+
+    def test_empty_folder_vanishes_before_stat(self, tmp_project: ProjectManager, monkeypatch):
+        _write(tmp_project.impl_src_dir("unit"), "a.py", b"new\n")
+        saved = tmp_project.attempt_src_dir("unit", "abcd1234")
+        _write(saved, "a.py", b"old\n")
+        scandir = os.scandir
+        removed = []
+
+        def scan(path):
+            if path != saved:
+                return scandir(path)
+            empty = saved / "empty"
+            empty.mkdir()
+            with scandir(path) as entries:
+                listing = list(entries)
+            empty.rmdir()
+            removed.append(empty)
+            result = MagicMock()
+            result.__enter__.return_value = result
+            result.__iter__.return_value = iter(listing)
+            return result
+
+        monkeypatch.setattr(os, "scandir", scan)
+        report = _diff(tmp_project)
+        assert removed
+        assert _lines(report)[-2:] == ["-new", "+old"]
+
+    def test_unselected_attempt_edits(self, tmp_project: ProjectManager, monkeypatch):
+        _write(tmp_project.impl_src_dir("unit"), "a.py", b"new\n")
+        _write(tmp_project.attempt_src_dir("unit", "abcd1234"), "a.py", b"old\n")
+        third = tmp_project.attempt_src_dir("unit", "ffff1234")
+        active = _write(third, "a.py", b"")
+
+        def edit(path):
+            if path == third:
+                with active.open("ab") as stream:
+                    stream.write(b"x")
+
+        _intercept(monkeypatch, _SCAN, edit)
+        report = _diff(tmp_project)
+        assert active.read_bytes()
+        assert "[2] ffff1234 (competitive)" in report
+        assert _lines(report)[-2:] == ["-new", "+old"]
+
+    def test_unselected_attempt_becomes_empty(self, tmp_project: ProjectManager, monkeypatch):
+        current = _write(tmp_project.impl_src_dir("unit"), "a.py", b"new\n")
+        _write(tmp_project.attempt_src_dir("unit", "abcd1234"), "a.py", b"old\n")
+        third = _write(tmp_project.attempt_src_dir("unit", "ffff1234"), "a.py", b"")
+
+        def remove(path):
+            if path == current:
+                third.unlink(missing_ok=True)
+
+        _intercept(monkeypatch, _OPEN, remove)
+        report = _diff(tmp_project)
+        assert not third.exists()
+        assert "ffff1234" not in report
+        assert _lines(report)[-2:] == ["-new", "+old"]
+
+    def test_hunk_whitespace(self, tmp_project: ProjectManager):
+        trees = {
+            "current": {"a.py": b"def f():\n    x = 1\n\n    return x  \n"},
+            "abcd1234": {"a.py": b"def f():\n    x = 2\n\n    return x  \n"},
+        }
+        _write(tmp_project.impl_src_dir("unit"), "a.py", trees["current"]["a.py"])
+        _write(tmp_project.attempt_src_dir("unit", "abcd1234"), "a.py", trees["abcd1234"]["a.py"])
+        _check_state(tmp_project, trees)
+
     @pytest.mark.parametrize("trigger", ["saved_scan", "current_open"])
     def test_rename(self, tmp_project: ProjectManager, monkeypatch, trigger):
         current = tmp_project.impl_src_dir("unit")

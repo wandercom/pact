@@ -52,7 +52,10 @@ in the project tree. Only ephemeral per-run state lives in .pact/:
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
+import filecmp
+import io
 import json
 import logging
 import os
@@ -125,15 +128,31 @@ checklist.json linguist-generated=true
 """
 
 
-ImplementationFiles = dict[Path, tuple[int, int, int, int, int]]
+FileFingerprint = tuple[int, int, int, int, int]
+ImplementationFiles = dict[Path, FileFingerprint]
 
 
-def implementation_files(root: Path) -> ImplementationFiles:
-    """Index regular files by relative path and identity for change detection."""
+class ImplementationChanged(OSError):
+    """The opened file no longer matches the implementation we scanned."""
+
+
+def _fingerprint(info: os.stat_result) -> FileFingerprint:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def implementation_files(
+    root: Path, project_dir: Path, *, directories: list[Path] | None = None,
+) -> ImplementationFiles:
+    """Index only regular files in the project, without traversing links."""
+    if not root.is_relative_to(project_dir) or ".." in root.parts:
+        raise ValueError(f"Implementation outside project: {root}")
+
     files: ImplementationFiles = {}
     pending = [root]
     while pending:
         directory = pending.pop()
+        if directory.resolve() != directory:
+            continue
         try:
             entries = os.scandir(directory)
         except FileNotFoundError:
@@ -141,22 +160,97 @@ def implementation_files(root: Path) -> ImplementationFiles:
             if directory.exists():
                 raise
             continue
+        if directories is not None and directory != root:
+            directories.append(directory)
         with entries:
             for entry in entries:
-                try:
-                    info = entry.stat()
-                except FileNotFoundError:
-                    if entry.is_symlink():
-                        continue  # Dangling link
-                    raise
-                if stat.S_ISREG(info.st_mode):
-                    files[Path(entry.path).relative_to(root)] = (
-                        info.st_dev, info.st_ino, info.st_size,
-                        info.st_mtime_ns, info.st_ctime_ns,
-                    )
-                elif stat.S_ISDIR(info.st_mode) and not entry.is_symlink():
-                    pending.append(Path(entry.path))
+                path = Path(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(path)
+                elif entry.is_file(follow_symlinks=False):
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISREG(info.st_mode):
+                        files[path.relative_to(root)] = _fingerprint(info)
     return files
+
+
+@contextlib.contextmanager
+def open_implementation_file(path: Path, expected: FileFingerprint, mode: str):
+    """Check the actual descriptor even if a swapped parent is restored."""
+    def opener(name: str, flags: int) -> int:
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    with io.open(path, mode, opener=opener) as stream:
+        def verify() -> None:
+            if _fingerprint(os.fstat(stream.fileno())) != expected:
+                raise ImplementationChanged(f"Implementation file changed: {path}")
+
+        verify()
+        try:
+            yield stream
+        finally:
+            verify()
+
+
+def _copy_implementation(root: Path, destination: Path, files: ImplementationFiles) -> None:
+    """Copy only the indexed files and their parent directories."""
+    included = set(files)
+    for name in files:
+        included.update(name.parents)
+
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        parent = Path(directory).relative_to(root)
+        return {name for name in names if parent / name not in included}
+
+    def copy_file(src: str, dst: str) -> None:
+        path = Path(src)
+        expected = files[path.relative_to(root)]
+        with open_implementation_file(path, expected, "rb") as source:
+            with open(dst, "xb") as target:
+                shutil.copyfileobj(source, target)
+            shutil.copystat(src, dst, follow_symlinks=False)
+
+    shutil.copytree(root, destination, symlinks=True, ignore=ignore, copy_function=copy_file)
+
+
+def _clear_archived_files(
+    root: Path, archived: Path, files: ImplementationFiles, directories: list[Path],
+) -> None:
+    """Retire only published files, leaving concurrent additions and edits live."""
+    for name, expected in files.items():
+        path = root / name
+        # Move the candidate aside before deleting so a replacement at the
+        # live name cannot be unlinked between the identity check and removal.
+        held = root.parent / f".pact-{uuid4().hex}"
+        try:
+            if path.resolve() != path or _fingerprint(path.lstat()) != expected:
+                continue
+            path.rename(held)
+        except FileNotFoundError:
+            continue
+
+        # Renaming can change ctime. Check the remaining identity fields
+        # and the published bytes, restoring a raced edit without clobbering
+        # another writer's new file at the original name.
+        unchanged = False
+        try:
+            unchanged = (
+                _fingerprint(held.lstat())[:-1] == expected[:-1]
+                and filecmp.cmp(held, archived / name, shallow=False)
+            )
+        finally:
+            if not unchanged:
+                os.link(held, path, follow_symlinks=False)
+            held.unlink()
+
+    # Only prune empty folders seen before publication, children first.
+    for directory in reversed(directories):
+        try:
+            if directory.resolve() == directory:
+                directory.rmdir()
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                raise
 
 
 class ProjectManager:
@@ -980,8 +1074,8 @@ class ProjectManager:
         Returns the archive attempt_id, or None if no impl exists.
         """
         with self._file_lock("archive"):
-            main_src = self.impl_src_dir(component_id)
-            files = implementation_files(main_src)
+            main_src = self._visible_src_dir / component_id
+            files = implementation_files(main_src, self.project_dir)
             if not files:
                 return None
 
@@ -991,7 +1085,7 @@ class ProjectManager:
             with TemporaryDirectory(dir=impl_dir) as tmp:
                 staged = Path(tmp) / "attempt"
                 staged.mkdir()
-                shutil.copytree(main_src, staged / "src")
+                _copy_implementation(main_src, staged / "src", files)
                 metadata = {
                     "archived_at": now.isoformat(),
                     "reason": reason,
@@ -1004,7 +1098,12 @@ class ProjectManager:
                     if existing.exists():
                         shutil.copy2(existing, staged / f"original_{fname}")
 
-                if implementation_files(main_src) != files:
+                directories: list[Path] = []
+                current = implementation_files(
+                    main_src, self.project_dir, directories=directories,
+                )
+                copied = implementation_files(staged / "src", self.project_dir)
+                if current != files or copied.keys() != files.keys():
                     raise OSError(f"Implementation changed while archiving: {main_src}")
 
                 attempts = impl_dir / "attempts"
@@ -1018,8 +1117,7 @@ class ProjectManager:
                     archive_id = f"{base}_{suffix:04d}"
                 staged.rename(attempts / archive_id)
 
-            shutil.rmtree(main_src)
-            main_src.mkdir(exist_ok=True)
+            _clear_archived_files(main_src, attempts / archive_id / "src", files, directories)
             return archive_id
 
     def list_attempts(self, component_id: str) -> list[dict]:
