@@ -18,12 +18,10 @@ import json
 import logging
 import os
 import re
-from collections.abc import Mapping, Sequence
-from copy import deepcopy
-from types import UnionType
-from typing import Annotated, Any, TypeVar, Union, get_args, get_origin
+from math import inf
+from typing import TypeVar
 
-from pydantic import AliasChoices, AliasPath, BaseModel, Json, TypeAdapter, ValidationError
+from pydantic import BaseModel, ValidationError
 
 from pact.budget import BudgetExceeded, BudgetTracker
 
@@ -200,118 +198,174 @@ class AnthropicBackend:
         return "\n".join(lines)
 
     @classmethod
-    def _coerce_fields(cls, data, annotation):
-        """Decode stringified containers only where the schema requires them.
+    def _coerce_fields(cls, data, model: type[BaseModel]):
+        """Repair encoded containers using Pydantic's resolved input shapes.
 
-        A regex or default may itself be valid JSON. Follow the declared
-        field and item types even inside a container we just decoded.
+        The core schema already resolves type aliases and describes the fields
+        of models, dataclasses and TypedDicts. Only model_validate should run
+        their validators, including when choosing between union alternatives.
         """
-        if not isinstance(data, (str, list, dict)):
-            return data
-
-        origin = get_origin(annotation) or annotation
-        args = get_args(annotation)
-        if origin is Annotated:
-            # Pydantic's Json[T] expects the original string as input.
-            if any(isinstance(meta, Json) for meta in args[1:]):
-                return data
-            return cls._coerce_fields(data, args[0])
-        if origin in (Union, UnionType):
-            return cls._coerce_union(data, annotation)
-        if getattr(annotation, "__pydantic_root_model__", False):
-            return cls._coerce_fields(data, annotation.model_fields["root"].rebuild_annotation())
-
-        model = isinstance(annotation, type) and issubclass(annotation, BaseModel)
-        mapping = origin in (dict, Mapping)
-        sequence = origin in (list, tuple, set, frozenset, Sequence)
-        if not (model or mapping or sequence):
-            return data
-
-        if isinstance(data, str):
-            parsed = cls._repair_json(data.strip())
-            if parsed is None:
-                return data
-            data = parsed
-
-        if isinstance(data, dict) and model:
-            return cls._coerce_model(data, annotation)
-        if isinstance(data, dict) and mapping and args:
-            return {k: cls._coerce_fields(v, args[1]) for k, v in data.items()}
-        if isinstance(data, list) and sequence and args:
-            if origin is tuple and args[-1] is not Ellipsis:
-                return [
-                    cls._coerce_fields(item, args[i]) if i < len(args) else item
-                    for i, item in enumerate(data)
-                ]
-            return [cls._coerce_fields(item, args[0]) for item in data]
-        return data
+        schema = model.__pydantic_core_schema__
+        refs = {item["ref"]: item for item in schema.get("definitions", [])}
+        if schema["type"] == "definitions":
+            schema = schema["schema"]
+        return cls._coerce_value(data, schema, refs)[0]
 
     @classmethod
-    def _coerce_model(cls, data: dict, model: type[BaseModel]) -> dict:
-        """Follow validation aliases without modifying the tool reply or extras."""
-        result = data.copy()
-        config = model.model_config
-        by_name = config.get("validate_by_name", config.get("populate_by_name", False))
-        for name, field in model.model_fields.items():
-            alias = field.validation_alias
-            if alias is None or not config.get("validate_by_alias", True):
-                if name in data:
-                    result[name] = cls._coerce_fields(data[name], field.rebuild_annotation())
-                continue
+    def _coerce_value(cls, data, schema: dict, refs: dict, config=None):
+        """Return the value and number of decodes, or infinity for a shape mismatch."""
+        kind = schema["type"]
+        if kind == "definition-ref":
+            return cls._coerce_value(data, refs[schema["schema_ref"]], refs)
+        if kind == "json-or-python":
+            return cls._coerce_value(data, schema["json_schema"], refs)
+        if kind == "lax-or-strict":
+            return cls._coerce_value(data, schema["lax_schema"], refs)
+        if "json_schema_input_schema" in schema:
+            return cls._coerce_value(data, schema["json_schema_input_schema"], refs, config)
+        if kind == "nullable" and data is None:
+            return data, 0
+        if kind in (
+            "model", "dataclass", "default", "nullable", "custom-error",
+            "function-before", "function-after", "function-wrap",
+        ):
+            return cls._coerce_value(data, schema["schema"], refs, schema.get("config", config))
 
-            aliases = alias.choices if isinstance(alias, AliasChoices) else [alias]
-            for key in (*aliases, name) if by_name else aliases:
-                path = key.path if isinstance(key, AliasPath) else [key]
-                # Commit a path only if the whole alias is present.
-                candidate = result.copy()
+        if kind in ("union", "tagged-union"):
+            # Prefer a shape that accepts the original text. If the outer
+            # container is encoded, preserve as much of its contents as possible.
+            choices = schema["choices"]
+            if kind == "tagged-union":
+                choices = choices.values()
+            best, changes = data, inf
+            for choice in choices:
+                if isinstance(choice, tuple):  # (schema, branch label)
+                    choice = choice[0]
+                candidate, count = cls._coerce_value(data, choice, refs)
+                if count < changes:
+                    best, changes = candidate, count
+                    if not changes:
+                        break
+            return best, changes
+
+        record = kind in ("model-fields", "dataclass-args", "typed-dict")
+        mapping = kind in ("dict", "ordered-dict", "frozendict", "counter")
+        array = kind in ("list", "tuple", "named-tuple", "set", "frozenset", "generator", "deque")
+        if not (record or mapping or array):
+            return data, 0 if cls._matches_scalar(data, schema) else inf
+
+        encoded = isinstance(data, str)
+        value = cls._repair_json(data.strip()) if encoded else data
+        if not isinstance(value, list if array else dict):
+            return data, inf
+        changes = int(encoded)
+
+        if record:
+            config = schema.get("config", config) or {}
+            result, count = cls._coerce_model(value, schema, refs, config)
+            return result, changes + count
+
+        items = schema.get("items_schema") if array else schema.get("values_schema")
+        if kind == "named-tuple":
+            items = [field["schema"] for field in schema["fields"]]
+        if not items:
+            return value, changes
+        result = value.copy()
+        for key, item in enumerate(value) if array else value.items():
+            child = items
+            if isinstance(items, list):  # Positional or variadic tuple.
+                index = schema.get("variadic_item_index", key)
+                if index >= len(items):
+                    return data, inf
+                child = items[index]
+            result[key], count = cls._coerce_value(item, child, refs)
+            changes += count
+        return result, changes
+
+    @staticmethod
+    def _matches_scalar(data, schema: dict) -> bool:
+        """Identify text and literal alternatives without calling user validators."""
+        kind = schema["type"]
+        if kind == "literal":
+            return data in schema["expected"]
+        if kind == "enum":
+            return any(data == item.value for item in schema["members"])
+        if kind in ("any", "function-plain"):
+            return True
+        if kind in ("bytes", "json"):
+            return isinstance(data, str)
+        if kind == "str":
+            if not isinstance(data, str):
+                return False
+            text = data.strip() if schema.get("strip_whitespace") else data
+            if not schema.get("min_length", 0) <= len(text) <= schema.get("max_length", inf):
+                return False
+            if "pattern" in schema:
+                try:
+                    return re.search(schema["pattern"], text) is not None
+                except re.error:
+                    # Pydantic also accepts patterns outside Python's regex syntax.
+                    pass
+            return True
+        if isinstance(data, str):
+            return not data.lstrip().startswith(("[", "{"))
+        return not isinstance(data, (list, dict))
+
+    @classmethod
+    def _coerce_model(cls, data: dict, schema: dict, refs: dict, config: dict):
+        """Apply every field to the accumulated result, including shared alias paths."""
+        fields = schema["fields"]
+        if isinstance(fields, list):  # Dataclass constructor arguments.
+            fields = {field["name"]: field for field in fields}
+        result = data.copy()
+        extras = set(data)
+        changes = 0
+        by_name = config.get("validate_by_name", config.get("populate_by_name", False))
+        for name, field in fields.items():
+            alias = field.get("validation_alias")
+            if alias is None or not config.get("validate_by_alias", True):
+                paths = [[name]]
+            else:
+                if isinstance(alias, str):
+                    alias = [alias]
+                paths = alias if isinstance(alias[0], list) else [alias]
+                if by_name:
+                    paths = [*paths, [name]]
+
+            for path in paths:
+                # Copy only the path we traverse. Commit it only if the
+                # complete path exists, so alias choices can fall through.
+                candidate = result.copy() if len(path) > 1 else result
                 parent = candidate
+                decoded = 0
                 try:
                     for part in path[:-1]:
                         child = parent[part]
                         if isinstance(child, str):
                             child = cls._repair_json(child.strip())
+                            decoded += 1
                         parent[part] = child.copy()
                         parent = parent[part]
                     value = parent[path[-1]]
                 except (KeyError, IndexError, TypeError, AttributeError):
                     continue
-                parent[path[-1]] = cls._coerce_fields(value, field.rebuild_annotation())
+                parent[path[-1]], count = cls._coerce_value(value, field["schema"], refs)
+                changes += decoded + count
+                extras.discard(path[0])
                 result = candidate
                 break
-        return result
+            else:
+                if field.get("required", field["schema"]["type"] != "default"):
+                    changes = inf
 
-    @classmethod
-    def _coerce_union(cls, data, annotation):
-        """Prefer an already valid union value over a speculative repair."""
-        args = get_args(annotation)
-        if Any in args or object in args or (isinstance(data, str) and str in args):
-            return data
-        choices = [arg for arg in args if arg not in (str, type(None))]
-        if not choices:
-            return data
-        if len(choices) == 1:
-            return cls._coerce_fields(data, choices[0])
-
-        candidates = [cls._coerce_fields(data, choice) for choice in choices]
-        if all(candidate == candidates[0] for candidate in candidates[1:]):
-            return candidates[0]
-        # A union may accept the contents as text once just the outer
-        # container is decoded. Try that before repairing any nested values.
-        options = [data]
-        if isinstance(data, str):
-            options.append(cls._repair_json(data.strip()))
-        options.extend(candidate for candidate in candidates if candidate is not data)
-        adapter = TypeAdapter(annotation)
-        for value in options:
-            if value is None:
-                continue
-            try:
-                # Before validators can mutate their input.
-                adapter.validate_python(deepcopy(value))
-                return value
-            except ValidationError:
-                continue
-        return data
+        behavior = schema.get("extra_behavior", config.get("extra_fields_behavior"))
+        if "extras_schema" in schema:
+            for key in extras:
+                result[key], count = cls._coerce_value(result[key], schema["extras_schema"], refs)
+                changes += count
+        elif extras and behavior == "forbid":
+            changes = inf
+        return result, changes
 
     @staticmethod
     def _repair_json(s: str):
