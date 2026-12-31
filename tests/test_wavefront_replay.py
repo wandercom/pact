@@ -203,6 +203,46 @@ def test_only_changed_component_reopens(change):
     _check(ws, "test", "contract", [("display", "test"), *TIMES])
 
 
+def test_retry_interrupted_contract_replacement(monkeypatch):
+    ws, log = _timetable()
+    _both(ws, log, "test")
+    _both(ws, log, "implement")
+    ws.tree.nodes["times"].contract = _contract("times", "departure", 2)
+    state_type = type(ws.states["times"])
+    original = state_type.__setattr__
+
+    class Interrupted(Exception):
+        pass
+
+    def interrupt_after_snapshot(self, name, value):
+        original(self, name, value)
+        if name == "contract_snapshot":
+            raise Interrupted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state_type, "__setattr__", interrupt_after_snapshot)
+        with pytest.raises(Interrupted):
+            _record(ws, log, "times", "contract")
+    _record(ws, log, "times", "contract")
+    _check_reloads(ws, log, "contract", "complete", [("times", "test")])
+
+
+def test_equivalent_numbers_in_boundary_metadata_preserve_progress():
+    ws, log = _timetable()
+    node = ws.tree.nodes["times"]
+    data = node.contract.model_dump()
+    data["boundary_identifiers"] = [{"id": "departure", "metadata": {"limits": [1]}}]
+    node.contract = ComponentContract.model_validate(data)
+    _record(ws, log, "times", "contract")
+    _both(ws, log, "test")
+    data["boundary_identifiers"][0]["metadata"]["limits"] = [1.0]
+    replay = ComponentContract.model_validate(data)
+    assert replay == node.contract
+    node.contract = replay
+    _record(ws, log, "times", "contract")
+    _check_reloads(ws, log, "test", "test", TIMES)
+
+
 def test_retry_interrupted_leaf_implementation(monkeypatch):
     ws, log = _timetable()
     _both(ws, log, "test")
@@ -291,8 +331,9 @@ def test_weighted_replay(seed):
     rng = random.Random(seed)
     weights = {"test": 4, "implement": 3, "contract": 1}
     duplicates = [(cid, "contract") for cid in LINKED]
+    ready = []
     for step in range(50):
-        if step == 0 or not ready:
+        if not ready:
             ws, log = _timetable("departure", 3)
             tested = set()
             implemented = {"stops"}

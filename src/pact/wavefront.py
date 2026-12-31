@@ -15,7 +15,7 @@ Example for tree with components A(root), B(leaf), C(leaf), D(depends on B):
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 
 from pact.schemas import DecompositionTree
@@ -40,6 +40,17 @@ PHASE_ORDER = [
     ComponentPhase.INTEGRATE,
     ComponentPhase.COMPLETE,
 ]
+
+
+def _normalize_numbers(value: object) -> object:
+    """Give equal JSON numbers the same spelling without rounding large integers."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, list):
+        return [_normalize_numbers(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _normalize_numbers(item) for key, item in value.items()}
+    return value
 
 
 @dataclass
@@ -152,10 +163,16 @@ class WavefrontScheduler:
             contract = self.tree.nodes[component_id].contract
             snapshot = None
             if contract is not None:
-                snapshot = json.dumps(contract.model_dump(mode="json"), sort_keys=True)
+                value = _normalize_numbers(contract.model_dump(mode="json"))
+                snapshot = json.dumps(value, sort_keys=True)
             if snapshot != state.contract_snapshot:
-                state.contract_snapshot = snapshot
-                state.current_phase = ComponentPhase.CONTRACT
+                # Publish both together so a retry cannot see stale progress
+                # paired with the replacement contract.
+                self.states[component_id] = replace(
+                    state,
+                    current_phase=ComponentPhase.CONTRACT,
+                    contract_snapshot=snapshot,
+                )
                 return
 
         if PHASE_ORDER.index(phase) > PHASE_ORDER.index(state.current_phase):
