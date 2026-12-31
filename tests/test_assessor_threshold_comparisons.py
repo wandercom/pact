@@ -242,6 +242,102 @@ def test_six_readers_across_hub_thresholds(tmp_path, name):
     assert metrics[0] == metrics[1]
 
 
+@pytest.mark.parametrize("signature", [b"", b"\xef\xbb\xbf"])
+@pytest.mark.parametrize("name", ["named_runtime_guard", "named_type_only_guard"])
+def test_initializer_utf8_signature_preserves_guard(tmp_path, name, signature):
+    case = _CASES[name]
+    root = _reader_project(tmp_path, case)
+    init = root / "__init__.py"
+    init.write_bytes(signature + init.read_bytes())
+
+    report = assess_codebase(root, thresholds={"hub_fan_in_warning": 5})
+    _check_readers(report, case, 5)
+
+
+@pytest.mark.parametrize("source", [
+    b"# coding: latin-1\nif '\xe9' == '\\xe9': core = 'runtime'\n",
+    b"#!/usr/bin/python\r# coding: LATIN_1\rif '\xe9' == '\\xe9': core = 'runtime'\r",
+    b"#!/usr/bin/python\n# -*- coding: CP1252 -*-\nif '\x80' == '\\u20ac': core = 'runtime'\n",
+    b"\xef\xbb\xbf# coding=UTF_8\r\nif '\xef\xbb\xbf' == '\\ufeff': core = 'runtime'\r\n",
+])
+def test_python_encoding_declaration_preserves_literals(tmp_path, source):
+    case = _Readers("", _PACKAGE, _UPPER, init_loc=1)
+    root = _reader_project(tmp_path, case)
+    (root / "__init__.py").write_bytes(source)
+    _check_readers(assess_codebase(root, thresholds={"hub_fan_in_warning": 5}), case, 5)
+
+
+def test_signed_readers_and_child_keep_metrics_and_import_sites(tmp_path):
+    case = _CASES["empty"]
+    root = _reader_project(tmp_path, case)
+    for path in root.glob("*.py"):
+        path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+
+    report = assess_codebase(root, thresholds={"hub_fan_in_warning": 5})
+    _check_readers(report, case, 5)
+    (scattered,) = [f for f in report.findings if f.category == AssessmentCategory.scattered_logic]
+    assert scattered.related_modules == [f"read{i}.py" for i in range(6)]
+
+
+@pytest.mark.parametrize("size", [49, 50, 51])
+def test_signed_initializer_size_uses_bytes_but_reads_binding(tmp_path, size):
+    case = _Readers("", _PACKAGE, init_loc=1 if size >= 50 else 0)
+    root = _reader_project(tmp_path, case)
+    source = b"\xef\xbb\xbfcore = None\n#"
+    (root / "__init__.py").write_bytes(source.ljust(size, b"x"))
+    _check_readers(assess_codebase(root, thresholds={"hub_fan_in_warning": 5}), case, 5)
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_initializer_read_failure_does_not_invent_a_child_import(tmp_path, monkeypatch, available):
+    case = _CASES["named_runtime_guard"]
+    root = _reader_project(tmp_path, case).resolve()
+    init = root / "__init__.py"
+    init.write_bytes(b"\xef\xbb\xbf" + init.read_bytes())
+    read_text = Path.read_text
+    reads = 0
+
+    def interrupted(path, *args, **kwargs):
+        nonlocal reads
+        if path == init:
+            reads += 1
+            if not available or reads > 1:
+                raise OSError("initializer unavailable")
+        return read_text(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", interrupted)
+        report = assess_codebase(root, thresholds={"hub_fan_in_warning": 5})
+    metrics = {m.path: m for m in report.module_metrics}
+    assert metrics["__init__.py"].loc == (3 if available else 0)
+    assert metrics["__init__.py"].fan_in == 6
+    assert metrics["core.py"].fan_in == 0
+    for i in range(6):
+        assert metrics[f"read{i}.py"].imports == ["__init__.py"]
+    assert _hubs(report) == [("__init__.py", 6, FindingSeverity.warning)]
+    _check_readers(assess_codebase(root), case, 8)
+
+
+def test_assessment_uses_one_source_version_per_report(tmp_path, monkeypatch):
+    case = _Readers(_CASES["named_type_only_guard"].init, _CHILD, init_loc=3)
+    root = _reader_project(tmp_path, case).resolve()
+    init = root / "__init__.py"
+    read_text = Path.read_text
+
+    def changing(path, *args, **kwargs):
+        source = read_text(path, *args, **kwargs)
+        if path == init:
+            init.write_text("core = 'runtime'\n# replacement initializer with a metrics row\n")
+        return source
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", changing)
+        report = assess_codebase(root, thresholds={"hub_fan_in_warning": 5})
+    _check_readers(report, case, 5)
+    changed = _Readers("", _PACKAGE, init_loc=1)
+    _check_readers(assess_codebase(root, thresholds={"hub_fan_in_warning": 5}), changed, 5)
+
+
 @pytest.mark.parametrize("name, targets, reader", [
     ("parser", _CHILD, _ITEM),
     ("core", _PACKAGE, _UPPER),
@@ -463,6 +559,114 @@ def test_guarded_values_survive_control_flow(tmp_path, body):
     _check_readers(assess_codebase(root, thresholds={"hub_fan_in_warning": 5}), case, 5)
 
 
+@pytest.mark.parametrize("body, targets", [
+    ("flags = [False]\nflags[0] = True\nif flags[0]: core = 'runtime'", _PACKAGE),
+    ("flags = [True]\nflags[0] = False\nif flags[0]: core = 'unreachable'", _CHILD),
+    ("flags = alias = [0]\nalias[-1] += 1\nif flags[0] == 1: core = 'runtime'", _PACKAGE),
+    ("flags = [[False]]\nflags[0][0] = True\nif flags[0][0]: core = 'runtime'", _PACKAGE),
+    ("flags = [1]\ndel flags[False]\nif not flags: core = 'runtime'", _PACKAGE),
+    ("flags = [False]\nflags[:] = (True,)\nif flags[0]: core = 'runtime'", _PACKAGE),
+    ("flags = [1, 0, 2]\nflags[::-2] = [0, 0]\nif not any(flags): core = 0", _PACKAGE),
+    ("flags = [1, 1]\ndel flags[::2]\nif len(flags) == 1: core = None", _PACKAGE),
+    (
+        "flags = [False]\nif sys.platform == 'win32': flags[0] = True\n"
+        "if flags[0] == (sys.platform == 'win32'): core = 'runtime'",
+        _PACKAGE,
+    ),
+    (
+        "flags = [0]\ntry:\n    flags[0] = 1\n    flags[999999999999999999999] = 2\n"
+        "except IndexError:\n    if flags[0]: core = 'runtime'",
+        _PACKAGE,
+    ),
+    ("try:\n    [][0] = 1\nexcept IndexError: core = 'runtime'", _PACKAGE),
+    ("try:\n    [1][None] = 0\nexcept TypeError: core = 'runtime'", _PACKAGE),
+    ("try:\n    [1][::0] = []\nexcept ValueError: core = 'runtime'", _PACKAGE),
+    ("try:\n    [1][::2] = []\nexcept ValueError: core = 'runtime'", _PACKAGE),
+    ("*items, flag = [0, 1, 2]\nif flag == 2 and items == [0, 1]: core = 0", _PACKAGE),
+    ("[first, *rest] = [True]\nif first and not rest: core = 'runtime'", _PACKAGE),
+    ("try:\n    a, b = [0]\nexcept ValueError: core = 'runtime'", _PACKAGE),
+    ("try:\n    a, b = 0\nexcept TypeError: core = 'runtime'", _PACKAGE),
+    ("try:\n    [1][::0] = 0\nexcept ValueError: core = 'runtime'", _PACKAGE),
+    ("try:\n    [1][::0] = 0\nexcept ValueError: pass\nexcept TypeError: core = 0", _CHILD),
+    ("try:\n    [1]['x':] = []\nexcept TypeError: core = 'runtime'", _PACKAGE),
+    ("try:\n    [1][None]\nexcept TypeError: core = 'runtime'", _PACKAGE),
+    ("flags = [False]\nflags[1:] += [True]\nif flags[-1]: core = 'runtime'", _PACKAGE),
+    (
+        "i = -1\nflags = [0, 0]\nflags[(i := i + 1)] += 1\n"
+        "if i == 0 and flags[0]: core = 'runtime'",
+        _PACKAGE,
+    ),
+    ("flags = [False] * 2\nflags[1] = True\nif any(flags): core = 0", _PACKAGE),
+    ("flags = [*range(2), True]\nif flags[-1]: core = 'runtime'", _PACKAGE),
+    ("flags = []\nflags.extend(range(3))\nif flags[1]: core = 'runtime'", _PACKAGE),
+    ("flags = [False]\nflags[:] = range(3)\nif flags[-1] == 2: core = 0", _PACKAGE),
+    ("flags = [v for v in (False,)]\nflags[0] = True\nif flags[0]: core = 0", _PACKAGE),
+    ("flags = [1]\nflags.clear()\nif not flags: core = 0", _PACKAGE),
+    ("flags = [True]\nif flags.pop(): core = 0", _PACKAGE),
+    ("try:\n    [].pop()\nexcept IndexError: core = 0", _PACKAGE),
+    ("flags = [0]\nflags.insert(0, True)\nif flags[0]: core = 0", _PACKAGE),
+    ("flags = [0, 1]\nflags.remove(0)\nif flags[0]: core = 0", _PACKAGE),
+    ("flags = [0, 1]\nflags.reverse()\nif flags[0]: core = 0", _PACKAGE),
+    ("flags = [1, 0]\nflags.sort()\nif flags[1]: core = 0", _PACKAGE),
+    ("flags = [1, 0]\nflags.sort(reverse=True)\nif flags[1]: core = 0", _CHILD),
+    ("flags = [1, 0]\nflags.sort(reverse=None)\nif flags[1]: core = 0", _PACKAGE),
+    ("flags = []\nflags.sort(key=0)\nif not flags: core = 0", _PACKAGE),
+    ("flags = [1]\nb = flags.copy()\nflags.clear()\nif b[0]: core = 0", _PACKAGE),
+    ("flags = [None]\nflags[0] = flags\nif flags[0] is flags: core = 0", _PACKAGE),
+    ("flags = [None]\nflags[0] = flags\nif flags[0] is not flags: core = 0", _CHILD),
+    ("flags = [0, 1]\nflags[0] += flags.pop()\nif flags == [1]: core = 0", _PACKAGE),
+    ("flags = []\n_ = [flags.append(True) for i in (0,)]\nif flags: core = 0", _PACKAGE),
+    (
+        "nested = [0]\nfor i in range(1200): nested = [nested]\n"
+        "flags = [0]\nflags[0] = True\nif flags[0]: core = 0",
+        _PACKAGE,
+    ),
+    (
+        "try:\n    [0].pop(99999999999999999999999999)\n"
+        "except OverflowError: core = 0\nexcept Exception: pass",
+        _PACKAGE,
+    ),
+    (
+        "try:\n    flags = [1] * 99999999999999999999999999\n"
+        "except OverflowError: core = 0\nexcept Exception: pass",
+        _PACKAGE,
+    ),
+    ("a, *middle, b = range(5)\nif a == 0 and middle == [1, 2, 3] and b == 4: core = 0", _PACKAGE),
+])
+def test_list_bindings_and_failures(tmp_path, body, targets):
+    init = "import sys\n" + body + "\n"
+    case = _Readers(init, targets, init_loc=len(init.splitlines()))
+    root = _reader_project(tmp_path, case)
+    _check_readers(assess_codebase(root, thresholds={"hub_fan_in_warning": 5}), case, 5)
+
+
+@pytest.mark.parametrize("statement, error", [
+    ("list([], [])", "TypeError"),
+    ("[].append()", "TypeError"),
+    ("[].extend()", "TypeError"),
+    ("[1].pop(0, 0)", "TypeError"),
+    ("[1].clear(None)", "TypeError"),
+    ("[1].remove(0)", "ValueError"),
+    ("[1].sort(key=0)", "TypeError"),
+    ("[0].Sort()", "AttributeError"),
+    ("[1][::0.0]", "TypeError"),
+    ("[1][::0.0] = []", "TypeError"),
+    ("[1] * 1.5", "TypeError"),
+    ("[1] * None", "TypeError"),
+    ("for i in enumerate(): pass", "TypeError"),
+    ("for i in enumerate([1], 0, start=1): pass", "TypeError"),
+    ("for i in enumerate([1], **None): pass", "TypeError"),
+    ("for i in range(**None): pass", "TypeError"),
+    ("for i in reversed(): pass", "TypeError"),
+    ("for i in reversed(1, 2): pass", "TypeError"),
+])
+def test_list_and_loop_argument_fallbacks(tmp_path, statement, error):
+    init = f"try:\n    {statement}\nexcept {error}: core = 0\nexcept Exception: pass\n"
+    case = _Readers(init, _PACKAGE, init_loc=4)
+    root = _reader_project(tmp_path, case)
+    _check_readers(assess_codebase(root, thresholds={"hub_fan_in_warning": 5}), case, 5)
+
+
 @pytest.mark.parametrize("definition", [
     "def _identity[core](value: core) -> core: return value\n",
     "class _Values[core](list[core]): pass\n",
@@ -560,6 +764,113 @@ def test_last_iteration_can_bind_package_name(tmp_path, size, comprehension):
     ),
 ])
 def test_loop_tail_and_invalid_steps(tmp_path, init, targets):
+    case = _Readers(init, targets, init_loc=len(init.splitlines()))
+    root = _reader_project(tmp_path, case)
+    _check_readers(assess_codebase(root, thresholds={"hub_fan_in_warning": 5}), case, 5)
+
+
+@pytest.mark.parametrize("body, targets", [
+    ("for key in {'ready': 1}:\n    if key == 'ready': core = 'runtime'", _PACKAGE),
+    ("for key in {'ready'}:\n    if key == 'ready': core = 'runtime'", _PACKAGE),
+    ("for key in list((1, 2)):\n    if key == 2: core = 'runtime'", _PACKAGE),
+    ("for i in range(len(range(3))):\n    if i == 2: core = 'runtime'", _PACKAGE),
+    ("for i in range(-10): core = 'unreachable'", _CHILD),
+    ("for i in []: core = 'unreachable'\nelse: core = 'runtime'", _PACKAGE),
+    ("try:\n    for i in None: pass\nexcept TypeError: core = 'runtime'", _PACKAGE),
+    (f"for n in {[0] * 64 + [1, 0]}:\n    if n: core = 'runtime'", _PACKAGE),
+    ("target = 75\nfor n in range(100):\n    if n == target: core = 'runtime'", _PACKAGE),
+    ("for n in range(1000):\n    if n == 1000 - 2: core = 'runtime'", _PACKAGE),
+    (
+        "for n in range(10):\n    for i in range(10):\n"
+        "        if n == i == 9: core = 'runtime'",
+        _PACKAGE,
+    ),
+    ("i = 0\nwhile i < 3:\n    i += 1\n    if i == 2: core = 'runtime'", _PACKAGE),
+    ("i = 0\nwhile i < 3:\n    i += 1\nelse:\n    if i == 3: core = 'runtime'", _PACKAGE),
+    ("i = 0\nwhile i < 3:\n    i += 1\n    if i == 3: break\nelse: core = 0", _CHILD),
+    ("i = 0\nwhile (i := i + 1) < 3:\n    continue\nif i == 3: core = 0", _PACKAGE),
+    ("while False: core = 'unreachable'", _CHILD),
+    ("while False: pass\nelse: core = None", _PACKAGE),
+    ("flags = [0, 1]\nwhile flags:\n    if flags.pop(): core = 'runtime'", _PACKAGE),
+    (
+        "flags = [0, 0]\nfor flag in flags:\n"
+        "    if flag: core = 'runtime'\n    flags[1] = 1",
+        _PACKAGE,
+    ),
+    (
+        "flags = alias = [0]\nfor flag in flags:\n"
+        "    if flag: core = 'runtime'\n    else: alias.append(1)",
+        _PACKAGE,
+    ),
+    (
+        "flags = [0, 1]\nfor flag in flags:\n"
+        "    if flag: core = 'unreachable'\n    flags.clear()",
+        _CHILD,
+    ),
+    (
+        "flags = [0, 1]\nfor flag in flags:\n"
+        "    if flag: core = 'runtime'\n    flags = []",
+        _PACKAGE,
+    ),
+    ("for n in [i for i in range(3)]:\n    if n == 2: core = 'runtime'", _PACKAGE),
+    ("for i, flag in enumerate([False, True]):\n    if flag: core = 0", _PACKAGE),
+    ("for a, b in zip([0, 1], [1, 1]):\n    if a == b: core = 0", _PACKAGE),
+    ("for n in reversed(range(3)):\n    if n == 1: core = 0", _PACKAGE),
+    ("import sys\nfor key in sys.platform: core = 'runtime'", _PACKAGE),
+    ("import sys\nfor key in sys.version_info: core = 'runtime'", _PACKAGE),
+    ("for i, v in enumerate(['seed'], start=-1):\n    if i == -1: core = 0", _PACKAGE),
+    ("for i, v in enumerate(iterable=['a'], start=2):\n    if i == 2: core = 0", _PACKAGE),
+    ("for i, v in enumerate(start=1, iterable=['a']):\n    if i == 1: core = 0", _PACKAGE),
+    ("for a, b in zip([1, 2], [3, 4], strict=True):\n    if b == 4: core = 0", _PACKAGE),
+    ("for a, b in zip([1, 2], [3], strict=False):\n    if b == 3: core = 0", _PACKAGE),
+    (
+        "try:\n    for a, b in zip([1, 2], [3], strict=True):\n        last = b\n"
+        "except ValueError:\n    if last == 3: core = 0",
+        _PACKAGE,
+    ),
+    (
+        "try:\n    [(last := b) for a, b in zip([0, 1], [2], strict=True)]\n"
+        "except ValueError:\n    if last == 2: core = 0",
+        _PACKAGE,
+    ),
+    (
+        "for a, b in zip([1, 2], [3], strict=True):\n"
+        "    if b == 3:\n        core = 0\n        break",
+        _PACKAGE,
+    ),
+    (
+        "try:\n    for a, b in zip([1], [2, 3], strict=True): break\n"
+        "except ValueError: core = 0",
+        _CHILD,
+    ),
+    ("for i in range(2 ** 10):\n    if i == 100: core = 0", _PACKAGE),
+    ("for i in range(*(0, 4)):\n    if i == 1: core = 0", _PACKAGE),
+    ("for i in range(4):\n    if i % 2 == 0: core = 0", _PACKAGE),
+    ("i = 1\nwhile i < 10:\n    i *= 2\n    if i == 8: core = 0", _PACKAGE),
+    (
+        "for i, (a, b) in enumerate(zip([1, 2], [1, 2])):\n"
+        "    if i == 1 and a == b: core = 0",
+        _PACKAGE,
+    ),
+    ("for n in range(1000000):\n    if n == 1000000 - 2: core = 'runtime'", _PACKAGE),
+    ("step = 8000\nfor n in range(10000):\n    if n == step: core = 'runtime'", _PACKAGE),
+    ("for i in range(10000000):\n    if i in [666, 888]: core = 'runtime'", _PACKAGE),
+    ("for n in range(10000000):\n    if n > 9999 and n < 10001: core = 0", _PACKAGE),
+    ("for n in range(100000):\n    if 100.5 < n < 101.5: core = 0", _PACKAGE),
+    ("for n in range(10000000):\n    if n < 0: break\nelse: core = 0", _PACKAGE),
+    ("core = 'runtime'\nfor i in range(0, 10000000, 2):\n    if i == 9999999: del core", _PACKAGE),
+    ("for n in range(0, 10000000, 2):\n    if n == 9999999: core = 0", _CHILD),
+    ("try:\n    for i in range(): pass\nexcept TypeError: core = 0", _PACKAGE),
+    ("try:\n    for i in range(1, 4, 0.5): pass\nexcept TypeError: core = 0", _PACKAGE),
+    ("try:\n    for i in range(0, 10, []): pass\nexcept TypeError: core = 0", _PACKAGE),
+    (
+        "try:\n    n = len(range(99999999999999999999999999))\nexcept OverflowError: core = 0",
+        _PACKAGE,
+    ),
+    ("if range(100)[-1] == 99: core = 'runtime'", _PACKAGE),
+])
+def test_loop_bindings_follow_iteration_order(tmp_path, body, targets):
+    init = "label = 'package loop'\n" + body + "\n"
     case = _Readers(init, targets, init_loc=len(init.splitlines()))
     root = _reader_project(tmp_path, case)
     _check_readers(assess_codebase(root, thresholds={"hub_fan_in_warning": 5}), case, 5)
@@ -835,6 +1146,9 @@ def test_initializer_control_flow(tmp_path, init, targets):
     ("__all__ = []\n__all__.extend(('core',))\n", "__init__.py"),
     ("__all__ = names = []\nnames.append('core')\n", "__init__.py"),
     ("__all__ = names = []\nnames += ['other']\n", "core.py"),
+    ("__all__ = ['other']\n__all__[0] = 'core'\n", "__init__.py"),
+    ("__all__ = ['core']\n__all__[-1] = 'other'\n", "core.py"),
+    ("__all__ = ['core']\ndel __all__[:]\n", "core.py"),
 ])
 def test_local_star_import_respects_exports(tmp_path, exports, target):
     init = "from .defaults import *\nlabel = 'application defaults'\n"
@@ -1063,6 +1377,57 @@ def test_only_reachable_import_fallbacks_affect_bindings(tmp_path, init):
     for threshold in (5, 8):
         report = assess_codebase(root, thresholds={"hub_fan_in_warning": threshold})
         _check_readers(report, case, threshold)
+
+
+@pytest.mark.parametrize("statement, error, targets", [
+    ("from json import missing", "ImportError", _PACKAGE),
+    ("from json import Loads", "ImportError", _PACKAGE),
+    ("from json import loads", "ImportError", _CHILD),
+    ("from tomllib import missing", "ImportError", _PACKAGE),
+    ("from tomllib import loads as parser", "ImportError", _CHILD),
+    ("from os import made_up", "ImportError", _PACKAGE),
+    ("from math import missing", "ImportError", _PACKAGE),
+    ("from pathlib import nonexistent", "ImportError", _PACKAGE),
+    ("from pathlib import Path", "ImportError", _CHILD),
+    ("from types import nonexistent", "ImportError", _PACKAGE),
+    ("from json.decoder import nonexistent", "ImportError", _PACKAGE),
+    ("from os.path import nonexistent", "ImportError", _PACKAGE),
+    ("from collections import Counter", "ImportError", _CHILD),
+    ("from collections.abc import Iterable", "ImportError", _CHILD),
+    ("from importlib import resources", "ImportError", _CHILD),
+    ("import urllib.Parse", "ModuleNotFoundError", _PACKAGE),
+    ("import json.missing", "ModuleNotFoundError", _PACKAGE),
+    ("import json.decoder", "ImportError", _CHILD),
+    ("from json import tool", "ImportError", _CHILD),
+    ("import os.path", "ImportError", _CHILD),
+])
+def test_standard_library_fallback_checks_imported_name(tmp_path, statement, error, targets):
+    init = f"try:\n    {statement}\nexcept {error}:\n    core = 'runtime'\n"
+    case = _Readers(init, targets, init_loc=4)
+    root = _reader_project(tmp_path, case)
+    _check_readers(assess_codebase(root, thresholds={"hub_fan_in_warning": 5}), case, 5)
+
+
+@pytest.mark.parametrize("name", [
+    "ast", "collections", "collections.abc", "operator", "functools",
+    "enum", "abc", "itertools", "importlib", "tokenize",
+])
+def test_missing_library_member_triggers_fallback(tmp_path, name):
+    init = f"try:\n    from {name} import nonexistent\nexcept ImportError:\n    core = 0\n"
+    case = _Readers(init, _PACKAGE, init_loc=4)
+    root = _reader_project(tmp_path, case)
+    _check_readers(assess_codebase(root, thresholds={"hub_fan_in_warning": 5}), case, 5)
+
+
+@pytest.mark.parametrize("name", [
+    "json.decoder", "json.tool", "os.path", "collections.abc", "importlib.util",
+    "importlib.resources", "urllib.parse", "xml.etree.ElementTree", "unittest.mock",
+])
+def test_existing_library_submodule_does_not_trigger_fallback(tmp_path, name):
+    init = f"try:\n    import {name} as core\nexcept ImportError:\n    pass\n"
+    case = _Readers(init, _PACKAGE, init_loc=4)
+    root = _reader_project(tmp_path, case)
+    _check_readers(assess_codebase(root, thresholds={"hub_fan_in_warning": 5}), case, 5)
 
 
 @pytest.mark.parametrize("init, targets", [

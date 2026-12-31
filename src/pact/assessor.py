@@ -12,17 +12,33 @@ Usage:
 
 from __future__ import annotations
 
+import abc
 import ast
 import builtins
+import collections.abc
+import enum
+import functools
+import importlib
+import itertools
+import json
 import logging
+import math
 import operator
+import os
+import pathlib
 import sys
+import tokenize
+import tomllib
+import types
 import typing
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cache
 from importlib.util import resolve_name
+from io import BytesIO
 from pathlib import Path
+from pkgutil import iter_modules
 
 from pact.schemas_assess import (
     AssessmentCategory,
@@ -83,6 +99,19 @@ def _discover_modules(root: Path, *, small_inits: list[Path] | None = None) -> l
 # ── Module Parsing ─────────────────────────────────────────────────
 
 
+def _read_source(path: Path) -> str:
+    """Use Python's source encoding rules for metrics, imports and scattered logic."""
+    # Universal newlines must be recognized before looking at the first two
+    # physical lines. Latin-1 preserves every other byte one-to-one.
+    data = path.read_text(encoding="latin-1").encode("latin-1")
+    try:
+        encoding, _ = tokenize.detect_encoding(BytesIO(data).readline)
+        return data.decode(encoding, errors="replace")
+    except (SyntaxError, LookupError, UnicodeError):
+        # Keep best-effort metrics for malformed or unknown encoding declarations.
+        return data.decode("utf-8-sig", errors="replace")
+
+
 def _count_loc(source: str) -> int:
     """Count non-empty, non-comment lines."""
     count = 0
@@ -93,11 +122,13 @@ def _count_loc(source: str) -> int:
     return count
 
 
-def _parse_module(path: Path, root: Path) -> ModuleMetrics:
+def _parse_module(
+    path: Path, root: Path, read_source: Callable[[Path], str] = _read_source,
+) -> ModuleMetrics:
     """Parse a Python module and compute metrics."""
     rel_path = str(path.relative_to(root))
     try:
-        source = path.read_text(encoding="utf-8", errors="replace")
+        source = read_source(path)
     except Exception:
         return ModuleMetrics(path=rel_path)
 
@@ -155,6 +186,7 @@ class _ModuleRef:
     path: str | None = None
     exports: _Bindings | None = None
     loading: bool = False
+    unparsed: bool = False
     failure: _Exit | None = None
 
 
@@ -279,6 +311,8 @@ class _Bindings(dict[str, object]):
         self.facts: dict[object, bool] = {}
         self.guarded: dict[str, tuple[object, bool, object]] = {}
         self.attributes: dict[tuple[_ModuleRef | _Symbol, str], object] = {}
+        self.retained: dict[ast.AST, object] = {}
+        self.enclosing: _Bindings | None = None
         self.unknown_exports = False
 
     def __setitem__(self, name: str, value: object) -> None:
@@ -291,6 +325,7 @@ class _Bindings(dict[str, object]):
         result.facts = self.facts.copy()
         result.guarded = self.guarded.copy()
         result.attributes = self.attributes.copy()
+        result.retained = self.retained.copy()
         result.unknown_exports = self.unknown_exports
         return result
 
@@ -327,13 +362,50 @@ class _Bindings(dict[str, object]):
 
     def replace_aliases(self, original: object, updated: object) -> None:
         """Keep mutations local to this path, including writes through an alias."""
-        for scope in (self, self.attributes):
-            for name, value in scope.items():
-                if value is original:
-                    scope[name] = updated
+        # Comprehensions have local targets but still mutate enclosing objects.
+        scopes = []
+        owner: _Bindings | None = self
+        while owner is not None:
+            scopes.extend((owner, owner.attributes, owner.retained))
+            owner = owner.enclosing
 
-    def extend_list(self, original: list[object], items: list[object]) -> None:
-        self.replace_aliases(original, _binary_value(original, ast.Add(), items))
+        # Copy affected ancestors bottom-up. Shared or deeply nested containers
+        # must not duplicate work or consume the interpreter's recursion limit.
+        containers = (list, tuple, dict)
+        replacements = {id(original): updated}
+        pending = [
+            (value, False) for scope in scopes for value in scope.values()
+            if isinstance(value, containers)
+        ]
+        # A list may be assigned to one of its own elements, directly or
+        # through a nested container. Point the new cycle at the new list.
+        if isinstance(updated, list):
+            pending.extend((item, False) for item in updated if isinstance(item, containers))
+        while pending:
+            value, ready = pending.pop()
+            key = id(value)
+            items = value.values() if isinstance(value, dict) else value
+            if not ready:
+                if key in replacements:
+                    continue
+                replacements[key] = value
+                pending.append((value, True))
+                pending.extend((item, False) for item in items if isinstance(item, containers))
+                continue
+            parts = [replacements.get(id(item), item) for item in items]
+            if any(a is not b for a, b in zip(items, parts)):
+                if isinstance(value, dict):
+                    replacements[key] = dict(zip(value, parts))
+                else:
+                    replacements[key] = tuple(parts) if isinstance(value, tuple) else parts
+
+        if isinstance(updated, list):
+            updated[:] = [replacements.get(id(item), item) for item in updated]
+        for scope in scopes:
+            for name, value in scope.items():
+                replacement = replacements.get(id(value), value)
+                if replacement is not value:
+                    scope[name] = replacement
 
 
 # An unknown value still binds a name. Absence from the mapping means unbound.
@@ -344,20 +416,28 @@ _NAMESPACE = object()
 # The minimum supported release in pyproject.toml, independent of the host.
 _PYTHON_FLOOR = (3, 12, 0)
 _VERSION_INFO = _Version(_PYTHON_FLOOR, full=True)
-# Consult only names on trusted interpreter modules, never values from the
-# machine running the assessment (in particular, never its platform).
-_BUILTIN_NAMES = {
-    module.__name__: frozenset(vars(module)) for module in (builtins, sys, typing)
+# Snapshot names on trusted interpreter modules. Never import a name from
+# inspected code or consult the values of platform-dependent attributes.
+_LIBRARY_NAMES = {
+    module.__name__: frozenset(vars(module)) for module in (
+        abc, ast, builtins, collections, collections.abc, enum, functools, importlib,
+        itertools, json, json.decoder, json.encoder, math, operator, os, pathlib,
+        sys, tokenize, tomllib, types, typing,
+    )
 }
+_LIBRARY_NAMES["os.path"] = frozenset(vars(os.path))
 _SCALARS = (str, bytes, int, float, complex, type(None), type(Ellipsis))
+_LITERALS = _SCALARS + (list, tuple, dict, set, range)
+_ITERATORS = {"enumerate": enumerate, "zip": zip, "reversed": reversed}
+_Iterable = list | tuple | str | bytes | range | Iterator[object]
 # A scan suspends at imports so the graph can initialize the dependency first.
 _Paths = Generator[_ModuleRef, None, list[_Bindings]]
 # Independent tests can double the number of paths. Beyond this limit
 # keep common bindings and the guards that determine child shadowing.
 _MAX_PATHS = 16
-_LOOP_STEPS = 64
-# Bound computed expansions (e.g. repeated doubling), not literal source lists.
+# Bound computed expansions and total iterations across nested loops.
 _MAX_EXPANSION = 4096
+_LOOP_PROBES = 64
 _COMPARISONS = {
     ast.Eq: operator.eq, ast.NotEq: operator.ne,
     ast.Is: operator.is_, ast.IsNot: operator.is_not,
@@ -392,9 +472,30 @@ def _binary_value(left: object, op: ast.operator, right: object) -> object:
             return left + right
         if isinstance(op, ast.Sub):
             return left - right
+        if isinstance(op, ast.FloorDiv):
+            return left // right
+        if isinstance(op, ast.Mod):
+            return left % right
+        # Guard the size before multiplying or raising to a computed power.
+        if isinstance(op, ast.Mult) and left.bit_length() + right.bit_length() <= _MAX_EXPANSION:
+            return left * right
+        if isinstance(op, ast.Pow) and 0 <= right <= _MAX_EXPANSION // max(1, left.bit_length()):
+            return left ** right
     if isinstance(op, ast.Add) and isinstance(left, (list, tuple, str, bytes)):
         if isinstance(right, type(left)) and len(left) + len(right) <= _MAX_EXPANSION:
             return operator.add(left, right)
+    if isinstance(op, ast.Mult):
+        if isinstance(right, (list, tuple, str, bytes)):
+            left, right = right, left
+        if isinstance(left, (list, tuple, str, bytes)) and isinstance(right, _LITERALS):
+            if not isinstance(right, int):
+                raise _EvaluationError(TypeError)
+            if not -sys.maxsize - 1 <= right <= sys.maxsize:
+                raise _EvaluationError(OverflowError)
+            if not left or right <= 0:
+                return left[:0]
+            if len(left) * right <= _MAX_EXPANSION:
+                return operator.mul(left, right)
     return _UNKNOWN
 
 
@@ -411,7 +512,11 @@ def _merge_bindings(paths: list[_Bindings]) -> _Bindings:
         for name in list(result.guarded):
             if result.guarded[name] is not path.guarded.get(name):
                 del result.guarded[name]
-        for target, source in ((result, path), (result.attributes, path.attributes)):
+        for target, source in (
+            (result, path),
+            (result.attributes, path.attributes),
+            (result.retained, path.retained),
+        ):
             for name in list(target):
                 if name not in source:
                     del target[name]
@@ -428,7 +533,72 @@ def _truth(value: object) -> bool | None:
     return bool(value)
 
 
+def _sequence(
+    value: object, *, limit: int | None = None,
+) -> list | tuple | str | bytes | range | None:
+    """Return only iterables built by the static evaluator, leaving ranges lazy."""
+    if isinstance(value, (dict, set)):
+        value = tuple(value)
+    if isinstance(value, (list, tuple, str, bytes, range)):
+        if limit is not None and value[limit:limit + 1]:
+            return None
+        return value
+    if isinstance(value, _SCALARS):
+        raise _EvaluationError(TypeError)
+    return None
+
+
+def _unpack(targets: list[ast.expr], value: object) -> list[object]:
+    """Check arity before writing targets, including the variable-length middle."""
+    items = _sequence(value)
+    if items is None:
+        return [_UNKNOWN] * len(targets)
+    star = next((i for i, t in enumerate(targets) if isinstance(t, ast.Starred)), None)
+    # A range may have more than sys.maxsize items. Only inspect the prefix
+    # needed to check arity and the suffix needed by the trailing targets.
+    size = len(items[:len(targets) + 1])
+    if star is None:
+        if size != len(targets):
+            raise _EvaluationError(ValueError)
+        return list(items)
+    if size < len(targets) - 1:
+        raise _EvaluationError(ValueError)
+    end = star + 1 - len(targets)
+    middle = items[star:end or None]
+    rest = _UNKNOWN if isinstance(middle, range) and middle[_MAX_EXPANSION:] else list(middle)
+    return [*items[:star], rest, *(items[end:] if end else ())]
+
+
+def _list_update(items: list, index: object, value: object) -> object:
+    """Apply indexing and slice rules to a copy, including Python's failure modes."""
+    if not isinstance(index, (int, slice)):
+        if isinstance(index, _LITERALS):
+            raise _EvaluationError(TypeError)
+        return _UNKNOWN
+    updated = items.copy()
+    try:
+        if value is _MISSING:
+            del updated[index]
+        elif isinstance(index, slice):
+            index.indices(len(items))  # Invalid slices fail before unpacking the RHS.
+            parts = _sequence(value, limit=_MAX_EXPANSION)
+            if parts is None:
+                return _UNKNOWN
+            updated[index] = parts
+            if len(updated) > max(len(items), _MAX_EXPANSION):
+                return _UNKNOWN
+        else:
+            updated[index] = value
+    except (IndexError, ValueError, TypeError) as error:
+        raise _EvaluationError(type(error)) from error
+    return updated
+
+
 def _compare(left: object, op: ast.cmpop, right: object) -> object:
+    if isinstance(op, (ast.Is, ast.IsNot)) and isinstance(left, (list, dict, set)):
+        # Identity doesn't depend on the contents, which can even be cyclic.
+        if right is not _UNKNOWN:
+            return (left is right) == isinstance(op, ast.Is)
     for item in (left, right):
         if _truth(item) is None:
             return _UNKNOWN
@@ -454,7 +624,11 @@ def _compare(left: object, op: ast.cmpop, right: object) -> object:
 
 def _builtin_value(name: str, args: list[object]) -> object:
     """Model simple guards over literals without expanding ranges or calling user functions."""
-    if name == "range" and 1 <= len(args) <= 3:
+    if name == "range":
+        if not 1 <= len(args) <= 3 or any(
+            isinstance(arg, _LITERALS) and not isinstance(arg, int) for arg in args
+        ):
+            raise _EvaluationError(TypeError)
         numbers = [a for a in args if isinstance(a, int)]
         if len(numbers) == len(args):
             if len(numbers) == 3 and numbers[2] == 0:
@@ -464,6 +638,8 @@ def _builtin_value(name: str, args: list[object]) -> object:
         empty = {"list": [], "tuple": (), "set": set(), "dict": {}, "bool": False}
         return empty.get(name, _UNKNOWN)
     if len(args) != 1:
+        if name in ("list", "tuple"):
+            raise _EvaluationError(TypeError)
         return _UNKNOWN
     arg = args[0]
     if name == "bool":
@@ -472,8 +648,15 @@ def _builtin_value(name: str, args: list[object]) -> object:
             return truth
         if isinstance(arg, _Symbol):
             return _Symbol(arg.key, arg.negated, boolean=True)
-    if name == "len" and isinstance(arg, (list, tuple, str, bytes, set, dict)):
-        return len(arg)
+    if name == "len" and isinstance(arg, (list, tuple, str, bytes, set, dict, range)):
+        try:
+            return len(arg)
+        except OverflowError as error:
+            raise _EvaluationError(OverflowError) from error
+    if name in ("list", "tuple"):
+        items = _sequence(arg, limit=_MAX_EXPANSION)
+        if items is not None:
+            return list(items) if name == "list" else tuple(items)
     if name in ("all", "any") and isinstance(arg, (list, tuple)):
         stop = name == "any"
         tests = [_truth(item) for item in arg]
@@ -483,25 +666,18 @@ def _builtin_value(name: str, args: list[object]) -> object:
     return _UNKNOWN
 
 
-def _range_points(tail: range, node: ast.AST) -> list[int]:
-    """Visit literal comparison points in iteration order, including descending ranges."""
-    points = {tail[-1]}
-    operands = (
-        operand for test in ast.walk(node) if isinstance(test, ast.Compare)
-        for operand in (test.left, *test.comparators)
-    )
-    for operand in operands:
-        sign = 1
-        if isinstance(operand, ast.UnaryOp) and isinstance(operand.op, (ast.USub, ast.UAdd)):
-            sign = -1 if isinstance(operand.op, ast.USub) else 1
-            operand = operand.operand
-        if isinstance(operand, ast.Constant) and isinstance(operand.value, int):
-            value = sign * operand.value
-            if value in tail:
-                points.add(value)
-                if len(points) >= _LOOP_STEPS:
-                    break
-    return sorted(points, reverse=tail.step < 0)
+def _library_children(package: str) -> frozenset[str]:
+    """Find importable children in the standard library, without loading them."""
+    if package == "os":
+        return frozenset({"path"})  # An alias registered without a package directory.
+    parts = package.split(".")
+    if parts[0] not in sys.stdlib_module_names or not all(p.isidentifier() for p in parts):
+        return frozenset()
+    directory = Path(ast.__file__).parent.joinpath(*parts)
+    if not directory.is_dir():
+        return frozenset()
+    # Enumerating actual names preserves import case even on a case-insensitive disk.
+    return frozenset(info.name for info in iter_modules([str(directory)]))
 
 
 class _ImportGraph:
@@ -511,6 +687,7 @@ class _ImportGraph:
         self.root = root
         self.local: dict[str, _ModuleRef] = {}
         self.external: dict[str, _ModuleRef] = {}
+        self.library_children = cache(_library_children)
         self.children: dict[str, set[str]] = {}
         self.edges: dict[str, set[str]] = {path: set() for path in metrics}
         self.deferred: list[tuple[_ModuleImports, ast.Import | ast.ImportFrom]] = []
@@ -546,10 +723,14 @@ class _ImportGraph:
             return None  # A built-in module has no package search path.
         if name in self.local:
             return self.local[name]
-        if not relative and "." in name and name.partition(".")[0] in _BUILTIN_NAMES:
-            return None  # These library modules are not packages.
         if relative or name.partition(".")[0] in self.local:
             return None
+        parent, *parts = name.split(".")
+        if parent in sys.stdlib_module_names:
+            for part in parts:
+                if part not in self.library_children(parent):
+                    return None
+                parent += "." + part
         return self.external.setdefault(name, _ModuleRef(name))
 
     def roots(self) -> Iterator[_ModuleRef]:
@@ -558,7 +739,7 @@ class _ImportGraph:
         for analysis, node in self.deferred:
             yield from analysis.import_statement(node, None)
 
-    def visit(self, module: _ModuleRef) -> Iterator[_ModuleRef]:
+    def visit(self, module: _ModuleRef, read_source: Callable[[Path], str]) -> Iterator[_ModuleRef]:
         if module.path is None or module.exports is not None:
             return
         parent = self.local.get(module.name.rpartition(".")[0])
@@ -569,9 +750,10 @@ class _ImportGraph:
 
         path = self.root / module.path
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            tree = ast.parse(read_source(path))
         except (OSError, SyntaxError, ValueError, RecursionError):
             module.exports = _Bindings()
+            module.unparsed = True
             return
         package = module.name if path.name == "__init__.py" else module.name.rpartition(".")[0]
         analysis = _ModuleImports(self, module, package or self.root.name)
@@ -600,13 +782,13 @@ class _ModuleImports:
         self._symbols: dict[tuple[object, ...], object] = {}
         self._children = graph.children.get(module.name, set())
         self._loop_depth = 0
-        self._loop_steps = _LOOP_STEPS
+        self._loop_steps = _MAX_EXPANSION
 
     @contextmanager
     def _iteration_budget(self) -> Iterator[None]:
         """Share a limit across nested loops, never across unrelated paths."""
         if not self._loop_depth:
-            self._loop_steps = _LOOP_STEPS
+            self._loop_steps = _MAX_EXPANSION
         self._loop_depth += 1
         try:
             yield
@@ -655,13 +837,18 @@ class _ModuleImports:
         if exports is not None:
             if name in exports:
                 return exports[name]
+            if base.unparsed:
+                # A read failure gives no evidence that a child is unshadowed.
+                return _UNKNOWN
             child = self.graph.local.get(f"{base.name}.{name}")
             if child is not None and (importing or not base.loading):
                 return child
             return _UNKNOWN if exports.unknown_exports or "__getattr__" in exports else _MISSING
         if base.name in ("typing", "typing_extensions") and name == "TYPE_CHECKING":
             return False
-        if base.name in _BUILTIN_NAMES and name not in _BUILTIN_NAMES[base.name]:
+        if importing and name in self.graph.library_children(base.name):
+            return self.graph.resolve(f"{base.name}.{name}")
+        if base.name in _LIBRARY_NAMES and name not in _LIBRARY_NAMES[base.name]:
             return _MISSING
         if base.name == "builtins":
             return _exception_class(name)
@@ -691,6 +878,21 @@ class _ModuleImports:
         elif isinstance(base, (_ModuleRef, _Symbol)):
             bindings.attributes[base, name] = value
 
+    def _store_item(
+        self, mapping: object, index: object, value: object, bindings: _Bindings,
+    ) -> None:
+        if isinstance(mapping, _ModuleDict) and isinstance(index, str):
+            self._write(mapping.module, index, value, bindings, KeyError)
+        elif isinstance(mapping, list):
+            bindings.replace_aliases(mapping, _list_update(mapping, index, value))
+        elif isinstance(mapping, dict) and isinstance(index, _SCALARS):
+            updated = mapping.copy()
+            if value is not _MISSING:
+                updated[index] = value
+            elif updated.pop(index, _MISSING) is _MISSING:
+                raise _EvaluationError(KeyError)
+            bindings.replace_aliases(mapping, updated)
+
     def _bind_target(self, target: ast.expr, value: object, bindings: _Bindings) -> None:
         if isinstance(target, (ast.Name, ast.Attribute, ast.Subscript)):
             if isinstance(target.ctx, ast.Del):
@@ -703,23 +905,46 @@ class _ModuleImports:
             else:
                 mapping = self._value(target.value, bindings)
                 index = self._value(target.slice, bindings)
-                if isinstance(mapping, _ModuleDict) and isinstance(index, str):
-                    self._write(mapping.module, index, value, bindings, KeyError)
-                elif isinstance(mapping, dict) and isinstance(index, _SCALARS):
-                    updated = mapping.copy()
-                    if value is not _MISSING:
-                        updated[index] = value
-                    elif updated.pop(index, _MISSING) is _MISSING:
-                        raise _EvaluationError(KeyError)
-                    bindings.replace_aliases(mapping, updated)
+                self._store_item(mapping, index, value, bindings)
         elif isinstance(target, (ast.List, ast.Tuple)):
-            for i, item in enumerate(target.elts):
-                part = _UNKNOWN
-                if isinstance(value, (tuple, list)) and len(value) == len(target.elts):
-                    part = value[i]
+            for item, part in zip(target.elts, _unpack(target.elts, value)):
                 self._bind_target(item, part, bindings)
         elif isinstance(target, ast.Starred):
-            self._bind_target(target.value, _UNKNOWN, bindings)
+            self._bind_target(target.value, value, bindings)
+
+    def _augment(self, node: ast.AugAssign, bindings: _Bindings) -> None:
+        # Augmented assignments evaluate the receiver and index just once,
+        # before the right hand side. A slice returns a new list to store back.
+        target = node.target
+        if isinstance(target, ast.Subscript):
+            base = self._value(target.value, bindings)
+            index = self._value(target.slice, bindings)
+            left = self._item(base, index, bindings)
+        elif isinstance(target, ast.Attribute):
+            base = self._value(target.value, bindings)
+            left = self._attribute(base, target.attr, bindings)
+        else:
+            left = self._value(target, bindings)
+        if isinstance(target, ast.Subscript):
+            bindings.retained[target] = base
+            try:
+                right = self._value(node.value, bindings)
+            finally:
+                base = bindings.retained.pop(target)
+        else:
+            right = self._value(node.value, bindings)
+        if isinstance(left, list) and isinstance(node.op, ast.Add):
+            updated = _list_update(left, slice(len(left), None), right)
+        else:
+            updated = _binary_value(left, node.op, right)
+        if isinstance(left, list) and isinstance(node.op, (ast.Add, ast.Mult)):
+            bindings.replace_aliases(left, updated)
+        if isinstance(target, ast.Subscript):
+            self._store_item(base, index, updated, bindings)
+        elif isinstance(target, ast.Attribute):
+            self._write(base, target.attr, updated, bindings)
+        else:
+            self._bind_target(target, updated, bindings)
 
     def _symbol(self, op: object, *values: object, boolean: bool = False) -> object:
         """Intern pure operations on stable inputs without nesting expression trees."""
@@ -823,6 +1048,8 @@ class _ModuleImports:
         return value
 
     def _attribute(self, base: object, name: str, bindings: _Bindings) -> object:
+        if isinstance(base, list) and not hasattr(base, name):
+            raise _EvaluationError(AttributeError)
         if isinstance(base, _ModuleRef):
             value = self._member(base, name, bindings)
             if value is not _MISSING:
@@ -842,6 +1069,51 @@ class _ModuleImports:
             return self._symbol(ast.Attribute, base, name)
         return _UNKNOWN
 
+    def _item(self, seq: object, index: object, bindings: _Bindings) -> object:
+        if seq is _MODULES and index == self.module.name:
+            return self.module
+        if isinstance(seq, _ModuleDict) and isinstance(index, str):
+            value = self._member(seq.module, index, bindings)
+            if value is _MISSING:
+                raise _EvaluationError(KeyError)
+            return value
+        if isinstance(seq, dict) and isinstance(index, _SCALARS):
+            if index not in seq:
+                raise _EvaluationError(KeyError)
+            return seq[index]
+        if isinstance(index, slice) and isinstance(index.step, int) and index.step == 0:
+            raise _EvaluationError(ValueError)
+        if isinstance(seq, _Symbol):
+            if seq.key == _VERSION_INFO:
+                fields = range(5)
+                if isinstance(index, int):
+                    if not -len(fields) <= index < len(fields):
+                        raise _EvaluationError(IndexError)
+                    if fields[index] == 0:
+                        return _Symbol(_Version(_PYTHON_FLOOR[0]), truth=True)
+                elif isinstance(index, slice):
+                    try:
+                        indices = fields[index]
+                    except TypeError as error:
+                        raise _EvaluationError(TypeError) from error
+                    if not indices:
+                        return ()
+                    if indices == fields:
+                        return seq
+                    start, stop, step = index.indices(len(fields))
+                    if start == 0 and step == 1 and stop <= len(_PYTHON_FLOOR):
+                        return _Symbol(_Version(_PYTHON_FLOOR[:stop]), truth=True)
+            return self._symbol(ast.Subscript, seq, index)
+        if isinstance(seq, (tuple, list, str, bytes, range)):
+            if isinstance(index, (int, slice)):
+                try:
+                    return seq[index]
+                except (IndexError, ValueError, TypeError) as error:
+                    raise _EvaluationError(type(error)) from error
+            if isinstance(index, _LITERALS):
+                raise _EvaluationError(TypeError)
+        return _UNKNOWN
+
     def _evaluate(self, node: ast.expr, bindings: _Bindings) -> object:
         if isinstance(node, ast.Constant):
             return node.value
@@ -849,7 +1121,7 @@ class _ModuleImports:
             if node.id in bindings:
                 return bindings[node.id]
             if not bindings.unknown_exports and not node.id.startswith("__"):
-                if node.id not in _BUILTIN_NAMES["builtins"]:
+                if node.id not in _LIBRARY_NAMES["builtins"]:
                     raise _EvaluationError(NameError)
             return _exception_class(node.id)
         if isinstance(node, ast.NamedExpr):
@@ -864,62 +1136,23 @@ class _ModuleImports:
             items = []
             for item in node.elts:
                 if isinstance(item, ast.Starred):
-                    extra = self._evaluate(item.value, bindings)
-                    if not isinstance(extra, (list, tuple)):
-                        return _UNKNOWN
-                    if len(items) + len(extra) > _MAX_EXPANSION:
+                    extra = _sequence(self._evaluate(item.value, bindings), limit=_MAX_EXPANSION)
+                    if extra is None or len(items) + len(extra) > _MAX_EXPANSION:
                         return _UNKNOWN
                     items.extend(extra)
                 else:
                     items.append(self._evaluate(item, bindings))
             return tuple(items) if isinstance(node, ast.Tuple) else items
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
-            self._comprehension(node, bindings)
-            return _UNKNOWN
+            return self._comprehension(node, bindings)
         if isinstance(node, ast.Subscript):
             seq = self._evaluate(node.value, bindings)
             index = self._evaluate(node.slice, bindings)
-            if seq is _MODULES and index == self.module.name:
-                return self.module
-            if isinstance(seq, _ModuleDict) and isinstance(index, str):
-                value = self._member(seq.module, index, bindings)
-                if value is _MISSING:
-                    raise _EvaluationError(KeyError)
-                return value
-            if isinstance(seq, dict) and isinstance(index, _SCALARS):
-                if index not in seq:
-                    raise _EvaluationError(KeyError)
-                return seq[index]
-            if isinstance(index, slice) and index.step == 0:
-                raise _EvaluationError(ValueError)
-            if isinstance(seq, _Symbol):
-                if seq.key == _VERSION_INFO:
-                    fields = range(5)
-                    if isinstance(index, int):
-                        if not -len(fields) <= index < len(fields):
-                            raise _EvaluationError(IndexError)
-                        if fields[index] == 0:
-                            return _Symbol(_Version(_PYTHON_FLOOR[0]), truth=True)
-                    elif isinstance(index, slice):
-                        indices = fields[index]
-                        if not indices:
-                            return ()
-                        if indices == fields:
-                            return seq
-                        start, stop, step = index.indices(len(fields))
-                        if start == 0 and step == 1 and stop <= len(_PYTHON_FLOOR):
-                            return _Symbol(_Version(_PYTHON_FLOOR[:stop]), truth=True)
-                return self._symbol(ast.Subscript, seq, index)
-            if isinstance(seq, (tuple, list, str, bytes, range)) and isinstance(index, slice):
-                return seq[index]
-            if isinstance(seq, (tuple, list, str, bytes)) and isinstance(index, int):
-                if -len(seq) <= index < len(seq):
-                    return seq[index]
-                raise _EvaluationError(IndexError)
+            return self._item(seq, index, bindings)
         if isinstance(node, ast.Slice):
             parts = [self._evaluate(expr, bindings) if expr else None
                      for expr in (node.lower, node.upper, node.step)]
-            if all(part is None or isinstance(part, int) for part in parts):
+            if all(isinstance(part, _SCALARS) for part in parts):
                 return slice(*parts)
         if isinstance(node, ast.UnaryOp):
             operand = self._evaluate(node.operand, bindings)
@@ -1040,7 +1273,7 @@ class _ModuleImports:
             raise _EvaluationError(AttributeError)
         return _builtin_value(name, args)
 
-    def _call(self, node: ast.Call, bindings: _Bindings) -> object:
+    def _call(self, node: ast.Call, bindings: _Bindings, *, iterating: bool = False) -> object:
         """Read arguments in order. Only model known functions on static values."""
         receiver = None
         if isinstance(node.func, ast.Attribute):
@@ -1048,29 +1281,69 @@ class _ModuleImports:
             func = self._attribute(receiver, node.func.attr, bindings)
         else:
             func = self._evaluate(node.func, bindings)
-        args = [self._evaluate(arg, bindings) for arg in node.args]
-        keywords = {}
+        builtin = None
+        if isinstance(node.func, ast.Name) and node.func.id not in bindings:
+            builtin = node.func.id
+        iterator = _ITERATORS.get(builtin) if iterating and builtin else None
+
+        def operand(expr: ast.expr) -> object:
+            if iterator and isinstance(expr, ast.Call):
+                return self._call(expr, bindings, iterating=True)
+            return self._evaluate(expr, bindings)
+
+        args: list[object] = []
+        keywords: dict[str, object] = {}
         known = True
+        for arg in node.args:
+            if isinstance(arg, ast.Starred):
+                parts = _sequence(operand(arg.value), limit=_MAX_EXPANSION)
+                if parts is None or len(args) + len(parts) > _MAX_EXPANSION:
+                    known = False
+                else:
+                    args.extend(parts)
+            else:
+                args.append(operand(arg))
         for keyword in node.keywords:
-            value = self._evaluate(keyword.value, bindings)
+            value = operand(keyword.value)
             if keyword.arg is not None:
+                if keyword.arg in keywords:
+                    raise _EvaluationError(TypeError)
                 keywords[keyword.arg] = value
             elif isinstance(value, dict):
+                if any(not isinstance(k, str) or k in keywords for k in value):
+                    raise _EvaluationError(TypeError)
                 keywords.update(value)
+            elif isinstance(value, _LITERALS):
+                raise _EvaluationError(TypeError)
             else:
                 known = False
         if _is_exception(func):
             return _ExceptionValue(func)
         if not known:
             return _UNKNOWN
+        if iterator:
+            # Only these built-ins, on values produced here. Leave consumption
+            # lazy so a break can precede a strict zip length mismatch.
+            if any(
+                not isinstance(value, _LITERALS + (Iterator,))
+                for value in (*args, *keywords.values())
+            ):
+                return _UNKNOWN
+            try:
+                return iterator(*args, **keywords)
+            except (TypeError, OverflowError) as error:
+                raise _EvaluationError(type(error)) from error
         if func is _NAMESPACE:
             namespace = _Namespace(object(), truth=True)
             for key, value in keywords.items():
                 if isinstance(key, str):
                     bindings.attributes[namespace, key] = value
             return namespace
-        if isinstance(node.func, ast.Name) and not node.keywords and node.func.id not in bindings:
-            return self._builtin(node.func.id, args, bindings)
+        if builtin:
+            if not keywords:
+                return self._builtin(builtin, args, bindings)
+            if builtin in ("list", "tuple", "range"):
+                raise _EvaluationError(TypeError)
         if not isinstance(node.func, ast.Attribute):
             return _UNKNOWN
         method = node.func.attr
@@ -1087,7 +1360,9 @@ class _ModuleImports:
                     if method == "setdefault":
                         self._write(receiver.module, args[0], value, bindings)
                 return value
-        if node.keywords:
+        if isinstance(receiver, list):
+            return self._list_call(receiver, method, args, keywords, bindings)
+        if keywords:
             return _UNKNOWN
         if isinstance(receiver, str) and not args:
             if method == "upper":
@@ -1102,36 +1377,109 @@ class _ModuleImports:
             return self._symbol(
                 ast.Call, func, *args, boolean=method in ("startswith", "endswith"),
             )
-        if isinstance(receiver, list) and len(args) == 1:
-            if method == "append":
-                bindings.extend_list(receiver, args)
-                return None
-            if method == "extend" and isinstance(args[0], (list, tuple)):
-                bindings.extend_list(receiver, list(args[0]))
-                return None
         return _UNKNOWN
 
+    def _list_call(
+        self, items: list, method: str, args: list[object], keywords: dict[str, object],
+        bindings: _Bindings,
+    ) -> object:
+        """Apply only built-in list operations, on a path-local copy."""
+        if method not in (
+            "append", "insert", "extend", "pop", "remove", "clear", "reverse", "sort", "copy",
+        ):
+            return _UNKNOWN
+        if method in ("pop", "insert") and args and not isinstance(args[0], _LITERALS):
+            return _UNKNOWN
+        if method == "sort":
+            # Never invoke a key function. Sorting no items never calls it.
+            key = keywords.pop("key", None)
+            if items and key is not None:
+                if isinstance(key, _LITERALS):
+                    raise _EvaluationError(TypeError)
+                return _UNKNOWN
+            if "reverse" in keywords and isinstance(keywords["reverse"], _LITERALS):
+                keywords["reverse"] = bool(keywords["reverse"])
+        if method in ("sort", "remove"):
+            # Do not recursively compare nested or symbolic values.
+            if any(not isinstance(v, _SCALARS) for v in (*items, *args, *keywords.values())):
+                return _UNKNOWN
+        if method == "extend" and len(args) == 1:
+            parts = _sequence(args[0], limit=_MAX_EXPANSION)
+            if parts is None:
+                bindings.replace_aliases(items, _UNKNOWN)
+                return _UNKNOWN
+            args = [parts]
+        updated = items.copy()
+        try:
+            result = getattr(updated, method)(*args, **keywords)
+        except (TypeError, ValueError, IndexError, OverflowError) as error:
+            raise _EvaluationError(type(error)) from error
+        if method != "copy":
+            bounded = len(updated) <= max(_MAX_EXPANSION, len(items))
+            bindings.replace_aliases(items, updated if bounded else _UNKNOWN)
+        return result
+
+    def _iterable(self, expr: ast.expr, bindings: _Bindings) -> _Iterable | None:
+        """Model built-in iterators only where they are consumed immediately."""
+        if (
+            isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)
+            and expr.func.id in _ITERATORS and expr.func.id not in bindings
+        ):
+            value = self._call(expr, bindings, iterating=True)
+            return value if isinstance(value, Iterator) else None
+        value = self._value(expr, bindings)
+        if isinstance(value, _Symbol) and bindings.truth(value) is True:
+            return (_UNKNOWN,)  # A known nonempty iterable with unknown elements.
+        return _sequence(value)
+
+    def _range_points(self, tail: range, node: ast.AST, bindings: _Bindings) -> list[int]:
+        """Represent each side of a tested boundary with actual members of the range."""
+        points = {tail[0], tail[-1]}
+        operands = (
+            operand for test in ast.walk(node) if isinstance(test, ast.Compare)
+            for operand in (test.left, *test.comparators)
+        )
+        for operand in operands:
+            # Inspect only side-effect-free comparisons. A probe must not run
+            # a call, assign a name or consume the nested iteration budget.
+            impure = (ast.Call, ast.NamedExpr, ast.comprehension)
+            if any(isinstance(n, impure) for n in ast.walk(operand)):
+                continue
+            try:
+                value = self._evaluate(operand, bindings)
+            except (_EvaluationError, RecursionError):
+                continue
+            choices = value if isinstance(value, (tuple, list, set, dict)) else (value,)
+            for bound in choices:
+                if isinstance(bound, float) and math.isfinite(bound):
+                    bound = math.floor(bound)
+                if not isinstance(bound, int):
+                    continue
+                index = (bound - tail.start) // tail.step
+                for neighbor in (index - 1, index, index + 1):
+                    point = tail.start + neighbor * tail.step
+                    if point in tail:
+                        points.add(point)
+                if len(points) >= _LOOP_PROBES:
+                    return sorted(points, reverse=tail.step < 0)
+        return sorted(points, reverse=tail.step < 0)
+
     def _iterations(
-        self, items: list | tuple | str | bytes | range, node: ast.AST,
+        self, items: _Iterable, node: ast.AST, bindings: _Bindings,
     ) -> Iterator[object]:
         """Bound unrolling, retaining tested range values and the final item."""
+        large_range = isinstance(items, range) and bool(items[_MAX_EXPANSION:])
         for index, item in enumerate(items):
-            if self._loop_steps:
+            if self._loop_steps and not (large_range and index >= _LOOP_PROBES):
                 self._loop_steps -= 1
                 yield item
                 continue
-            if not index:
-                # The outer loop has already spent the nested iteration budget.
+            if not index or isinstance(items, Iterator):
+                # The remaining items cannot be sampled by index.
                 yield _UNKNOWN
             elif isinstance(items, range):
                 # Slicing avoids taking the length of a range larger than sys.maxsize.
-                tail = items[index:]
-                next_item = tail[0]
-                for point in _range_points(tail, node):
-                    if point != next_item:
-                        yield _UNKNOWN
-                    yield point
-                    next_item = point + tail.step
+                yield from self._range_points(items[index:], node, bindings)
             else:
                 if index + 1 < len(items):
                     yield _UNKNOWN
@@ -1140,39 +1488,63 @@ class _ModuleImports:
 
     def _comprehension(
         self, node: ast.ListComp | ast.SetComp | ast.DictComp, bindings: _Bindings,
-    ) -> None:
+    ) -> object:
         # Iteration targets are local. A walrus in an eager comprehension
         # binds in the enclosing scope if its expression runs.
         local = bindings.copy()
+        local.enclosing = bindings
         targets = {
             expr.target.id for expr in ast.walk(node)
             if isinstance(expr, ast.NamedExpr) and isinstance(expr.target, ast.Name)
         }
-        if not targets:
-            return
+        result: list[object] | None = [] if isinstance(node, ast.ListComp) else None
+        if not targets and result is None:
+            return _UNKNOWN
 
         def visit(index: int) -> None:
+            nonlocal result
             if index < len(node.generators):
                 gen = node.generators[index]
-                values = self._evaluate(gen.iter, local)
-                if not isinstance(values, (list, tuple, str, bytes, range)):
+                values = self._iterable(gen.iter, local)
+                if values is None:
+                    result = None
                     return
-                for item in self._iterations(values, node):
+                steps = self._loop_steps
+                if not isinstance(values, Iterator) and values[steps:steps + 1]:
+                    result = None  # A sampled tail cannot give the exact list.
+                    if not targets:
+                        return
+                for item in self._iterations(values, node, local):
+                    if item is _UNKNOWN and not self._loop_steps:
+                        result = None
                     self._bind_target(gen.target, item, local)
-                    if all(local.truth(self._evaluate(test, local)) is True for test in gen.ifs):
+                    for test in gen.ifs:
+                        truth = local.truth(self._evaluate(test, local))
+                        if truth is None:
+                            result = None
+                        if not truth:
+                            break
+                    else:
                         visit(index + 1)
                 return
             if isinstance(node, ast.DictComp):
                 self._evaluate(node.key, local)
                 self._evaluate(node.value, local)
             else:
-                self._evaluate(node.elt, local)
+                value = self._evaluate(node.elt, local)
+                if result is not None:
+                    result.append(value)
 
-        with self._iteration_budget():
-            visit(0)
-        for name in targets:
-            if name in local:
-                bindings[name] = local[name]
+        try:
+            with self._iteration_budget():
+                visit(0)
+        except ValueError as error:
+            raise _EvaluationError(ValueError) from error
+        finally:
+            for name in targets:
+                if name in local:
+                    bindings[name] = local[name]
+        return result if result is not None else _UNKNOWN
 
     def _record(self, provider: _ModuleRef, value: object = None) -> None:
         target = value if isinstance(value, _ModuleRef) and value.path else provider
@@ -1192,7 +1564,7 @@ class _ModuleImports:
         if module.failure:
             self._exit(module.failure, bindings)
             return False
-        if module.exports is None and module.name not in sys.stdlib_module_names:
+        if module.exports is None and module.name.partition(".")[0] not in sys.stdlib_module_names:
             # An external dependency may be unavailable on the target system.
             self._exit(ModuleNotFoundError, bindings)
         parent_name, _, name = module.name.rpartition(".")
@@ -1499,37 +1871,86 @@ class _ModuleImports:
     def _loop(
         self, node: ast.For | ast.AsyncFor | ast.While, bindings: _Bindings,
     ) -> _Paths:
-        """Follow small known iterables, summarizing unknown or large tails once."""
-        expr = node.test if isinstance(node, ast.While) else node.iter
-        iterable = self._value(expr, bindings)
-        runs = bindings.truth(iterable)
-        if runs is False:
-            return (yield from self.scan(node.orelse, [bindings]))
-
-        loop = [bindings.copy()]
-        broken = []
-        items: Iterator[object] = iter([_UNKNOWN])
-        if not isinstance(node, ast.While) and isinstance(
-            iterable, (list, tuple, str, bytes, range),
-        ):
-            items = self._iterations(iterable, node)
-        for item in items:
-            if isinstance(node, (ast.For, ast.AsyncFor)):
+        """Only exhausted paths run the else suite. A continue retests the guard."""
+        loop = [bindings]
+        broken: list[_Bindings] = []
+        exhausted: list[_Bindings] = []
+        items: Iterator[object] = iter(())
+        position = 0
+        uncertain_steps = 0
+        live_list = False
+        if not isinstance(node, ast.While):
+            values = self._iterable(node.iter, bindings)
+            if values is None:
+                exhausted.append(bindings.copy())  # An unknown iterable may be empty.
+                items = iter([_UNKNOWN])
+            elif isinstance(values, list):
+                # An iterator follows mutations via any alias, even if the
+                # variable in the for statement is subsequently rebound.
+                bindings.retained[node] = values
+                live_list = True
+            else:
+                items = self._iterations(values, node, bindings)
+        while loop:
+            if isinstance(node, ast.While):
+                loop, stopped = self._split(node.test, loop)
+                exhausted = self._bounded(exhausted + stopped)
+                if not loop:
+                    break
+                if stopped:
+                    uncertain_steps += 1
+                if not self._loop_steps or uncertain_steps > _LOOP_PROBES:
+                    if not isinstance(node.test, ast.Constant):
+                        exhausted.extend(loop)
+                    break
+                self._loop_steps -= 1
+            else:
+                try:
+                    item = _UNKNOWN if live_list else next(items, _MISSING)
+                except ValueError:
+                    # Strict zip fails on exhaustion, after earlier iterations.
+                    for path in loop:
+                        self._exit(ValueError, path)
+                    break
+                if item is _MISSING:
+                    exhausted.extend(loop)
+                    break
+                ready = []
                 for path in loop:
-                    self._bind_target(node.target, item, path)
+                    if live_list:
+                        active = path.retained.get(node)
+                        if isinstance(active, list):
+                            if position >= len(active):
+                                exhausted.append(path)
+                                continue
+                            item = active[position if self._loop_steps else -1]
+                        else:
+                            item = _UNKNOWN
+                            path.retained[node] = []
+                    try:
+                        self._bind_target(node.target, item, path)
+                    except _EvaluationError as error:
+                        path.retained.pop(node, None)
+                        self._exit(error.reason, path)
+                    else:
+                        ready.append(path)
+                loop = ready
+                if live_list and loop:
+                    position += 1
+                    if self._loop_steps:
+                        self._loop_steps -= 1
+                    else:
+                        live_list = False
             normal, exits = yield from self._block(node.body, loop)
             broken = self._bounded(broken + exits.pop(ast.Break, []))
             loop = self._bounded(normal + exits.pop(ast.Continue, []))
             for reason, scopes in exits.items():
                 for scope in scopes:
+                    scope.retained.pop(node, None)
                     self._exit(reason, scope)
-            if not loop:
-                break
-        if isinstance(node, ast.While) and isinstance(expr, ast.Constant) and runs:
-            return broken  # A constant true condition cannot reach the else clause.
-        if runs is None:
-            loop.append(bindings)
-        exhausted = yield from self.scan(node.orelse, loop)
+        for path in exhausted + broken:
+            path.retained.pop(node, None)
+        exhausted = yield from self.scan(node.orelse, self._bounded(exhausted))
         return self._bounded(broken + exhausted)
 
     def scan(self, body: list[ast.stmt], paths: list[_Bindings]) -> _Paths:
@@ -1614,14 +2035,7 @@ class _ModuleImports:
                     if isinstance(nested, (ast.Import, ast.ImportFrom)):
                         self.graph.deferred.append((self, nested))
             elif isinstance(node, ast.AugAssign):
-                left = self._value(node.target, bindings)
-                right = self._value(node.value, bindings)
-                if isinstance(node.op, ast.Add) and isinstance(left, list) and isinstance(
-                    right, (list, tuple),
-                ):
-                    bindings.extend_list(left, list(right))
-                else:
-                    self._bind_target(node.target, _binary_value(left, node.op, right), bindings)
+                self._augment(node, bindings)
             elif isinstance(node, ast.TypeAlias):
                 self._bind_target(node.name, _UNKNOWN, bindings)
             elif isinstance(node, ast.Delete):
@@ -1672,6 +2086,7 @@ def _build_import_graph(
     root: Path,
     modules: list[Path],
     metrics: dict[str, ModuleMetrics],
+    read_source: Callable[[Path], str] = _read_source,
 ) -> dict[str, set[str]]:
     """Visit modules once, including initializers too small for a metrics row."""
     graph = _ImportGraph(root, modules, metrics)
@@ -1683,7 +2098,7 @@ def _build_import_graph(
         if module is None:
             stack.pop()
         elif module.path is not None and module.exports is None:
-            stack.append(graph.visit(module))
+            stack.append(graph.visit(module, read_source))
     return graph.edges
 
 
@@ -1922,6 +2337,7 @@ def _check_scattered_logic(
     known_modules: set[str],
     counter: list[int],
     thresholds: dict[str, float],
+    read_source: Callable[[Path], str] = _read_source,
 ) -> list[AssessmentFinding]:
     """Flag specific intra-project imports that appear in many files."""
     findings: list[AssessmentFinding] = []
@@ -1934,8 +2350,7 @@ def _check_scattered_logic(
     for mod_path in modules:
         rel = str(mod_path.relative_to(root))
         try:
-            source = mod_path.read_text(encoding="utf-8", errors="replace")
-            tree = ast.parse(source)
+            tree = ast.parse(read_source(mod_path))
         except (SyntaxError, Exception):
             continue
 
@@ -2053,13 +2468,15 @@ def assess_codebase(
             summary="No Python modules found.",
         )
 
+    # Share successful reads across passes, never across assessments.
+    read_source = cache(_read_source)
     metrics: dict[str, ModuleMetrics] = {}
     for mod_path in modules:
-        m = _parse_module(mod_path, root)
+        m = _parse_module(mod_path, root, read_source)
         metrics[m.path] = m
 
     # Build import graph and compute fan metrics
-    graph = _build_import_graph(root, modules + small_inits, metrics)
+    graph = _build_import_graph(root, modules + small_inits, metrics, read_source)
     _compute_fan_metrics(graph, metrics)
 
     # Collect top-level package names for filtering intra-project imports
@@ -2074,7 +2491,9 @@ def assess_codebase(
     findings.extend(_check_shallow_modules(metrics, counter, effective_thresholds))
     findings.extend(_check_hub_dependencies(metrics, counter, effective_thresholds))
     findings.extend(_check_tight_coupling(graph, counter, effective_thresholds))
-    findings.extend(_check_scattered_logic(root, modules, known_top_packages, counter, effective_thresholds))
+    findings.extend(_check_scattered_logic(
+        root, modules, known_top_packages, counter, effective_thresholds, read_source,
+    ))
     findings.extend(_check_test_gaps(root, modules, counter, effective_thresholds))
 
     # Sort by severity (error > warning > info), then by ID
