@@ -30,9 +30,9 @@ META = "contract_test_suite.json"
 LOCAL = b"def test_local(): pass\n"
 
 
-def _project(tmp_path, language="python", generated=False):
+def _project(tmp_path, language="python", generated=False, audit_dir=None):
     code = tmp_path / "code"
-    audit = code / ".pact/test-gen" if generated else tmp_path / "audit"
+    audit = code / ".pact/test-gen" if generated else audit_dir or tmp_path / "audit"
     local = code / "tests/local/test_local.py"
     local.parent.mkdir(parents=True)
     local.write_bytes(LOCAL)
@@ -172,6 +172,36 @@ def test_goodhart_is_a_component_even_when_empty(project):
         _sync(project, {}, "goodhart", "other", "overflow")
 
 
+@pytest.mark.parametrize("length,long_audit", [(512, False), (1020, False), (1020, True)])
+def test_rust_sync_near_path_limit(tmp_path, length, long_audit):
+    root = tmp_path
+    remaining = length - len(os.fsencode(root / "code/tests/one/contract_test.rs"))
+    while remaining > 200:
+        root = root / ("a" * 149)
+        remaining -= 150
+    root = root / ("b" * (remaining - 1))
+    project = _project(root, "rust", audit_dir=None if long_audit else tmp_path / "audit")
+    source = project.audit_root / "tests/one/contract_test.rs"
+    source.parent.mkdir(parents=True)
+    data = b"#[test]\nfn one() {}\n"
+    source.write_bytes(data)
+    target = project.project_dir / "tests/one/contract_test.rs"
+    assert len(os.fsencode(target)) == length
+
+    copy = shutil.copy2
+
+    def limited_copy(src, dst):
+        # Exercise the macOS path limit on hosts with a larger PATH_MAX.
+        assert len(os.fsencode(dst)) < 1024
+        return copy(src, dst)
+
+    with patch.object(shutil, "copy2", limited_copy):
+        for _ in range(2):
+            _sync(project, {"one": ["contract_test.rs"]})
+            selected = select_test_files("one", project.project_dir, language="rust")
+            assert [path.read_bytes() for path in selected] == [data]
+
+
 def test_rust_source_only_after_rename(tmp_path):
     project = _project(tmp_path, "rust")
     root = project.audit_root / "tests"
@@ -248,6 +278,14 @@ def test_visible_path_linked_to_hidden_file(project, name):
     target = "goodhart_test.py" if name == SOURCE else "goodhart_test_suite.json"
     (hidden.parent / name).symlink_to(hidden / target)
     _sync(project, {}, "one")
+
+
+def test_hard_linked_hidden_suite(project):
+    hidden = _hidden(project, "one")
+    (hidden.parent / SOURCE).hardlink_to(hidden / "goodhart_test.py")
+    (hidden.parent / META).hardlink_to(hidden / "goodhart_test_suite.json")
+    _save(project, "control")
+    _sync(project, {"control": [SOURCE, META]}, "one")
 
 
 def test_linked_component_cannot_expose_hidden_content(project):

@@ -7,9 +7,11 @@ are copied. The synced copy is read-only for the coding agent.
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import logging
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 
@@ -57,16 +59,26 @@ def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
 
         for name in _VISIBLE_TEST_FILES:
             source = cid_dir / name
-            if source.is_symlink() or not source.is_file():
+            try:
+                info = source.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                # A longer candidate can exceed PATH_MAX even when shorter ones fit.
+                if exc.errno == errno.ENAMETOOLONG:
+                    continue
+                raise
+            # A hard link can give a hidden file a visible name.
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 continue
             target = dest / name
             if target.is_symlink() or (target.exists() and not target.is_file()):
                 continue
             dest.mkdir(parents=True, exist_ok=True)
             # Publish only complete files, even if copies overlap or fail.
-            with tempfile.TemporaryDirectory(dir=dest, prefix=".sync-") as staging:
-                # Recursive test discovery must ignore the in-progress copy.
-                staged = Path(staging) / "copy.tmp"
+            # Keep the staging path shorter than even the shortest visible name.
+            with tempfile.TemporaryDirectory(dir=dest, prefix=".") as staging:
+                staged = Path(staging) / "copy"
                 shutil.copy2(source, staged)
                 staged.replace(target)
             results[cid] = "synced"
