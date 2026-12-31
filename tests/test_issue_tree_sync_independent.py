@@ -55,8 +55,12 @@ class Tracker:
         elif "commentCreate" in query:
             body = {"data": {"commentCreate": {"success": True}}}
         else:
-            assert re.search(r"\bissue\s*\(", query)
-            body = self.lookup(next(iter(variables.values())), query)
+            if "issues(" in query:
+                assert "filter: $filter" in query
+                body = self.lookup(variables["filter"]["id"]["eq"], query)
+            else:
+                assert re.search(r"\bissue\s*\(", query)
+                body = self.lookup(variables["id"], query)
         return httpx.Response(200, content=encode(body), request=httpx.Request("POST", url))
 
     def lookup(self, key, query):
@@ -70,7 +74,7 @@ class Tracker:
         if fault == "lost":
             raise httpx.ReadTimeout("lookup unavailable")
         if fault == "errors":
-            return {"data": {"issue": None}, "errors": [{"message": "Unavailable"}]}
+            return {"data": {"issues": {"nodes": []}}, "errors": [{"message": "Unavailable"}]}
         if issue:
             if fault == "team":
                 issue["team"] = {"id": "other"}
@@ -83,6 +87,10 @@ class Tracker:
             for field in ("parent", "team", "title"):
                 if not re.search(rf"\b{field}\b", query):
                     issue.pop(field)
+        if "issues(" in query:
+            return {"data": {"issues": {"nodes": [issue] if issue else []}}}
+        if issue is None:
+            return {"data": None, "errors": [{"message": "Entity not found: Issue"}]}
         return {"data": {"issue": issue}}
 
     async def create(self, data):
@@ -100,6 +108,8 @@ class Tracker:
             action = self.child_replies.pop(0)
         if action == "refuse":
             return {"errors": [{"message": "Try again"}]}
+        if action == "denied":
+            return {"errors": [{"message": "Access denied\nAuthorization: Bearer sample-secret"}]}
         if action == "before":
             raise httpx.ReadTimeout("not committed")
         issue = {
@@ -122,6 +132,8 @@ class Tracker:
             raise asyncio.CancelledError()
         if action == "after":
             raise httpx.ReadTimeout("committed")
+        if action == "generic":
+            return {"errors": [{"message": "Internal server error", "path": ["issueCreate"]}]}
         if action == "nested":
             return {
                 "data": {"issueCreate": {"success": True, "issue": None}},
@@ -287,7 +299,7 @@ def test_exhaustion_and_later_recovery(tmp_path, tracker, caplog, extra):
     assert all(req.get("id") == recovered["c"] for req in tracker.child_requests)
 
 
-@pytest.mark.parametrize("fault", ["after", "before", "nested", "late"])
+@pytest.mark.parametrize("fault", ["after", "before", "nested", "late", "generic"])
 def test_uncertain_write(tmp_path, tracker, fault):
     nodes = [node("r", "cs"), node("c", "", "r"), node("s", "", "r")]
     project = save(tmp_path, *nodes)
@@ -483,3 +495,86 @@ def test_component_keys_preserved(tmp_path, tracker):
     check_mapping(tracker, mapping, nodes)
     assert sync(project) == mapping
     assert len(tracker.requests) == 4
+
+
+def test_reserved_absence_after_failed_lookup(tmp_path, tracker):
+    nodes = [node("r", "c"), node("c", "", "r")]
+    project = save(tmp_path, *nodes)
+    tracker.child_replies = ["before"]
+    tracker.lookup_fault = "errors"
+    assert set(sync(project)) == {"r"}
+    tracker.lookup_fault = None
+    mapping = sync(project)
+    check_mapping(tracker, mapping, nodes)
+    assert [req["id"] for req in tracker.child_requests] == [mapping["c"]] * 2
+
+
+@pytest.mark.parametrize("disconnected", [False, True])
+def test_connected_listing(tmp_path, tracker, disconnected):
+    nodes = [node("r", "c"), node("c")]
+    if disconnected:
+        nodes.insert(0, node("z", "c"))
+    project = save(tmp_path, *nodes)
+    data = json.loads(project.tree_path.read_text())
+    del data["nodes"]["c"]["parent_id"]
+    project.tree_path.write_text(json.dumps(data))
+    mapping = sync(project)
+    assert set(mapping) == {"r", "c"}
+    assert tracker.issues[mapping["c"]]["parent"] == {"id": mapping["r"]}
+
+
+def test_force_new_preserves_issues(tmp_path, tracker):
+    project = save(tmp_path, node("r"))
+    original = sync(project)
+    assert sync(project) == original
+    project.clear_state()
+    assert sync(project) == original
+    assert len(tracker.requests) == 1
+
+
+def test_late_unary_completion(tmp_path, tracker):
+    project = ProjectManager(tmp_path)
+    handlers = []
+    for task in ("Parse dates", "Export reports"):
+        result = asyncio.run(run_decomposition(MagicMock(), task, build_mode="unary"))
+        project.save_tree(result.tree)
+        handler = bus(project)
+        handlers.append(handler)
+        asyncio.run(deliver(handler))
+    first, second = tracker.issues
+    complete(handlers[0], ["root"])
+    complete(handlers[1], ["root"])
+    complete(bus(project), ["root"])
+    assert tracker.attempts == [(key, "Done") for key in (first, second, second)]
+
+
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_mapping_reload_keeps_git_commit(tmp_path, tracker, rewrite):
+    project = save(tmp_path, node("r"))
+    original = sync(project)
+    handler = bus(project)
+    handler._git_auto_commit = True
+    handler.git = MagicMock(commit=AsyncMock())
+    if rewrite:
+        project.tree_path.write_text("{")
+    complete(handler, "r")
+    handler.git.commit.assert_awaited_once()
+    assert tracker.attempts == ([] if rewrite else [(original["r"], "Done")])
+
+
+def test_refusal_warning(tmp_path, tracker, caplog):
+    project = save(tmp_path, node("r", "c"), node("c", "", "r"))
+    tracker.child_replies = ["refuse", "refuse"]
+    assert set(sync(project)) == {"r"}
+    assert any("'c'" in r.getMessage() and "Try again" in r.getMessage() for r in caplog.records)
+    caplog.clear()
+    assert set(sync(project)) == {"r", "c"}
+    assert not reported(caplog, "c")
+
+
+def test_sanitized_refusal(tmp_path, tracker, caplog):
+    project = save(tmp_path, node("r", "c"), node("c", "", "r"))
+    tracker.child_replies = ["denied", "denied"]
+    assert set(sync(project)) == {"r"}
+    assert "Access denied" in caplog.text
+    assert "sample-secret" not in caplog.text

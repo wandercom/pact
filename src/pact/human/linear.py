@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 from collections import deque
 from contextlib import closing
@@ -93,13 +94,10 @@ class LinearClient:
         result = payload.get("issue") or {}
         if issue_id and (not result.get("id") or payload.get("success") is False):
             errors = (data or {}).get("errors") or []
-            # An error resolving a nested field can follow a committed write.
+            # A resolver can fail after committing, even at the mutation root.
             refused = payload.get("success") is False or bool(errors)
             for error in errors:
-                message = str(error).lower()
-                if len(error.get("path") or []) > 1 or any(
-                    term in message for term in ("duplicate", "already exists", "unique", "conflict")
-                ):
+                if len(error.get("path") or []) > 1 or error.get("message") != "Try again":
                     refused = False
             return {"id": "", "errors": errors, "refused": refused}
         return {
@@ -109,23 +107,26 @@ class LinearClient:
         }
 
     async def lookup_issue(self, issue_id: str) -> dict | None:
-        """Only an explicit null issue without errors confirms absence."""
+        """Only an error-free empty collection confirms absence."""
         import httpx
 
         query = """
-        query LookupIssue($id: String!) {
-            issue(id: $id) {
-                id
-                title
-                team { id }
-                parent { id }
+        query LookupIssue($filter: IssueFilter!) {
+            issues(filter: $filter, includeArchived: true) {
+                nodes {
+                    id
+                    title
+                    team { id }
+                    parent { id }
+                }
             }
         }
         """
+        variables = {"filter": {"id": {"eq": issue_id}}}
         async with httpx.AsyncClient() as client:
             resp = await client.post(
                 self._base_url,
-                json={"query": query, "variables": {"id": issue_id}},
+                json={"query": query, "variables": variables},
                 headers={
                     "Authorization": self._api_key,
                     "Content-Type": "application/json",
@@ -134,7 +135,12 @@ class LinearClient:
             data = resp.json()
         if data.get("errors"):
             raise ValueError("Linear issue lookup failed")
-        return data["data"]["issue"]
+        nodes = data["data"]["issues"]["nodes"]
+        if nodes == []:
+            return None
+        if not isinstance(nodes, list) or len(nodes) != 1 or not isinstance(nodes[0], dict):
+            raise ValueError("Invalid Linear issue lookup")
+        return nodes[0]
 
     async def get_issue(self, issue_id: str) -> dict:
         """Get a Linear issue by ID. Returns {id, title, description, state, comments}."""
@@ -417,9 +423,21 @@ def _issue_plan(tree_path: Path, team_id: str) -> tuple[Path, dict]:
     nodes = tree["nodes"]
     root = tree["root_id"]
     listed_by = {}
-    for node_id, node in nodes.items():
+    connected = deque([root])
+    visited = set()
+    while connected:
+        node_id = connected.popleft()
+        if node_id in visited:
+            continue
+        visited.add(node_id)
+        node = nodes.get(node_id, {})
         for child in node.get("children", []):
             listed_by.setdefault(child, node_id)
+            connected.append(child)
+        # Required ancestors may themselves list children outside the root walk.
+        parent = node.get("parent_id")
+        if node_id != root and parent in nodes:
+            connected.append(parent)
 
     plan = {}
     queue = deque([root])
@@ -453,7 +471,7 @@ def _issue_plan(tree_path: Path, team_id: str) -> tuple[Path, dict]:
     # Only task and effective issue content participate, never progress or results.
     content = json.dumps([team_id, task, plan], sort_keys=True)
     digest = hashlib.sha256(content.encode()).hexdigest()
-    return project / ".pact" / "linear" / f"{digest}.sqlite3", plan
+    return project / ".pact-linear" / f"{digest}.sqlite3", plan
 
 
 def _confirmed(db: sqlite3.Connection) -> dict[str, str]:
@@ -462,6 +480,10 @@ def _confirmed(db: sqlite3.Connection) -> dict[str, str]:
 
 def load_linear_issue_map(tree_path: Path, team_id: str) -> dict[str, str]:
     path, _ = _issue_plan(tree_path, team_id)
+    return load_linear_ledger(path)
+
+
+def load_linear_ledger(path: Path) -> dict[str, str]:
     if not path.exists():
         return {}
     with closing(sqlite3.connect(path)) as db:
@@ -477,6 +499,7 @@ async def _attempt_issue(
     parent_id: str,
     pending: bool,
     last: bool,
+    reasons: list[str],
 ) -> tuple[str, bool]:
     """Return a confirmed ID and whether another create is safe."""
     async def reconcile() -> tuple[str, bool]:
@@ -509,6 +532,16 @@ async def _attempt_issue(
         issue_id = result.get("id")
         if isinstance(issue_id, str) and issue_id.strip():
             return issue_id, False
+        for error in result.get("errors") or []:
+            # Keep a short diagnostic without headers, tokens or stack traces.
+            message = str(error.get("message") or "").partition("\n")[0]
+            message = re.split(
+                r"(?i)\b(?:authorization|bearer|api[_ -]?key|token|password|lin_api_\w+)",
+                message,
+            )[0]
+            message = "".join(c for c in message if c.isprintable()).strip()
+            if message:
+                reasons.append(message[:160])
         if result.get("refused") and not last:
             return "", True
     except Exception:
@@ -526,7 +559,20 @@ async def sync_tree_to_linear(
         return {}
 
     path, plan = _issue_plan(tree_path, team_id)
+    return await sync_linear_plan(client, path, plan, team_id)
+
+
+async def sync_linear_plan(
+    client: LinearClient, path: Path, plan: dict, team_id: str,
+) -> dict[str, str]:
+    reasons: dict[str, list[str]] = {}
     path.parent.mkdir(parents=True, exist_ok=True)
+    # GitManager stages the entire project. Reservations belong to this checkout.
+    try:
+        with (path.parent / ".gitignore").open("x") as ignore:
+            ignore.write("*\n")
+    except FileExistsError:
+        pass
     with closing(sqlite3.connect(path)) as db:
         db.execute(
             "CREATE TABLE IF NOT EXISTS issues ("
@@ -563,6 +609,7 @@ async def sync_tree_to_linear(
                 issue_id, safe = await _attempt_issue(
                     client, identity, team_id, title, description, parent_id,
                     pending=not inserted and not retry, last=retry,
+                    reasons=reasons.setdefault(key, []),
                 )
                 if not issue_id and safe and not retry:
                     retries.append(key)
@@ -579,5 +626,8 @@ async def sync_tree_to_linear(
 
         confirmed = _confirmed(db)
         for key in plan.keys() - confirmed.keys():
-            logger.warning("Unresolved Linear issue for component %r", key)
+            detail = ", ".join(dict.fromkeys(reasons.get(key, [])))
+            logger.warning(
+                "Unresolved Linear issue for component %r%s", key, f": {detail}" if detail else "",
+            )
         return confirmed

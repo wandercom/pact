@@ -87,6 +87,7 @@ class EventBus:
 
         # Issue map for Linear: component_id -> linear_issue_id
         self._linear_issue_map: dict[str, str] = {}
+        self._linear_ledger: Path | None = None
 
     def _linear_tree_path(self) -> Path:
         from pact.project import ProjectManager
@@ -97,15 +98,22 @@ class EventBus:
         return self._project_dir / ".pact" / "decomposition" / "tree.json"
 
     def _linear_issue_id(self, component_id: str) -> str:
-        from pact.human.linear import load_linear_issue_map
+        from pact.human.linear import load_linear_issue_map, load_linear_ledger
 
         if not self.linear.configured:
             return ""
         if self._linear_team_id:
-            path = self._linear_tree_path()
-            self._linear_issue_map = (
-                load_linear_issue_map(path, self._linear_team_id) if path.exists() else {}
-            )
+            try:
+                if self._linear_ledger is not None:
+                    self._linear_issue_map = load_linear_ledger(self._linear_ledger)
+                else:
+                    path = self._linear_tree_path()
+                    self._linear_issue_map = (
+                        load_linear_issue_map(path, self._linear_team_id) if path.exists() else {}
+                    )
+            except Exception:
+                logger.warning("Could not load Linear mapping for component %r", component_id)
+                return ""
         return self._linear_issue_map.get(component_id, "")
 
     async def emit(self, event: PactEvent) -> None:
@@ -151,12 +159,21 @@ class EventBus:
 
         # Linear: sync tree after decomposition
         if self.linear.configured and event.detail == "decompose" and self._linear_team_id:
-            from pact.human.linear import sync_tree_to_linear
-            tree_path = self._linear_tree_path()
-            if tree_path.exists():
-                self._linear_issue_map = await sync_tree_to_linear(
-                    self.linear, tree_path, self._linear_team_id,
-                )
+            from pact.human.linear import _issue_plan, sync_linear_plan
+
+            self._linear_issue_map = {}
+            self._linear_ledger = None
+            try:
+                tree_path = self._linear_tree_path()
+                if tree_path.exists():
+                    # Bind this run to the same snapshot used for creation.
+                    path, plan = _issue_plan(tree_path, self._linear_team_id)
+                    self._linear_ledger = path
+                    self._linear_issue_map = await sync_linear_plan(
+                        self.linear, path, plan, self._linear_team_id,
+                    )
+            except Exception:
+                logger.warning("Could not sync Linear decomposition")
 
         # Git: commit decomposition artifacts
         if self._git_auto_commit and self.git._repo_path:
