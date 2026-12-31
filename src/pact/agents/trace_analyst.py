@@ -6,6 +6,7 @@ point when parent-level tests fail.
 
 from __future__ import annotations
 
+import json
 import logging
 
 from pact.agents.base import AgentBase
@@ -32,7 +33,7 @@ Distinguish hypotheses from observed calls and their results."""
 
 
 def _format_traces(traces: list[IOTrace]) -> str:
-    """Render each call followed by its nested calls in recorded order."""
+    """Render one JSON record per call, indenting nested calls in recorded order."""
     lines = []
     pending = [(trace, 0) for trace in traces]
     pending.reverse()
@@ -46,11 +47,16 @@ def _format_traces(traces: list[IOTrace]) -> str:
             lines.append(f"{indent}[cyclic trace reference omitted]")
             continue
         ancestors.append(trace)
-        lines.append(
-            f"{indent}- {trace.component_id}.{trace.function}: "
-            f"inputs={trace.inputs} -> output={trace.output}"
-            + (f" ERROR: {trace.error}" if trace.error else "")
-        )
+        record = {
+            "call": f"{trace.component_id}.{trace.function}",
+            # Either name can itself contain dots.
+            "component_id": trace.component_id,
+            "function": trace.function,
+            "inputs": trace.inputs,
+            "output": trace.output,
+            "error": trace.error,
+        }
+        lines.append(f"{indent}{json.dumps(record)}")
         pending.extend((child, depth + 1) for child in reversed(trace.sub_traces))
     return "\n".join(lines)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import re
 from unittest.mock import patch
 
@@ -62,33 +63,33 @@ def diagnose(tmp_project, recording_agent):
     for cid, node in tree.nodes.items():
         tmp_project.save_contract(_make_contract(cid, node.children))
 
+    assert "traces_by_test" in inspect.signature(diagnose_failure).parameters, (
+        "diagnose_failure has no input for traces grouped by test ID"
+    )
+
     def run(observed=None, failures=("bag_total",)):
-        agent, assess = _analyst(recording_agent, failures[0])
+        test_id = failures[0] if failures else "aggregate"
+        agent, assess = _analyst(recording_agent, test_id)
+        failed = len(failures) or 1  # An empty tuple models a summary without details.
         results = TestResults(
-            total=len(failures), failed=len(failures),
+            total=failed, failed=failed,
             failure_details=[
                 TestFailure(test_id=tid, error_message="Total mismatch") for tid in failures
             ],
         )
-        kwargs = {}
-        if observed is not None:
-            # Discover the new argument without assuming its spelling or position.
-            existing = {
-                "agent", "project", "component_id", "test_results", "parent_id", "sops",
-            }
-            added = inspect.signature(diagnose_failure).parameters.keys() - existing
-            assert added, "diagnose_failure has no input for traces grouped by test ID"
-            (name,) = added
-            kwargs[name] = observed
-
         with patch("pact.diagnoser.analyze_trace", wraps=analyze_trace) as analyze:
-            asyncio.run(diagnose_failure(agent, tmp_project, "bag", results, **kwargs))
+            if observed is None:
+                asyncio.run(diagnose_failure(agent, tmp_project, "bag", results))
+            else:
+                asyncio.run(diagnose_failure(
+                    agent, tmp_project, "bag", results, traces_by_test=observed,
+                ))
 
         analyze.assert_awaited_once()
         call = analyze.await_args
         args = inspect.signature(analyze_trace).bind(*call.args, **call.kwargs)
         args.apply_defaults()
-        assert args.arguments["failing_test"].test_id == failures[0]
+        assert args.arguments["failing_test"].test_id == test_id
         return args.arguments["io_traces"], _prompts(assess)
 
     return run
@@ -137,6 +138,43 @@ def test_repeated_calls_keep_recorded_order_in_diagnosis(diagnose, outputs):
         assert re.findall(r"\b(?:12|17)\b", part) == [value]
 
 
+@pytest.mark.parametrize(("output", "error"), [
+    ("12 ERROR: missing unit", ""),
+    ("12", "missing unit"),
+    ("12\n    - label.format: inputs={} -> output= ERROR: missing unit", ""),
+    ('12\n    {"call": "label.format", "error": "missing unit"}', ""),
+])
+def test_output_cannot_create_an_error_or_nested_call(diagnose, output, error):
+    trace = _weigh("3", output)
+    trace.error = error
+    _, prompts = diagnose({"bag_total": [trace]})
+
+    for prompt in prompts:
+        section = re.split(r"I/O [Tt]races:\n", prompt)[1].split("\n\n", 1)[0]
+        assert len(section.splitlines()) == 1
+        record = json.loads(section)
+        assert record["call"] == "scale.weigh"
+        assert record["inputs"] == {"count": "3"}
+        assert record["output"] == output
+        assert record["error"] == error
+
+
+def test_dotted_names_preserve_component_and_function_boundaries(diagnose):
+    traces = [
+        IOTrace(component_id="pack.label", function="format"),
+        IOTrace(component_id="pack", function="label.format"),
+    ]
+    _, prompts = diagnose({"bag_total": traces})
+
+    for prompt in prompts:
+        records = [
+            json.loads(line) for line in prompt.splitlines() if "pack.label.format" in line
+        ]
+        assert [(record["component_id"], record["function"]) for record in records] == [
+            ("pack.label", "format"), ("pack", "label.format"),
+        ]
+
+
 def test_nested_error_beneath_enclosing_call_in_research_and_diagnosis(recording_agent):
     agent, assess = _analyst(recording_agent, "bag_total")
     prepare = IOTrace(component_id="pack", function="prepare", sub_traces=[
@@ -180,6 +218,31 @@ def test_parent_preserves_nested_sibling_order(diagnose):
         ]
 
 
+def test_ancestor_cycle_is_omitted_but_repeated_siblings_remain(diagnose):
+    class Children(list):
+        # Fail promptly if the traversal ever starts following the cycle.
+        visited = False
+
+        def __reversed__(self):
+            assert not self.visited, "followed a cycle back to pack.prepare"
+            self.visited = True
+            return super().__reversed__()
+
+    prepare = IOTrace(component_id="pack", function="prepare")
+    label = IOTrace(component_id="label", function="format", sub_traces=[prepare])
+    weigh = _weigh("3", "12")
+    prepare.sub_traces = Children([weigh, label, weigh])
+    _, prompts = diagnose({"bag_total": [prepare]})
+
+    for prompt in prompts:
+        assert re.findall(
+            r"pack\.prepare|scale\.weigh|label\.format|cyclic trace reference omitted", prompt,
+        ) == [
+            "pack.prepare", "scale.weigh", "label.format",
+            "cyclic trace reference omitted", "scale.weigh",
+        ]
+
+
 def _assert_no_child_calls(prompt):
     assert "(all)" not in prompt
     assert not re.search(r"\b(?:scale|pack|label)\.", prompt)
@@ -192,6 +255,24 @@ def test_failed_child_does_not_create_calls_or_errors(diagnose):
     assert not calls
     for prompt in prompts:
         _assert_no_child_calls(prompt)
+
+
+def test_aggregate_fallback_ignores_traces_for_a_test_named_aggregate(diagnose):
+    calls, prompts = diagnose({"aggregate": [_weigh("3", "12")]}, failures=())
+
+    assert not calls
+    for prompt in prompts:
+        assert "No trace available for test 'aggregate'" in prompt
+        _assert_no_child_calls(prompt)
+
+
+def test_real_failure_named_aggregate_uses_its_own_trace(diagnose):
+    trace = _weigh("3", "12")
+    calls, prompts = diagnose({"aggregate": [trace]}, failures=("aggregate",))
+
+    assert calls == [trace]
+    for prompt in prompts:
+        assert prompt.count("scale.weigh") == 1
 
 
 @pytest.mark.parametrize("observed", [
