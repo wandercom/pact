@@ -137,7 +137,7 @@ async def check_artifacts_for_drift(
         # Concatenate source files (typically 1-2 files per component)
         source_parts = []
         for src_file in sorted(src_dir.iterdir()):
-            if src_file.is_file() and src_file.suffix in (".py", ".ts", ".js"):
+            if src_file.is_file() and src_file.suffix in (".py", ".ts", ".js", ".rs"):
                 try:
                     source_parts.append(src_file.read_text())
                 except Exception:
