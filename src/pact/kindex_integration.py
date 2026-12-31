@@ -188,9 +188,9 @@ def publish_contract(component_id: str, interface_json: str, tags: list[str] | N
 
 
 def publish_decomposition(tree_json: str, tags: list[str] | None = None) -> int:
-    """Parse a decomposition tree and publish components as nodes.
+    """Publish components from a saved node table or a nested tree.
 
-    Returns number of nodes created.
+    Returns the number of writes that returned a node ID.
     """
     if not is_available() or not tree_json.strip():
         return 0
@@ -202,19 +202,38 @@ def publish_decomposition(tree_json: str, tags: list[str] | None = None) -> int:
             return 0
         count = 0
 
-        def _walk(node: dict, depth: int = 0) -> None:
+        def _publish(component_id: str, node: dict) -> None:
             nonlocal count
-            name = node.get("id") or node.get("name", "?")
-            desc = node.get("description", "")
-            publish_node(
-                title=f"Component: {name}",
-                content=desc,
+            node_id = publish_node(
+                title=f"Component: {component_id}",
+                content=node.get("description", ""),
                 node_type="concept",
-                tags=list(tags or []) + [name],
+                tags=list(tags or []) + [component_id],
             )
-            count += 1
-            for child in node.get("children", []):
-                _walk(child, depth + 1)
+            if node_id:
+                count += 1
+
+        nodes = data.get("nodes")
+        if "root_id" in data and isinstance(nodes, dict):
+            # Child references are table keys, which can differ from component IDs.
+            seen: set[str] = set()
+            for node in nodes.values():
+                if not isinstance(node, dict):
+                    continue
+                component_id = node.get("component_id")
+                if not isinstance(component_id, str) or component_id in seen:
+                    continue
+                seen.add(component_id)
+                _publish(component_id, node)
+            return count
+
+        def _walk(node: dict) -> None:
+            _publish(node.get("id") or node.get("name", "?"), node)
+            children = node.get("children")
+            if isinstance(children, list):
+                for child in children:
+                    if isinstance(child, dict):
+                        _walk(child)
 
         _walk(data)
         return count
