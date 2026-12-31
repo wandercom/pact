@@ -38,10 +38,18 @@ class SlackNotifier:
         return bool(self._bot_token)
 
     async def notify(self, message: str, channel: str = "") -> bool:
-        """Post a message to Slack via webhook. Returns success."""
+        """Post via webhook if configured, otherwise use the Slack bot."""
         if not self.configured:
             logger.debug("Slack not configured — skipping notification")
             return False
+
+        if not self._webhook_url:
+            target_channel = channel or self._channel
+            if not target_channel:
+                logger.debug("Slack channel not configured — skipping notification")
+                return False
+            result = await self.post_message(target_channel, message)
+            return result.get("ok") is True
 
         try:
             import httpx
@@ -131,15 +139,14 @@ class SlackNotifier:
                     },
                 )
                 data = resp.json()
+            return {
+                "ok": data.get("ok", False),
+                "ts": data.get("ts", ""),
+                "channel": data.get("channel", ""),
+            }
         except Exception as e:
             logger.warning("Slack post_message failed: %s", e)
             return {"ok": False, "ts": "", "channel": ""}
-
-        return {
-            "ok": data.get("ok", False),
-            "ts": data.get("ts", ""),
-            "channel": data.get("channel", ""),
-        }
 
     async def get_thread_replies(
         self,
