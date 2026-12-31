@@ -499,6 +499,75 @@ def test_claim_reaches_packaged_argument_parser_as_a_literal(tmp_path, capsys):
     assert Path(result["artifact"]).read_text(encoding="utf-8").strip() == "Checked"
 
 
+@pytest.mark.parametrize("claim, fixed", [
+    ("Ready", []),
+    ("--help", []),
+    ("  Check 'this' twice\nplease  ", []),
+    ("--help", ["-m", "pact.vendor.simulacrum"]),
+])
+def test_configured_simulacrum_receives_claim_immediately_after_quiet(tmp_path, claim, fixed):
+    # A positional wrapper can successfully review the wrong text if argv shifts.
+    position = len(fixed) + 2
+    script = f"import sys\nsys.stdout.buffer.write(sys.argv[{position}].encode('utf-8'))"
+    command = [sys.executable, "-B", "-c", script, *fixed]
+    with patch.dict("os.environ", {"PACT_SIMULACRUM_CMD": shlex.join(command)}, clear=True):
+        report = run_reviews(tmp_path, claim=claim, output_dir=tmp_path, run_advocate=False)
+    assert report["ok"] is True
+    result = _check(report, "simulacrum", "completed", 0)
+    assert Path(result["artifact"]).read_text(encoding="utf-8") == claim
+    assert result["command"] == [*command, "--quiet", claim]
+    assert _saved(tmp_path) == report
+
+
+@pytest.mark.parametrize("wrapper", ["review-wrapper", "python-wrapper"])
+def test_wrapper_can_take_the_packaged_module_as_a_fixed_argument(tmp_path, wrapper):
+    prefix = [wrapper, "-m", "pact.vendor.simulacrum"]
+
+    def positional(command, **kwargs):
+        assert command[:4] == [*prefix, "--quiet"]
+        return subprocess.CompletedProcess(command, 0, command[4], "")
+
+    settings = {"PACT_SIMULACRUM_CMD": shlex.join(prefix)}
+    with patch.dict("os.environ", settings, clear=True), \
+         patch("pact.review.subprocess.run", side_effect=positional):
+        report = run_reviews(tmp_path, claim="--help", output_dir=tmp_path, run_advocate=False)
+    assert report["ok"] is True
+    result = _check(report, "simulacrum", "completed", 0)
+    assert Path(result["artifact"]).read_text(encoding="utf-8") == "--help"
+    assert _saved(tmp_path) == report
+
+
+@pytest.mark.parametrize("prefix", [
+    ["pact-sim"],
+    [sys.executable, "-m", "pact.vendor.simulacrum"],
+    [sys.executable, "-B", "-m", "pact.vendor.simulacrum"],
+    [sys.executable, "-Bm", "pact.vendor.simulacrum"],
+    [sys.executable, "-mpact.vendor.simulacrum"],
+    [sys.executable, "-m", "pact.vendor.simulacrum.__main__"],
+    [sys.executable, "-m", "pact.vendor.simulacrum.runtime"],
+])
+def test_configured_packaged_entry_points_still_parse_literal_claims(tmp_path, prefix):
+    from pact.vendor.simulacrum import runtime
+
+    def packaged(command, **kwargs):
+        assert command[:len(prefix)] == prefix
+        stdout = io.StringIO()
+        argv = ["pact-sim", *command[len(prefix):]]
+        with patch.object(sys, "argv", argv), patch.object(sys, "stdout", stdout):
+            runtime.main()
+        return subprocess.CompletedProcess(command, 0, stdout.getvalue(), "")
+
+    settings = {"PACT_SIMULACRUM_CMD": shlex.join(prefix)}
+    with patch.dict("os.environ", settings, clear=True), \
+         patch("pact.review.subprocess.run", side_effect=packaged), \
+         patch.object(runtime, "call_simulacrum", return_value={"text": "Checked"}) as answer:
+        report = run_reviews(tmp_path, claim="--help", output_dir=tmp_path, run_advocate=False)
+    answer.assert_called_once()
+    assert answer.call_args.args[0] == "--help"
+    assert report["ok"] is True
+    assert _saved(tmp_path) == report
+
+
 def test_retry_cannot_reuse_previous_clean_report(tmp_path):
     with _publications(tmp_path) as published:
         first = _run(tmp_path, advocate=(0, _CLEAN, ""), simulacrum=(23, "", "Cannot check"))
@@ -609,6 +678,30 @@ def test_invalid_advocate_evidence_is_a_reported_failure(tmp_path, payload):
     _rejected(tmp_path, payload)
 
 
+@pytest.mark.parametrize("ok", [False, None, 0, 1, "false", "true", [], {}])
+def test_persona_status_must_be_true_when_supplied(tmp_path, ok):
+    persona = {"persona": "sage", "ok": ok, "findings": []}
+    report = _rejected(tmp_path, json.dumps({"persona_reports": [persona]}))
+    if ok is False:
+        assert "sage" in report["advocate"]["message"]
+    else:
+        assert "ok" in report["advocate"]["message"]
+
+
+@pytest.mark.parametrize("summary", [
+    "Error, retry, and timeout paths look sound",
+    "Error handling looks sound",
+    "Error? No, the input is valid.",
+    "Error\u00a0handling looks sound",
+])
+def test_prose_beginning_with_error_is_not_a_failure(tmp_path, summary):
+    persona = {"summary": summary, "findings": []}
+    payload = json.dumps({"persona_reports": [persona]})
+    report = _atomic_run(tmp_path, advocate=(0, payload, ""))
+    assert report["ok"] is True
+    _check(report, "advocate", "passed", 0)
+
+
 @pytest.mark.parametrize("summary", [
     "Error", "Error: Cannot read input", "  eRrOr : Cannot read input  ",
     "Error\nCannot read input", "ERROR\r\nCannot read input",
@@ -643,6 +736,29 @@ def test_blockers_are_recognized_at_either_level(tmp_path, severity, nested):
     payload = {"persona_reports": [findings]} if nested else findings
     report = _rejected(tmp_path, json.dumps(payload))
     _check_titles(report, "Missing validation")
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["top-level", "persona"])
+def test_unknown_severity_cannot_approve(tmp_path, nested):
+    section = {"findings": [{"severity": "critcal", "title": "Missing validation"}]}
+    payload = {"persona_reports": [section]} if nested else section
+    report = _rejected(tmp_path, json.dumps(payload))
+    assert "severity" in report["advocate"]["message"]
+    _check_titles(report, "Missing validation")
+
+
+def test_valid_nonblocking_severities_and_successful_persona(tmp_path):
+    findings = [
+        {"severity": " MeDium ", "title": "First"},
+        {"severity": "low", "title": "Second"},
+        {"severity": "\tINFO\n", "title": "Third"},
+    ]
+    persona = {"ok": True, "error": None, "findings": findings}
+    payload = json.dumps({"persona_reports": [persona]})
+    report = _atomic_run(tmp_path, advocate=(0, payload, ""))
+    assert report["ok"] is True
+    _check(report, "advocate", "passed", 0)
+    _check_titles(report, "First", "Second", "Third")
 
 
 @pytest.mark.parametrize("limit", [4300, 0], ids=["limited", "unlimited"])

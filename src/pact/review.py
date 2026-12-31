@@ -27,12 +27,50 @@ from typing import Any
 from uuid import uuid4
 
 
+_SIMULACRUM_MODULE = "pact.vendor.simulacrum"
+
+
 def find_simulacrum_command() -> list[str]:
     """Return the explicit override or Pact's packaged Simulacrum runtime."""
     configured = os.environ.get("PACT_SIMULACRUM_CMD", "").strip()
     if configured:
         return shlex.split(configured)
-    return [sys.executable, "-m", "pact.vendor.simulacrum"]
+    return [sys.executable, "-m", _SIMULACRUM_MODULE]
+
+
+def _uses_packaged_parser(command: list[str]) -> bool:
+    """Recognize Pact's console script and Python module entry points."""
+    executable = Path(command[0]).name.removesuffix(".exe")
+    if executable == "pact-sim":
+        return True
+    if command[0] != sys.executable and not re.fullmatch(
+        r"(?:pythonw?|pypy|py)(?:\d+(?:\.\d+)?[dt]?)?", executable,
+    ):
+        return False
+
+    # Only inspect interpreter options. A script, -c, or another -m can be
+    # a wrapper that takes the module name as one of its own arguments.
+    args = iter(command[1:])
+    for arg in args:
+        if not arg.startswith("-") or arg in {"-", "--"}:
+            break
+        if arg == "--check-hash-based-pycs":
+            next(args, None)
+            continue
+        # The first option taking a value ends a group, e.g. -Bm or -mpkg.
+        option = re.search(r"[cmWX]", arg)
+        if not option:
+            continue
+        if option[0] == "c":
+            break
+        value = arg[option.end():] or next(args, "")
+        if option[0] == "m":
+            return value in {
+                _SIMULACRUM_MODULE,
+                f"{_SIMULACRUM_MODULE}.__main__",
+                f"{_SIMULACRUM_MODULE}.runtime",
+            }
+    return False
 
 
 def _result(
@@ -173,10 +211,11 @@ def _reject_constant(token: str) -> None:
 
 def _error_summary(summary: str) -> bool:
     """Recognize an Error heading or label without rejecting ordinary prose."""
-    # A line break or tab separates a label from the diagnostic. Spaces alone
-    # can start ordinary prose such as "Error handling looks sound".
-    marker = r"\s*error *(?:$|:|[^\S ]|[^\w\s](?=\s|$))"
-    return re.match(marker, summary, re.IGNORECASE) is not None
+    lines = summary.lstrip().splitlines()
+    if not lines:
+        return False
+    label = lines[0].partition(":")[0].partition("\t")[0]
+    return label.rstrip().lower() == "error"
 
 
 def _advocate_report(raw: bytes) -> tuple[list[str], str]:
@@ -211,10 +250,13 @@ def _advocate_report(raw: bytes) -> tuple[list[str], str]:
         persona = section.get("persona", "")
         summary = section.get("summary", "")
         error = section.get("error")
+        ok = section.get("ok", True)
         if not isinstance(persona, str) or not isinstance(summary, str):
             problems.append(f"{label} persona and summary must be strings")
-        elif error or _error_summary(summary):
+        elif error or ok is False or _error_summary(summary):
             failures.append(persona.strip() or label)
+        elif not isinstance(ok, bool):
+            problems.append(f"{label} ok must be a boolean")
         elif error is not None and not isinstance(error, (str, bool)):
             problems.append(f"{label} has an invalid error field")
 
@@ -234,11 +276,14 @@ def _advocate_report(raw: bytes) -> tuple[list[str], str]:
                 problems.append(f"{field} needs a nonempty title")
                 title = "untitled finding"
             titles.append(title)
-            severity = finding.get("severity")
-            if not isinstance(severity, str) or not severity.strip():
+            raw_severity = finding.get("severity")
+            severity = raw_severity.strip().lower() if isinstance(raw_severity, str) else ""
+            if not severity:
                 problems.append(f"{field} needs a nonempty severity")
-            elif severity.strip().lower() in {"critical", "high"}:
+            elif severity in {"critical", "high"}:
                 blocking.append(title)
+            elif severity not in {"medium", "low", "info"}:
+                problems.append(f"{field} has an unknown severity")
 
     if failures:
         return titles, "Advocate reported an error in " + ", ".join(failures)
@@ -438,9 +483,15 @@ def run_reviews(
                 ),
             )
         else:
+            command = [*simulacrum, "--quiet"]
+            # Only the packaged parser needs an option terminator. Positional
+            # wrappers expect the claim immediately after --quiet.
+            if claim.startswith("-") and _uses_packaged_parser(simulacrum):
+                command.append("--")
+            command.append(claim)
             report["simulacrum"] = _run(
                 "Simulacrum",
-                [*simulacrum, "--quiet", "--", claim],
+                command,
                 cwd=cwd,
                 files=files,
                 artifact=files.private / "s",
