@@ -12,9 +12,14 @@ Storage: .pact/baselines/{component_id}.json
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
+import os
+import stat
+import tempfile
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -77,30 +82,191 @@ def _hash_directory(
     return hasher.hexdigest()
 
 
+def _resolve(name: str, known: set[str]) -> str | None:
+    """Match normalized paths first, then only unique contract aliases."""
+    key = os.path.normpath(name)
+    if key in known:
+        return key
+    lower = key.lower()
+    matches = [cid for cid in known if cid.lower() == lower]
+    if not matches:
+        words = sorted(lower.split("_"))
+        matches = [cid for cid in known if sorted(cid.lower().split("_")) == words]
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous component {name!r} matches {sorted(matches)}")
+    return matches[0] if matches else None
+
+
+def _component_paths(project_dir: Path, requested: str | None = None) -> dict[str, Path]:
+    """Pair live directories and saved records without merging distinct IDs."""
+    root = project_dir / ".pact" / "baselines"
+    contracts = project_dir / "contracts"
+    saved = {
+        str(p.relative_to(root).with_suffix(""))
+        for pattern in ("*.json", "*.failed")
+        for p in root.rglob(pattern)
+    }
+    live = {d.name for d in contracts.glob("*") if d.is_dir()}
+    # A directory containing nested components can be just a namespace.
+    nested = {
+        str(p.parent.relative_to(contracts))
+        for p in contracts.glob("*/*/**/interface.json")
+    }
+    for cid in saved | nested:
+        if "/" in cid:
+            parent = cid.split("/", 1)[0]
+            if parent not in saved and not (contracts / parent / "interface.json").exists():
+                live.discard(parent)
+            if (contracts / cid).is_dir():
+                live.add(cid)
+    # A removed contract can still have a distinct implementation. Only
+    # consider source directories for known components, not unrelated code.
+    sources = {d.name for d in (project_dir / "src").glob("*") if d.is_dir()}
+    live.update(sources & saved)
+    if requested is not None and requested in sources:
+        live.add(requested)
+    # Separate suites distinguish components even without source or contracts.
+    # A case-only rename can leave a single suite under the old spelling.
+    suites = {d.name for d in (project_dir / "tests").glob("*") if d.is_dir()}
+    candidates = saved & suites
+    if requested is not None and requested in suites:
+        candidates.add(requested)
+    live.update({cid for cid in candidates - live if _resolve(cid, live) in suites})
+    # A first failure can finish linking the old name after a renamed
+    # success is already visible. Ignore only superseded failures, never
+    # unlink a file that another writer could have replaced with a pass.
+    for cid in saved - live:
+        match = _resolve(cid, live)
+        if match in saved:
+            current = _read_baseline(root / f"{match}.json")
+            old = root / f"{cid}.json"
+            previous = _read_baseline(old)
+            if current and current.test_passed and (
+                not old.exists() or (previous and not previous.test_passed)
+            ):
+                saved.remove(cid)
+
+    paths = {cid: root / f"{cid}.json" for cid in live}
+    for cid in saved:
+        match = _resolve(cid, live)
+        # Require a one-to-one match in both directions for a rename.
+        if match is None or _resolve(match, saved) != cid:
+            match = cid
+        paths[match] = root / f"{cid}.json"
+    return paths
+
+
+def _baseline_target(component_id: str, project_dir: Path) -> tuple[str, Path]:
+    key = os.path.normpath(component_id)
+    paths = _component_paths(project_dir, key)
+    match = _resolve(key, set(paths))
+    path = project_dir / ".pact" / "baselines" / f"{key}.json"
+    if match is None:
+        return component_id, path
+    if match != key:
+        return match, paths[match]
+    return component_id, paths[match]
+
+
+@contextmanager
+def _locked_snapshot(path: Path):
+    """Serialize replacement and retirement of an existing snapshot inode."""
+    while True:
+        try:
+            handle = path.open("rb")
+        except FileNotFoundError:
+            yield None
+            return
+        with handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            info = os.fstat(handle.fileno())
+            try:
+                current = path.stat()
+            except FileNotFoundError:
+                continue
+            if os.path.samestat(info, current):
+                yield info
+                return
+
+
 def capture_baseline(component_id: str, project_dir: Path, test_passed: bool = True) -> ArtifactBaseline:
     """Capture and save current hashes for a component's artifacts.
     
     Saves to .pact/baselines/{component_id}.json
     """
+    component_id, path = _baseline_target(component_id, project_dir)
     baseline = ArtifactBaseline.from_component(component_id, project_dir)
     baseline.test_passed = test_passed
-    
-    baselines_dir = project_dir / ".pact" / "baselines"
-    baselines_dir.mkdir(parents=True, exist_ok=True)
-    
-    path = baselines_dir / f"{component_id}.json"
-    path.write_text(baseline.model_dump_json(indent=2))
-    
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not test_passed and path.exists():
+        return baseline
+
+    # Stage on the same filesystem so readers only see complete records.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+        pending = Path(temp.name)
+    try:
+        pending.write_text(baseline.model_dump_json(indent=2), encoding="utf-8")
+        if test_passed:
+            root = project_dir / ".pact" / "baselines"
+            target = root / f"{os.path.normpath(component_id)}.json"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with ExitStack() as stack:
+                # Pin the old inode without locking it during publication.
+                # Another writer can reuse the name, but not the inode.
+                previous = None
+                if path != target:
+                    try:
+                        handle = stack.enter_context(path.open("rb"))
+                        previous = os.fstat(handle.fileno())
+                    except FileNotFoundError:
+                        pass
+                try:
+                    with _locked_snapshot(target) as existing:
+                        mode_source = existing or previous
+                        if mode_source is not None:
+                            pending.chmod(stat.S_IMODE(mode_source.st_mode))
+                        os.replace(pending, target)
+                finally:
+                    # Replace can complete just before an interruption.
+                    if previous is not None and not pending.exists():
+                        with _locked_snapshot(path) as current:
+                            if current is not None and os.path.samestat(previous, current):
+                                path.unlink()
+            path.with_suffix(".failed").unlink(missing_ok=True)
+            if path != target:
+                target.with_suffix(".failed").unlink(missing_ok=True)
+        else:
+            # A concurrent success must win even after the existence check.
+            try:
+                os.link(pending, path)
+            except FileExistsError:
+                pass
+            except (OSError, NotImplementedError):
+                # Filesystems without hard links need only a discovery marker.
+                if not path.exists():
+                    path.with_suffix(".failed").touch()
+    finally:
+        pending.unlink(missing_ok=True)
     return baseline
 
 
 def load_baseline(component_id: str, project_dir: Path) -> ArtifactBaseline | None:
     """Load a saved baseline. Returns None if not found."""
-    path = project_dir / ".pact" / "baselines" / f"{component_id}.json"
+    _, path = _baseline_target(component_id, project_dir)
+    return _read_baseline(path)
+
+
+def _read_baseline(path: Path) -> ArtifactBaseline | None:
     if not path.exists():
         return None
     try:
-        return ArtifactBaseline.model_validate_json(path.read_text())
+        try:
+            data = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            # Older versions wrote snapshots using the platform encoding.
+            data = path.read_text()
+        return ArtifactBaseline.model_validate_json(data)
     except Exception:
         return None
 
@@ -247,34 +413,33 @@ def detect_changed_components(project_dir: Path) -> list[str]:
 
     Components with no saved baseline are always included (first run).
     """
-    baselines_dir = project_dir / ".pact" / "baselines"
-    if not baselines_dir.exists():
-        # No baselines yet — return all components from contracts/
-        contracts_dir = project_dir / "contracts"
-        if contracts_dir.exists():
-            return sorted(
-                d.name for d in contracts_dir.iterdir() if d.is_dir()
-            )
-        return []
-
+    required = {"contract_hash", "test_hash", "impl_hash"}
+    root = project_dir / ".pact" / "baselines"
     changed = []
-    # Check all components that have baselines
-    for baseline_path in baselines_dir.glob("*.json"):
-        try:
-            baseline = ArtifactBaseline.model_validate_json(baseline_path.read_text())
-        except Exception:
+    for cid, path in _component_paths(project_dir).items():
+        baseline = _read_baseline(path)
+        if baseline is None:
+            changed.append(cid)
             continue
-        drifts = detect_drift(baseline, project_dir)
-        if drifts:
-            changed.append(baseline.component_id)
 
-    # Also include components WITHOUT baselines (new or never verified)
-    contracts_dir = project_dir / "contracts"
-    if contracts_dir.exists():
-        for d in contracts_dir.iterdir():
-            if d.is_dir() and d.name not in changed:
-                if not (baselines_dir / f"{d.name}.json").exists():
-                    changed.append(d.name)
+        # Keep saved relative spellings, but use the live ID after a rename.
+        if os.path.normpath(baseline.component_id) == cid:
+            cid = baseline.component_id
+        if (
+            not baseline.test_passed
+            or not required.issubset(baseline.model_fields_set)
+            or _resolve(baseline.component_id, {str(path.relative_to(root).with_suffix(""))}) is None
+        ):
+            changed.append(cid)
+            continue
+
+        current = ArtifactBaseline.from_component(cid, project_dir)
+        if (
+            current.contract_hash != baseline.contract_hash
+            or current.test_hash != baseline.test_hash
+            or current.impl_hash != baseline.impl_hash
+        ):
+            changed.append(cid)
 
     return sorted(changed)
 
@@ -297,25 +462,31 @@ def select_affected_tests(
     Returns:
         Sorted list of component IDs whose tests should be run.
     """
-    changed_set = set(changed_components)
-    affected: set[str] = set(changed_set)
+    # Use path keys internally so cycles cannot reintroduce a relative alias.
+    names = {os.path.normpath(cid): cid for cid in dependency_graph}
+    names.update({os.path.normpath(cid): cid for cid in changed_components})
+    known = set(names)
+    changed_set = {os.path.normpath(cid) for cid in changed_components}
+    affected = set(changed_set)
 
-    # Build reverse dependency map: who depends on me?
-    reverse_deps: dict[str, list[str]] = {}
+    reverse_deps: dict[str, set[str]] = {}
     for cid, deps in dependency_graph.items():
         for dep in deps:
-            reverse_deps.setdefault(dep, []).append(cid)
+            if isinstance(dep, str):
+                key = _resolve(dep, known)
+                if key is not None:
+                    reverse_deps.setdefault(key, set()).add(os.path.normpath(cid))
 
     # BFS: for each changed component, propagate upward to dependents
     queue = list(changed_set)
     while queue:
         current = queue.pop(0)
-        for dependent in reverse_deps.get(current, []):
+        for dependent in reverse_deps.get(current, set()):
             if dependent not in affected:
                 affected.add(dependent)
                 queue.append(dependent)
 
-    return sorted(affected)
+    return sorted(names[key] for key in affected)
 
 
 def build_dependency_graph_from_contracts(
@@ -328,21 +499,27 @@ def build_dependency_graph_from_contracts(
     Returns:
         Dict mapping component_id -> list of dependency component_ids.
     """
+    # Exact dependency targets include clean components without contracts.
     graph: dict[str, list[str]] = {}
+    if contracts_dir.name == "contracts":
+        graph.update({cid: [] for cid in _component_paths(contracts_dir.parent)})
     if not contracts_dir.exists():
         return graph
 
-    for comp_dir in contracts_dir.iterdir():
-        if not comp_dir.is_dir():
-            continue
-        interface_path = comp_dir / "interface.json"
+    if contracts_dir.name != "contracts":
+        graph.update({d.name: [] for d in contracts_dir.iterdir() if d.is_dir()})
+    for cid in graph:
+        interface_path = contracts_dir / cid / "interface.json"
         if not interface_path.exists():
-            graph[comp_dir.name] = []
             continue
         try:
             data = json.loads(interface_path.read_text())
-            graph[comp_dir.name] = data.get("dependencies", [])
-        except (json.JSONDecodeError, KeyError):
-            graph[comp_dir.name] = []
+            deps = data.get("dependencies") if isinstance(data, dict) else None
+            graph[cid] = (
+                [dep for dep in deps if isinstance(dep, str)]
+                if isinstance(deps, list) else []
+            )
+        except (OSError, ValueError):
+            graph[cid] = []
 
     return graph
