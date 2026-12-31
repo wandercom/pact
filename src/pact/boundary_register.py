@@ -393,10 +393,7 @@ def _verify_record(
             return errors
         cited = lines[line_no - 1].rstrip("\r")
         if not contains_token(cited, value):
-            errors.append(
-                f"{where}: '{path}' line {line_no} does not contain {value!r} as a token "
-                f"(line reads: {cited.strip()[:160]!r})"
-            )
+            errors.append(f"{where}: '{path}' line {line_no} does not contain {value!r} as a token")
     else:
         if not contains_token(text, value):
             errors.append(f"{where}: observation '{path}' does not contain {value!r} as a token")
@@ -588,7 +585,8 @@ def _check_absent(label: str, sides: list, well_formed: list, files: _FileCache)
         forbidden = subject if role == "denies" and isinstance(subject, str) else None
         for r_index, rec in enumerate(side["records"]):
             where = f"{s_label} record[{r_index}]"
-            if role in ("presents", "denies"):
+            # Without a unique subject, check only the shape of denial records.
+            if role == "presents" or forbidden:
                 errors.extend(_verify_record(
                     rec, where=where, value=side["value"], files=files,
                     forbidden_subject=forbidden,
