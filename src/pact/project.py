@@ -75,6 +75,7 @@ from pact.config import (
     load_project_config,
     resolve_environment,
 )
+from pact.contracts import ContractMap
 from pact.schemas import (
     CertificationArtifact,
     ComponentContract,
@@ -484,9 +485,13 @@ class ProjectManager:
         either the old or the new file — never a partial write.
         """
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(text)
-        os.replace(tmp, path)
+        # Concurrent contract writers must never share a staging file.
+        tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+        try:
+            tmp.write_text(text)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     # ── Run State ──────────────────────────────────────────────────
 
@@ -713,7 +718,7 @@ class ProjectManager:
     def save_contract(self, contract: ComponentContract) -> Path:
         d = self.contract_dir(contract.component_id)
         path = d / "interface.json"
-        path.write_text(contract.model_dump_json(indent=2))
+        self._atomic_write_text(path, contract.model_dump_json(indent=2))
         from pact.interface_stub import render_stub, render_stub_ts, render_stub_js, render_stub_rust
         _stub_ext_map = {"typescript": ".ts", "javascript": ".js", "rust": ".rs"}
         _stub_fn_map = {"typescript": render_stub_ts, "javascript": render_stub_js, "rust": render_stub_rust}
@@ -730,20 +735,28 @@ class ProjectManager:
 
     def load_contract(self, component_id: str) -> ComponentContract | None:
         path = self._visible_contracts_dir / component_id / "interface.json"
-        if not path.exists():
-            return None
         try:
+            if not path.is_file():
+                return None
             return ComponentContract.model_validate_json(path.read_text())
         except Exception:
             # Corrupted (half-written) — treat as missing
             return None
 
     def load_all_contracts(self) -> dict[str, ComponentContract]:
-        contracts = {}
+        contracts = ContractMap()
+        try:
+            tree = self.load_tree() if self.tree_path.is_file() else None
+        except (OSError, ValueError):
+            # Contract directories still identify components during a tree rewrite.
+            tree = None
+        if tree is not None:
+            contracts.known_ids.update(tree.nodes)
         if not self._visible_contracts_dir.exists():
             return contracts
         for d in self._visible_contracts_dir.iterdir():
             if d.is_dir():
+                contracts.known_ids.add(d.name)
                 c = self.load_contract(d.name)
                 if c:
                     contracts[d.name] = c

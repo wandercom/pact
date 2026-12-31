@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import logging
 import re
+from collections.abc import Collection
 from pathlib import Path
 
 from pact.schemas import (
@@ -365,40 +366,71 @@ def validate_test_suite(suite: ContractTestSuite) -> list[str]:
     return errors
 
 
-def normalize_dependency_name(raw: str, known_ids: list[str]) -> str | None:
-    """Normalize a dependency name to match a known component ID.
+class ContractMap(dict[str, ComponentContract]):
+    """Readable contracts plus IDs reserved even when an interface is unavailable."""
 
-    Rules (applied in order):
-      1. Exact match -> return as-is
-      2. Case-insensitive match -> return known_id
-      3. Underscore transposition (schemas_shaping -> shaping_schemas) -> return known_id
-      4. No match -> return None
+    def __init__(self) -> None:
+        super().__init__()
+        self.known_ids: set[str] = set()
 
-    Postconditions:
-      - Result is always a member of known_ids, or None
-      - Transposition detected by sorted word equality
-    """
-    # 1. Exact match
-    if raw in known_ids:
+
+def known_component_ids(contracts: dict[str, ComponentContract]) -> set[str]:
+    """Include contracts added in memory since the project was loaded."""
+    ids = set(contracts)
+    if isinstance(contracts, ContractMap):
+        ids.update(contracts.known_ids)
+    return ids
+
+
+def normalize_dependency_name(
+    raw: str,
+    known_ids: Collection[str],
+    requester: str | None = None,
+    errors: list[str] | None = None,
+) -> str | None:
+    """Reserve exact IDs, then accept only a unique alias at the best level."""
+    if raw == requester or raw in known_ids:
         return raw
 
-    # 2. Case-insensitive match
-    raw_lower = raw.lower()
-    for kid in known_ids:
-        if kid.lower() == raw_lower:
-            logger.warning("Normalized dependency '%s' -> '%s' (case mismatch)", raw, kid)
-            return kid
+    lower = raw.lower()
+    candidates = {cid for cid in known_ids if cid != requester and cid.lower() == lower}
+    if not candidates:
+        # Keep repeated words and empty segments significant.
+        parts = sorted(lower.split("_"))
+        candidates = {
+            cid for cid in known_ids
+            if cid != requester and sorted(cid.lower().split("_")) == parts
+        }
 
-    # 3. Underscore transposition
-    raw_parts = sorted(raw_lower.split("_"))
-    for kid in known_ids:
-        kid_parts = sorted(kid.lower().split("_"))
-        if raw_parts == kid_parts and raw_lower != kid.lower():
-            logger.warning("Normalized dependency '%s' -> '%s' (word transposition)", raw, kid)
-            return kid
+    if len(candidates) > 1:
+        if errors is not None:
+            errors.append(
+                f"Contract '{requester}' has ambiguous dependency '{raw}': "
+                f"{', '.join(sorted(candidates))}"
+            )
+        return None
+    if not candidates:
+        logger.debug("Contract '%s' has external dependency '%s'", requester, raw)
+        return None
 
-    # 4. No match
-    return None
+    target = candidates.pop()
+    logger.warning("Normalized dependency '%s' -> '%s'", raw, target)
+    return target
+
+
+def resolved_dependencies(
+    cid: str,
+    contract: ComponentContract,
+    known_ids: set[str],
+    errors: list[str] | None = None,
+) -> list[str]:
+    """Distinct internal targets in declaration order, including missing contracts."""
+    targets: dict[str, None] = {}
+    for raw in dict.fromkeys(contract.dependencies):
+        target = normalize_dependency_name(raw, known_ids, cid, errors)
+        if target is not None:
+            targets[target] = None
+    return list(targets)
 
 
 def validate_all_contracts(
@@ -455,37 +487,24 @@ def validate_all_contracts(
     overlap_warnings = validate_authority_overlap(contracts)
     all_errors.extend(overlap_warnings)
 
-    # Check dependency contracts — distinguish internal vs external
-    tree_component_ids = set(tree.nodes.keys()) if tree else set()
-
+    # Resolve against identities before checking which contracts are readable.
+    known_ids = known_component_ids(contracts) | tree.nodes.keys()
+    dependencies = {}
     for cid, contract in contracts.items():
-        for dep_id in contract.dependencies:
-            # Apply name normalization before resolution
-            resolved = normalize_dependency_name(dep_id, list(contracts.keys()))
-            effective_id = resolved or dep_id
-
-            if effective_id in contracts:
-                continue  # Internal dependency with contract — OK
-
-            if effective_id in tree_component_ids:
-                # Internal (in decomposition tree) but missing contract — error
+        dependencies[cid] = resolved_dependencies(cid, contract, known_ids, all_errors)
+        for target in dependencies[cid]:
+            if target not in contracts:
+                location = "in the decomposition tree" if target in tree.nodes else "internal"
                 all_errors.append(
-                    f"Contract '{cid}' depends on '{dep_id}' which is in the "
-                    f"decomposition tree but has no contract"
-                )
-            else:
-                # External dependency (not in tree) — just log, don't error
-                logger.debug(
-                    "Contract '%s' has external dependency '%s' "
-                    "(not in decomposition tree, skipping validation)",
-                    cid, dep_id,
+                    f"Contract '{cid}' depends on '{target}' which is {location} "
+                    f"but has no contract"
                 )
 
     # Boundary register — hard errors (never assume an identifier)
     all_errors.extend(validate_boundary_register(contracts, project_dir, tree))
 
     # Cross-component interface compatibility (warnings, not blocking)
-    interface_warnings = validate_cross_component_interfaces(contracts)
+    interface_warnings = validate_cross_component_interfaces(contracts, dependencies)
     for w in interface_warnings:
         logger.warning("Interface: %s", w)
 
@@ -524,23 +543,18 @@ def validate_contract_incremental(
     # 2. Contract completeness
     errors.extend(validate_contract_completeness(contract))
 
-    # 3. Dependency resolution with normalization
-    for dep_id in contract.dependencies:
-        normalized = normalize_dependency_name(dep_id, list(existing_contracts.keys()))
-        if normalized is None:
-            # Could be external - just debug log, don't error
-            logger.debug(
-                "Contract '%s' dependency '%s' not found in existing contracts (may be external)",
-                contract.component_id, dep_id,
-            )
-
-    # 4. Simple cycle check: if A depends on B and B depends on A
-    for dep_id in contract.dependencies:
-        dep_contract = existing_contracts.get(dep_id)
-        if dep_contract and contract.component_id in dep_contract.dependencies:
-            errors.append(
-                f"Circular dependency: '{contract.component_id}' <-> '{dep_id}'"
-            )
+    # Resolve both sides of a possible cycle, even before this contract is saved.
+    cid = contract.component_id
+    known_ids = known_component_ids(existing_contracts) | {cid}
+    for target in resolved_dependencies(cid, contract, known_ids, errors):
+        if target == cid:
+            errors.append(f"Circular dependency: '{cid}' <-> '{cid}'")
+            continue
+        dep = existing_contracts.get(target)
+        if dep is None:
+            errors.append(f"Contract '{cid}' depends on '{target}' which has no contract")
+        elif cid in resolved_dependencies(target, dep, known_ids):
+            errors.append(f"Circular dependency: '{cid}' <-> '{target}'")
 
     return errors
 
@@ -659,6 +673,7 @@ def _node_path(tree: DecompositionTree, node_id: str) -> str:
 
 def validate_cross_component_interfaces(
     contracts: dict[str, ComponentContract],
+    dependencies: dict[str, list[str]] | None = None,
 ) -> list[str]:
     """Check interface compatibility between dependent components.
 
@@ -722,7 +737,8 @@ def validate_cross_component_interfaces(
 
     # Check 2: Dependency output/input type compatibility
     for cid, contract in contracts.items():
-        for dep_id in contract.dependencies:
+        targets = dependencies[cid] if dependencies is not None else contract.dependencies
+        for dep_id in targets:
             dep = contracts.get(dep_id)
             if not dep:
                 continue
