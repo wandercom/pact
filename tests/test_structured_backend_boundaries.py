@@ -405,6 +405,31 @@ def test_strict_keys_exclude_shorter_variant():
     assert result.x.model_dump() == {"note": "untitled", "detail": "keep"}
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_nullable_default_preserves_variant_key(reverse):
+    class Wrong(BaseModel):
+        name: str
+        detail: str = "borrowed"
+
+    class Correct(BaseModel):
+        name: str
+        note: str | None = None
+
+    variant = Correct | Wrong if reverse else Wrong | Correct
+
+    class Envelope(BaseModel):
+        x: list[variant]
+
+    data = {"x": [{"name": "k", "note": None}]}
+    result, request = _request(Envelope, data)
+    schema = _strict(request)
+    assert _accepts(schema, data)
+    assert not _accepts(schema["$defs"]["Wrong"], data["x"][0], schema)
+    assert _accepts(schema["$defs"]["Correct"], data["x"][0], schema)
+    assert isinstance(result.x[0], Correct)
+    assert result.model_dump() == data
+
+
 def test_conflicting_defaults_preserve_valid_null():
     class First(BaseModel):
         note: str = "first"

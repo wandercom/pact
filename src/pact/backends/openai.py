@@ -412,6 +412,10 @@ def _default_paths(value: object, node: dict | bool, root: dict) -> dict[tuple, 
             if value[name] is None and isinstance(child, dict) and (
                 "default" in child or name not in required
             ):
+                # A valid null already equals a null default. Keep the key so
+                # Pydantic can distinguish variants with otherwise identical data.
+                if "default" in child and child["default"] is None and _accepts_null(child, root):
+                    continue
                 # Factories have no comparable schema value. Never assume two
                 # different factories agree, or call one during selection.
                 if "default" in child:
