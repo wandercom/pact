@@ -95,7 +95,9 @@ def _resolve_id(raw: str, known: set[str]) -> str | None:
     if not matches and "_" in lower:
         parts = sorted(lower.split("_"))
         matches = [name for name in known if sorted(name.lower().split("_")) == parts]
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous component {raw!r} matches {sorted(matches)}")
+    return matches[0] if matches else None
 
 
 def _snapshot_paths(project_dir: Path, extra: str | None = None) -> dict[str, Path | None]:
@@ -106,19 +108,34 @@ def _snapshot_paths(project_dir: Path, extra: str | None = None) -> dict[str, Pa
         live.add(extra)
     directory = project_dir / ".pact" / "baselines"
     saved = {p.name[:-5]: p for p in directory.glob("*.json")}
-    # A saved component can still have its own implementation after its
-    # contract disappears. Do not transfer that record to a new alias.
-    live.update(
-        d.name for d in (project_dir / "src").glob("*")
-        if d.name in saved and d.is_dir()
-    )
+    # A surviving implementation or test suite reserves its own snapshot.
+    # On a folded filesystem an old spelling can still open the live
+    # contract directory after a case-only rename.
+    for old in saved.keys() - live:
+        if (contracts / old).is_dir():
+            continue
+        # Replacement can leave the old filename casing on disk. Once the
+        # contract is gone, use the captured ID if it opens that same entry.
+        baseline = load_baseline(old, project_dir)
+        name = _component_key(baseline.component_id) if baseline else old
+        if (
+            name not in saved
+            and name.lower() == old.lower()
+            and (directory / f"{name}.json").exists()
+        ):
+            saved[name] = saved.pop(old)
+        else:
+            name = old
+        suite = project_dir / "tests" / name / "contract_test.py"
+        if (project_dir / "src" / name).is_dir() or suite.is_file():
+            live.add(name)
     paths: dict[str, Path | None] = {name: saved.get(name) for name in live}
     missing = live - saved.keys()
     orphaned = saved.keys() - live
     for old in orphaned:
-        name = _resolve_id(old, missing)
-        if name is not None and _resolve_id(name, orphaned) == old:
-            paths[name] = saved[old]
+        match = _resolve_id(old, missing)
+        if match is not None and _resolve_id(match, orphaned) == old:
+            paths[match] = saved[old]
         else:
             paths[old] = saved[old]
     return paths
@@ -157,23 +174,36 @@ def capture_baseline(component_id: str, project_dir: Path, test_passed: bool = T
             current = _snapshot_paths(project_dir, name)[name]
             if not test_passed and (current is not None or path.exists()):
                 return baseline
-            source = path if path.exists() else current
+            replacing = path.exists()
+            source = path if replacing else current
             if source is not None and source.exists():
-                pending.chmod(stat.S_IMODE(source.stat().st_mode))
-            pending.replace(target)
+                metadata = source.stat()
+                staged = pending.stat()
+                if (staged.st_uid, staged.st_gid) != (metadata.st_uid, metadata.st_gid):
+                    os.chown(pending, metadata.st_uid, metadata.st_gid)
+                pending.chmod(stat.S_IMODE(metadata.st_mode))
 
             # Retire only the alias we saw before hashing. Its name may have
             # been reused by another successful capture in the meantime.
-            if (
-                previous is not None
+            retire = (
+                not replacing
+                and previous is not None
                 and previous != path
                 and previous == current
                 and original is not None
                 and previous.exists()
-                and not previous.samefile(path)
                 and os.path.samestat(original, previous.lstat())
-            ):
-                previous.unlink()
+            )
+            pending.replace(target)
+            if retire and previous is not None:
+                try:
+                    previous.unlink()
+                except BaseException:
+                    # Undo the new name under the lock. With both names on
+                    # disk a retry would treat them as distinct components.
+                    if previous.exists():
+                        target.replace(pending)
+                    raise
         finally:
             os.close(fd)
     finally:
@@ -182,12 +212,15 @@ def capture_baseline(component_id: str, project_dir: Path, test_passed: bool = T
 
 
 def load_baseline(component_id: str, project_dir: Path) -> ArtifactBaseline | None:
-    """Load a saved baseline. Returns None if not found."""
+    """Load a saved baseline. Return None for missing or incomplete records."""
     path = project_dir / ".pact" / "baselines" / f"{_component_key(component_id)}.json"
     if not path.exists():
         return None
     try:
-        return ArtifactBaseline.model_validate_json(path.read_text())
+        baseline = ArtifactBaseline.model_validate_json(path.read_text())
+        if not {"contract_hash", "test_hash", "impl_hash"} <= baseline.model_fields_set:
+            return None
+        return baseline
     except Exception:
         return None
 
@@ -412,7 +445,11 @@ def build_dependency_graph_from_contracts(
     Returns:
         Dict mapping component_id -> list of dependency component_ids.
     """
+    # Even a clean component without a contract reserves its exact name
+    # when resolving dependencies on other, similarly named components.
     graph: dict[str, list[str]] = {}
+    if contracts_dir.name == "contracts":
+        graph = {name: [] for name in _snapshot_paths(contracts_dir.parent)}
     if not contracts_dir.exists():
         return graph
 
