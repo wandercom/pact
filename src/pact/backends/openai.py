@@ -8,13 +8,18 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from collections.abc import Iterator
 from copy import deepcopy
-from typing import TypeVar
+from dataclasses import dataclass, field
+from fractions import Fraction
+from types import UnionType
+from typing import Annotated, Any, TypeVar, Union, get_args, get_origin
 from urllib.parse import unquote
 
-from pydantic import BaseModel, ValidationError
+from pydantic import AliasChoices, BaseModel, TypeAdapter, ValidationError
+from pydantic_core import SchemaValidator
 
 from pact.budget import BudgetExceeded, BudgetTracker
 
@@ -80,36 +85,28 @@ class OpenAIBackend:
         max_tokens = min(max_tokens, model_max)
 
         tool_name = schema.__name__
-        tool_schema = schema.model_json_schema()
-        tool_schema.pop("title", None)
-
-        # Check if schema is compatible with strict mode
-        use_strict = _is_strict_compatible(tool_schema)
-
-        # For non-strict schemas (free-form dicts), use json_object mode
-        # instead of tool_choice since GPT-4o ignores non-strict tool schemas
-        if use_strict:
-            return await self._assess_tool_choice(
-                schema, tool_name, tool_schema, prompt, system, max_tokens,
-            )
-        else:
+        original = schema.model_json_schema().copy()
+        original.pop("title", None)
+        tool_schema = _strict_schema(original)
+        if tool_schema is None:
             return await self._assess_json_mode(
-                schema, tool_name, tool_schema, prompt, system, max_tokens,
+                schema, tool_name, original, prompt, system, max_tokens,
             )
+        return await self._assess_tool_choice(
+            schema, tool_name, tool_schema, original, prompt, system, max_tokens,
+        )
 
     async def _assess_tool_choice(
         self,
         schema: type[T],
         tool_name: str,
         tool_schema: dict,
+        original: dict,
         prompt: str,
         system: str,
         max_tokens: int,
     ) -> tuple[T, int, int]:
         """Structured output via tool_choice with strict mode."""
-        original = tool_schema
-        tool_schema = deepcopy(original)
-        _prepare_strict_schema(tool_schema)
         for attempt in range(3):
             try:
                 response = await self._client.chat.completions.create(
@@ -155,8 +152,7 @@ class OpenAIBackend:
             tool_call = message.tool_calls[0]
             try:
                 raw = json.loads(tool_call.function.arguments)
-                raw = _restore_defaults(raw, original, original)
-                parsed = schema.model_validate(raw)
+                parsed = _parse_response(schema, raw, original)
                 return parsed, in_tok, out_tok
             except (json.JSONDecodeError, ValidationError) as e:
                 if attempt < 2:
@@ -209,8 +205,7 @@ class OpenAIBackend:
             content = response.choices[0].message.content or ""
             try:
                 raw = json.loads(content)
-                _strip_nulls(raw)
-                parsed = schema.model_validate(raw)
+                parsed = _parse_response(schema, raw)
                 return parsed, in_tok, out_tok
             except (json.JSONDecodeError, ValidationError) as e:
                 if attempt < 2:
@@ -222,6 +217,29 @@ class OpenAIBackend:
 
     async def close(self) -> None:
         await self._client.close()
+
+
+def _parse_response(model: type[T], data, original: dict | None = None) -> T:
+    """Only strict output has placeholders. Preserve valid JSON-mode nulls."""
+    if original is not None:
+        # Let Pydantic accept explicit nulls before probing ambiguous variants.
+        # Only revisit a tie if the ordinary validation rejected a null.
+        plan = _Restoration(defer_ties=True)
+        _plan_defaults(data, original, original, model, plan, ())
+        try:
+            return model.model_validate(plan.apply(data))
+        except ValidationError as exc:
+            if not plan.deferred or not any(e["input"] is None for e in exc.errors()):
+                raise
+        return model.model_validate(_restore_defaults(data, original, original, model))
+    try:
+        return model.model_validate(data)
+    except ValidationError:
+        if not isinstance(data, dict):
+            raise
+        # Retain the legacy recovery for providers returning invalid nulls.
+        _strip_nulls(data)
+        return model.model_validate(data)
 
 
 def _strip_nulls(data: dict) -> None:
@@ -241,23 +259,42 @@ def _strip_nulls(data: dict) -> None:
 
 
 def _schemas(schema: dict) -> Iterator[dict]:
-    """Visit schema positions only, never literal defaults or enum values."""
-    for key in ("properties", "$defs", "definitions", "patternProperties"):
-        for child in schema.get(key, {}).values():
-            if isinstance(child, dict):
-                yield from _schemas(child)
-    for key in ("anyOf", "oneOf", "allOf", "prefixItems", "items", "not", "if", "then", "else"):
-        children = schema.get(key, [])
-        for child in children if isinstance(children, list) else [children]:
-            if isinstance(child, dict):
-                yield from _schemas(child)
-    yield schema
+    """Visit schema positions once, including recursive refs but never literal data."""
+    seen: set[int] = set()
+
+    def visit(node: dict | bool | None) -> Iterator[dict]:
+        if not isinstance(node, dict) or id(node) in seen:
+            return
+        seen.add(id(node))
+        for key in (
+            "properties", "$defs", "definitions", "patternProperties",
+            "dependentSchemas", "dependencies",
+        ):
+            for child in node.get(key, {}).values():
+                yield from visit(child)
+        for key in (
+            "anyOf", "oneOf", "allOf", "prefixItems", "items", "not", "if", "then", "else",
+            "contains", "propertyNames", "additionalItems", "additionalProperties",
+            "unevaluatedItems", "unevaluatedProperties", "contentSchema",
+        ):
+            children = node.get(key, [])
+            for child in children if isinstance(children, list) else [children]:
+                yield from visit(child)
+        if "$ref" in node:
+            yield from visit(_resolve(schema, node["$ref"]))
+        yield node
+
+    yield from visit(schema)
 
 
 def _is_strict_compatible(schema: dict) -> bool:
     """Open mappings need JSON mode, even inside a definition or union."""
     for node in _schemas(schema):
-        if node.get("additionalProperties", False) is not False or node.get("patternProperties"):
+        if (
+            node.get("additionalProperties", False) is not False
+            or node.get("unevaluatedProperties", False) is not False
+            or node.get("patternProperties")
+        ):
             return False
         types = node.get("type", [])
         if isinstance(types, str):
@@ -267,35 +304,39 @@ def _is_strict_compatible(schema: dict) -> bool:
     return True
 
 
-def _resolve(root: dict, ref: str) -> dict | bool:
+def _resolve(root: dict, ref: str) -> dict | bool | None:
     """Resolve a local JSON pointer, including escaped property names."""
     node: dict | list | bool = root
     if ref == "#":
         return root
-    if not ref.startswith("#/"):
-        return False
-    for part in unquote(ref[2:]).split("/"):
+    pointer = unquote(ref)
+    if not pointer.startswith("#/"):
+        return None
+    for part in pointer[2:].split("/"):
         key = part.replace("~1", "/").replace("~0", "~")
-        if isinstance(node, list) and key.isdecimal() and int(key) < len(node):
-            node = node[int(key)]
+        if isinstance(node, list) and key.isdecimal():
+            try:
+                node = node[int(key)]
+            except (IndexError, ValueError):
+                return None
         elif isinstance(node, dict) and key in node:
             node = node[key]
         else:
-            return False
-    return node if isinstance(node, (dict, bool)) else False
+            return None
+    return node if isinstance(node, (dict, bool)) else None
 
 
-def _matches(value: object, schema: dict | bool, root: dict) -> bool:
+def _matches(value: object, schema: dict | bool | None, root: dict, *, strict: bool = True) -> bool:
     """Check null acceptance and identify candidate strict response shapes.
 
     Numeric, string and container constraints don't apply to null. For non-null
     responses leave final validation to Pydantic.
     """
-    if isinstance(schema, bool):
-        return schema
+    if not isinstance(schema, dict):
+        return bool(schema)
 
-    def matches(child: dict | bool) -> bool:
-        return _matches(value, child, root)
+    def matches(child: dict | bool | None) -> bool:
+        return _matches(value, child, root, strict=strict)
 
     def equal(other: object) -> bool:
         return isinstance(value, bool) == isinstance(other, bool) and value == other
@@ -335,20 +376,44 @@ def _matches(value: object, schema: dict | bool, root: dict) -> bool:
         if not any(kinds.get(kind) for kind in types):
             return False
 
+    if type(value) in (int, float):
+        if "minimum" in schema and value < schema["minimum"]:
+            return False
+        if "maximum" in schema and value > schema["maximum"]:
+            return False
+        if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
+            return False
+        if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
+            return False
+        if "multipleOf" in schema and (type(value) is int or math.isfinite(value)):
+            if Fraction(str(value)) % Fraction(str(schema["multipleOf"])):
+                return False
+    if isinstance(value, str):
+        if not schema.get("minLength", 0) <= len(value) <= schema.get("maxLength", len(value)):
+            return False
     if isinstance(value, dict) and (
         "properties" in schema or schema.get("additionalProperties") is False
     ):
         props = schema.get("properties", {})
-        # Compare the original response against the keys required on the wire.
-        if value.keys() != props.keys():
+        required = schema.get("required", [])
+        if strict and value.keys() != props.keys():
             return False
-        for key, child in props.items():
-            if value[key] is None and isinstance(child, dict) and "default" in child:
+        if not set(required) <= value.keys():
+            return False
+        if schema.get("additionalProperties") is False and not value.keys() <= props.keys():
+            return False
+        for key in value.keys() & props.keys():
+            if value[key] is None and key not in required:
                 continue
-            if not _matches(value[key], child, root):
+            if not _matches(value[key], props[key], root, strict=strict):
                 return False
     if isinstance(value, list):
-        return all(_matches(item, _item_schema(schema, i), root) for i, item in enumerate(value))
+        if not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", len(value)):
+            return False
+        return all(
+            _matches(item, _item_schema(schema, i), root, strict=strict)
+            for i, item in enumerate(value)
+        )
     return True
 
 
@@ -360,78 +425,325 @@ def _item_schema(schema: dict, index: int) -> dict | bool:
     return prefix[index] if index < len(prefix) else items
 
 
-def _prepare_strict_schema(schema: dict) -> None:
-    """Close objects and allow a null placeholder for each default."""
-    for node in _schemas(schema):
+def _strict_schema(original: dict) -> dict | None:
+    """Build a wire schema without changing the model's view of explicit nulls."""
+    if not _is_strict_compatible(original):
+        return None
+    wire = deepcopy(original)
+    return wire if _prepare_strict_schema(wire, from_model=True) else None
+
+
+def _prepare_strict_schema(schema: dict, *, from_model: bool = False) -> bool:
+    """Close objects and plan all placeholders before changing reference targets."""
+    nodes = list(_schemas(schema))
+    # References into properties must keep pointing at the original schema,
+    # even when wrapping a default or removing a duplicate union alternative.
+    targets = {}
+    for node in nodes:
+        if "$ref" not in node:
+            continue
+        ref = node["$ref"]
+        target = _resolve(schema, ref)
+        if target is None:
+            # A named anchor or external target cannot be evaluated as a
+            # local pointer. Use JSON mode instead of assuming it rejects null.
+            return False
+        pointer = unquote(ref)
+        if "/properties/" not in pointer and "/anyOf/" not in pointer:
+            continue
+        if id(target) not in targets:
+            definitions = schema.setdefault("$defs", {})
+            name = f"Field{len(definitions)}"
+            while name in definitions:
+                name += "_"
+            definitions[name] = target
+            targets[id(target)] = f"#/$defs/{name}"
+        node["$ref"] = targets[id(target)]
+
+    placeholders = []
+    for node in nodes:
         if "properties" not in node and node.get("type") != "object":
             continue
         props = node.get("properties", {})
+        required = node.get("required", [])
         node["additionalProperties"] = False
         node["required"] = list(props)
-        for prop in props.values():
-            if isinstance(prop, dict) and "default" in prop:
-                _make_nullable(prop, schema)
+        for name, prop in props.items():
+            # Pydantic omits the default annotation for default factories.
+            if not isinstance(prop, dict) or name in required:
+                continue
+            if not from_model and "default" not in prop:
+                continue
+            if not _matches(None, prop, schema):
+                placeholders.append((props, name))
+            elif not _unique_null(prop, schema):
+                return False
+
+    for props, name in placeholders:
+        original = props[name]
+        original.pop("default", None)
+        props[name] = {"anyOf": [original, {"type": "null"}]}
+    return True
 
 
-def _make_nullable(prop: dict, root: dict | None = None) -> None:
-    """Keep all sibling constraints together in the non-null alternative."""
-    if root is None:
-        root = prop
-    if _matches(None, prop, root):
-        if sum(_matches(None, child, root) for child in prop.get("anyOf", [])) <= 1:
-            return
-        # Multiple anyOf branches already admit null. Give it a unique path.
-        original = {"allOf": [prop.copy(), {"not": {"type": "null"}}]}
-    else:
-        original = {key: value for key, value in prop.items() if key != "default"}
-    prop.clear()
-    prop["anyOf"] = [original, {"type": "null"}]
+def _unique_null(prop: dict | bool | None, root: dict) -> bool:
+    """Narrow redundant null alternatives, including in referenced unions."""
+    if not isinstance(prop, dict):
+        return True
+    if "$ref" in prop and not _unique_null(_resolve(root, prop["$ref"]), root):
+        return False
+    for key in ("oneOf", "allOf"):
+        for child in prop.get(key, []):
+            if _matches(None, child, root) and not _unique_null(child, root):
+                return False
+    if "anyOf" not in prop:
+        return True
+
+    variants = []
+    seen_null = False
+    for child in prop["anyOf"]:
+        if _matches(None, child, root):
+            if seen_null:
+                if isinstance(child, dict) and child.keys() == {"$ref"}:
+                    child = _resolve(root, child["$ref"])
+                if not isinstance(child, dict):
+                    return False
+                if child.get("type") == "null" or child.get("const", False) is None:
+                    continue
+                if "enum" in child:
+                    choices = [item for item in child["enum"] if item is not None]
+                    if not choices:
+                        continue
+                    child = {**child, "enum": choices}
+                elif isinstance(child.get("type"), list):
+                    kinds = [kind for kind in child["type"] if kind != "null"]
+                    if not kinds:
+                        continue
+                    child = {**child, "type": kinds[0] if len(kinds) == 1 else kinds}
+                else:
+                    # Arbitrary negation is outside the strict subset.
+                    return False
+            elif not _unique_null(child, root):
+                return False
+            seen_null = True
+        variants.append(child)
+    prop["anyOf"] = variants
+    return True
 
 
-def _restore_defaults(value, schema: dict | bool, root: dict, in_union: bool = False):
-    """Restore placeholders without letting one alternative edit another's input."""
-    if isinstance(schema, bool) or not isinstance(value, (dict, list)):
+def _field_types(annotation) -> dict:
+    """Use validation names, including empty aliases and alias choices."""
+    fields = {}
+    for name, info in getattr(annotation, "model_fields", {}).items():
+        alias = info.validation_alias
+        if isinstance(alias, AliasChoices):
+            paths = alias.convert_to_aliases()
+            alias = next((path[0] for path in paths if len(path) == 1), name)
+        fields[alias if isinstance(alias, str) else name] = info.rebuild_annotation()
+    return fields
+
+
+def _variant_type(annotation, variants, index, root):
+    """Match references to actual models, independent of their display titles."""
+    if get_origin(annotation) not in (Union, UnionType):
+        return annotation
+    choices = [arg for arg in get_args(annotation) if arg is not type(None)]
+    child = variants[index]
+    if isinstance(child, dict) and "$ref" in child:
+        target = _resolve(root, child["$ref"])
+        for choice in choices:
+            name = getattr(choice, "__name__", None)
+            if root.get("$defs", {}).get(name) is target:
+                return choice
+    return choices[index] if len(choices) == len(variants) else annotation
+
+
+def _matches_explicit_fields(value, annotation) -> bool:
+    """Check model constraints on the original input, before filling placeholders."""
+    try:
+        TypeAdapter(annotation).validate_python(deepcopy(value))
+    except ValidationError as exc:
+        return all(error["input"] is None for error in exc.errors())
+    return True
+
+
+def _bind_variant(annotation, value):
+    """Build a selected model without running its post-validators twice."""
+    adapter = TypeAdapter(annotation)
+    schema = adapter.core_schema
+    if schema["type"] == "function-after":
+        # The enclosing model runs these callbacks even for existing instances.
+        # Defer them to that validation, retaining the model's field validators,
+        # configuration and native defaults here.
+        while schema["type"] == "function-after":
+            schema = schema["schema"]
+        if schema["type"] == "model":
+            return SchemaValidator(schema).validate_python(value)
+    return adapter.validate_python(value)
+
+
+@dataclass
+class _Restoration:
+    """Collect decisions by response path before running any default factories."""
+
+    omit: dict[tuple, object] = field(default_factory=dict)
+    bind: dict[tuple, Any] = field(default_factory=dict)
+    defer_ties: bool = False
+    deferred: bool = False
+
+    def apply(self, value, path=()):
+        if isinstance(value, list):
+            value = [self.apply(item, (*path, i)) for i, item in enumerate(value)]
+        elif isinstance(value, dict):
+            value = {
+                key: self.apply(item, (*path, key))
+                for key, item in value.items() if (*path, key) not in self.omit
+            }
+        if path in self.bind:
+            return _bind_variant(self.bind[path], value)
         return value
+
+    def include_common(self, candidates: list[_Restoration]) -> None:
+        self.deferred |= any(other.deferred for other in candidates)
+        for path, default in candidates[0].omit.items():
+            if all(other.omit.get(path) == default for other in candidates[1:]):
+                self.omit[path] = default
+        for path, model in candidates[0].bind.items():
+            if all(other.bind.get(path) == model for other in candidates[1:]):
+                self.bind[path] = model
+
+
+def _could_switch(value, child, root, annotation, plan, path, ordered) -> bool:
+    """Could Pydantic pick a different variant after keys have been omitted?"""
+    if isinstance(child, dict) and "$ref" in child:
+        child = _resolve(root, child["$ref"])
+    if not isinstance(child, dict):
+        return bool(child)
+    if isinstance(value, dict):
+        if any(key not in value or (*path, key) in plan.omit for key in child.get("required", [])):
+            return False
+        props = child.get("properties", {})
+        # A surviving key can distinguish a smart union even if the other
+        # model accepts a strict subset of the supplied fields.
+        if not ordered and any((*path, key) not in plan.omit for key in value.keys() - props.keys()):
+            return False
+        if not props.keys() <= value.keys():
+            return True
+    if isinstance(value, list) and get_origin(annotation) is list and get_args(annotation):
+        item_type = get_args(annotation)[0]
+        return all(
+            _could_switch(item, _item_schema(child, i), root, item_type, plan, (*path, i), ordered)
+            for i, item in enumerate(value)
+        )
+    return _matches_explicit_fields(value, annotation)
+
+
+def _plan_union(value, key, schema, root, annotation, plan, path):
+    ordered = False
+    if get_origin(annotation) is Annotated:
+        annotation, *metadata = get_args(annotation)
+        ordered = any(
+            getattr(option, "union_mode", None) == "left_to_right"
+            for meta in metadata for option in getattr(meta, "metadata", [meta])
+        )
+    variants = [child for child in schema[key] if child != {"type": "null"}]
+    matches = [i for i, child in enumerate(variants) if _matches(value, child, root)]
+    if not matches:
+        # Some compatible providers omit optional keys even in strict mode.
+        matches = [
+            i for i, child in enumerate(variants)
+            if _matches(value, child, root, strict=False)
+        ]
+    if not matches:
+        return
+
+    types = [_variant_type(annotation, variants, i, root) for i in range(len(variants))]
+    proposals = {}
+    for i in matches:
+        candidate = _Restoration(defer_ties=plan.defer_ties)
+        _plan_defaults(value, variants[i], root, types[i], candidate, path)
+        proposals[i] = candidate
+
+    if len(matches) > 1:
+        # Patterns and custom validators may resolve an apparent tie. If it
+        # persists, anyOf can only restore defaults shared by every match.
+        agree = all(proposals[i] == proposals[matches[0]] for i in matches[1:])
+        if not agree or key == "oneOf":
+            if plan.defer_ties and key == "anyOf" and any(not p.omit for p in proposals.values()):
+                plan.deferred = True
+                return
+            matches = [
+                i for i in matches
+                if types[i] is annotation or _matches_explicit_fields(value, types[i])
+            ]
+        if not matches or (key == "oneOf" and len(matches) != 1):
+            return
+
+    plan.include_common([proposals[i] for i in matches])
+    if len(matches) != 1 or types[matches[0]] is annotation:
+        return
+    index = matches[0]
+    choices = get_args(annotation)
+    if ordered and types[index] in choices:
+        # A left-to-right union stops at the first successful variant.
+        choices = choices[:choices.index(types[index])]
+    tag = schema.get("discriminator", {}).get("propertyName")
+    if tag is not None:
+        # A supplied tag already selects the model. A defaulted tag has
+        # to be restored by that model before the parent can dispatch.
+        if (*path, tag) in plan.omit:
+            plan.bind[path] = types[index]
+    elif any(
+        _could_switch(value, child, root, types[i], plan, path, ordered)
+        for i, child in enumerate(variants) if i != index and (not ordered or types[i] in choices)
+    ):
+        plan.bind[path] = types[index]
+
+
+def _plan_defaults(value, schema: dict | bool | None, root: dict, annotation, plan, path):
+    if not isinstance(schema, dict) or not isinstance(value, (dict, list)):
+        return
     if "$ref" in schema:
-        return _restore_defaults(value, _resolve(root, schema["$ref"]), root, in_union)
+        target = _resolve(root, schema["$ref"])
+        return _plan_defaults(value, target, root, annotation, plan, path)
     if len(schema.get("allOf", [])) == 1 and "properties" not in schema:
-        return _restore_defaults(value, schema["allOf"][0], root, in_union)
+        return _plan_defaults(value, schema["allOf"][0], root, annotation, plan, path)
+
+    if getattr(annotation, "__pydantic_root_model__", False):
+        annotation = annotation.model_fields["root"].annotation
     for key in ("anyOf", "oneOf"):
         if key in schema:
-            candidates = [child for child in schema[key] if _matches(value, child, root)]
-            if not candidates or (key == "oneOf" and len(candidates) != 1):
-                return value
-            # A nullable wrapper around a single model cannot switch models.
-            variants = [child for child in schema[key] if child != {"type": "null"}]
-            protect_keys = in_union or len(variants) > 1
-            results = [
-                _restore_defaults(value, child, root, protect_keys) for child in candidates
-            ]
-            # Python equality alone conflates distinct JSON defaults like false and 0.
-            if len(results) > 1 and len({json.dumps(item) for item in results}) > 1:
-                return value
-            return results[0]
-    if isinstance(value, list):
-        return [
-            _restore_defaults(item, _item_schema(schema, i), root, in_union)
-            for i, item in enumerate(value)
-        ]
+            return _plan_union(value, key, schema, root, annotation, plan, path)
 
-    result = value.copy()
-    props = schema.get("properties", {})
+    if get_origin(annotation) is Annotated:
+        annotation = get_args(annotation)[0]
+    if isinstance(value, list):
+        args = get_args(annotation)
+        for i, item in enumerate(value):
+            item_type = args[0] if args else None
+            if get_origin(annotation) is tuple and args and args[-1] is not Ellipsis:
+                item_type = args[i] if i < len(args) else None
+            child = _item_schema(schema, i)
+            _plan_defaults(item, child, root, item_type, plan, (*path, i))
+        return
+
+    fields = _field_types(annotation)
+    required = schema.get("required", [])
     for key, item in value.items():
-        prop = props.get(key)
+        prop = schema.get("properties", {}).get(key)
         if not isinstance(prop, dict):
             continue
-        # Pydantic omits the default annotation for a default factory.
-        if item is None and key not in schema.get("required", []):
-            if in_union:
-                # Removing a key can change Pydantic's smart union selection.
-                # Keep explicit nullable values and materialize only placeholders.
-                if "default" in prop and not _matches(None, prop, root):
-                    result[key] = prop["default"]
-            else:
-                del result[key]
+        if item is None and key not in required and not _matches(None, prop, root):
+            # Unknown factories cannot be assumed equal. Keep false distinct from 0.
+            plan.omit[(*path, key)] = (
+                json.dumps(prop["default"], sort_keys=True) if "default" in prop else object()
+            )
         else:
-            result[key] = _restore_defaults(item, prop, root, in_union)
-    return result
+            _plan_defaults(item, prop, root, fields.get(key), plan, (*path, key))
+
+
+def _restore_defaults(value, schema: dict | bool, root: dict, annotation=None):
+    """Omit only wire placeholders, leaving the actual defaults to Pydantic."""
+    plan = _Restoration()
+    _plan_defaults(value, schema, root, annotation, plan, ())
+    return plan.apply(value)

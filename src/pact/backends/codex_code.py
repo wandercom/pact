@@ -19,11 +19,7 @@ from pact.backends.agent_runtime import (
     require_agent_cli,
     wrap_worker_prompt,
 )
-from pact.backends.openai import (
-    _is_strict_compatible,
-    _prepare_strict_schema,
-    _strip_nulls,
-)
+from pact.backends.openai import _parse_response, _strict_schema
 from pact.budget import BudgetExceeded, BudgetTracker
 
 T = TypeVar("T", bound=BaseModel)
@@ -33,11 +29,7 @@ logger = logging.getLogger(__name__)
 
 def prepare_codex_output_schema(schema: type[BaseModel]) -> dict | None:
     """Build a Codex-compatible strict schema, or None for JSON-mode fallback."""
-    output_schema = schema.model_json_schema()
-    if not _is_strict_compatible(output_schema):
-        return None
-    _prepare_strict_schema(output_schema)
-    return output_schema
+    return _strict_schema(schema.model_json_schema())
 
 
 class CodexCodeBackend:
@@ -99,7 +91,8 @@ class CodexCodeBackend:
         del max_tokens  # Codex CLI owns output limits.
         require_agent_cli("codex")
 
-        output_schema = prepare_codex_output_schema(schema)
+        original = schema.model_json_schema()
+        output_schema = _strict_schema(original)
         full_prompt = (
             f"{system}\n\n"
             f"Task:\n{prompt}\n\n"
@@ -108,7 +101,7 @@ class CodexCodeBackend:
         if output_schema is None:
             full_prompt += (
                 "\n\nJSON schema:\n"
-                f"{json.dumps(schema.model_json_schema(), indent=2)}"
+                f"{json.dumps(original, indent=2)}"
             )
 
         cwd = self._repo_path or Path.cwd()
@@ -158,7 +151,6 @@ class CodexCodeBackend:
 
             raw = output_path.read_text() if output_path.exists() else stdout.decode()
             data = self._extract_json(raw)
-            _strip_nulls(data)
             in_tok = 0
             out_tok = 0
             if not self._budget.record_tokens_validated(
@@ -168,7 +160,8 @@ class CodexCodeBackend:
                 response_text=raw,
             ):
                 raise BudgetExceeded("Budget exceeded after Codex CLI call")
-            return schema.model_validate(data), in_tok, out_tok
+            parsed = _parse_response(schema, data, original if output_schema is not None else None)
+            return parsed, in_tok, out_tok
 
     @staticmethod
     def _extract_json(text: str) -> dict:
