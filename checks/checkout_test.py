@@ -28,6 +28,14 @@ def _checkout(tmp_path: Path, name: str) -> Path:
     return root
 
 
+def _find_make() -> Path | None:
+    # Keep the system fallback and POSIX's current-directory search for an
+    # empty PATH. shutil.which alone treats an empty string as no matches.
+    search = os.pathsep.join([*os.get_exec_path(), os.defpath])
+    make = shutil.which("make", path=search)
+    return Path(make).resolve() if make else None
+
+
 def _run(root: Path, *command: str, **environment: str) -> subprocess.CompletedProcess[str]:
     # PYTHONPATH cannot escape a path separator inside a directory name.
     # Give those entries relative names for the lifetime of the child process.
@@ -38,6 +46,11 @@ def _run(root: Path, *command: str, **environment: str) -> subprocess.CompletedP
                 link = Path(links) / str(index)
                 link.symlink_to(Path(entry).absolute())
                 paths[index] = os.path.relpath(link, root)
+        # Find Make before changing directories, including for relative PATH
+        # entries. Expose just that executable to nested checkout commands.
+        make = _find_make()
+        if make is not None:
+            (Path(links) / "make").symlink_to(make)
         return subprocess.run(
             command, cwd=root, capture_output=True,
             # Make can echo non-UTF-8 recipe bytes alongside the install command.
@@ -45,7 +58,7 @@ def _run(root: Path, *command: str, **environment: str) -> subprocess.CompletedP
             env={
                 **environment,
                 "HOME": str(root),
-                "PATH": ".venv/bin" + os.pathsep + os.defpath,
+                "PATH": os.pathsep.join((".venv/bin", Path(links).name, os.defpath)),
                 "PYTHONPATH": os.pathsep.join(paths),
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
@@ -116,14 +129,14 @@ def test_plain_install_keeps_backend_clients_optional(tmp_path, client):
     assert client not in _dependencies(_checkout(tmp_path, "mint"), ".")
 
 
-@pytest.mark.parametrize("client", ["anthropic", "openai"])
+@pytest.mark.parametrize("client", ["anthropic", "openai", "google-genai"])
 def test_make_dev_selects_backend_clients(tmp_path, client):
     assert client in _make_dependencies(_checkout(tmp_path, "reed"), "dev")
 
 
 @pytest.mark.parametrize("dependency", [
     "pytest-asyncio", "tree-sitter", "tree-sitter-python",
-    "tree-sitter-javascript", "tree-sitter-typescript", "mcp",
+    "tree-sitter-javascript", "tree-sitter-typescript", "mcp", "httpx",
 ])
 def test_make_dev_selects_suite_dependencies(tmp_path, dependency):
     assert dependency in _make_dependencies(_checkout(tmp_path, "cove"), "dev")
@@ -215,8 +228,11 @@ def test_make_test_quick_stops_at_first_failure(elm):
     ], result.stdout
 
 
-def test_make_test_quick_runs_a_failing_check(tmp_path):
+@pytest.mark.parametrize("target_exists", [False, True])
+def test_make_test_quick_runs_a_failing_check(tmp_path, target_exists):
     root = _prepared_checkout(tmp_path, "birch")
+    if target_exists:
+        (root / "test-quick").touch()
     (root / "checks/birch_test.py").write_text("def test_birch(): assert False\n")
     result = _run(root, "make", "test-quick")
     assert result.returncode != 0, result.stdout
@@ -336,5 +352,51 @@ def test_make_test_keeps_checkout_packages_on_pythonpath(tmp_path, monkeypatch, 
     result = _run(Path(os.path.relpath(root)), "make", "test")
     assert result.returncode == 0, result.stdout + result.stderr
     assert (root / "outcomes").read_text().splitlines() == [
+        "tests/oak_test.py::test_oak passed",
+    ], result.stdout
+
+
+@pytest.mark.parametrize("parent, make_dir, path", [
+    (".", "opt/tools/bin", None),
+    (".", "usr/bin", None),
+    (".", "maple/local tools", "local tools"),
+    (".", "maple", ""),
+    ("Pact:dev", "opt/tools/bin", None),
+    ("Maple $dir", "opt/tools/bin", None),
+])
+def test_make_test_finds_nested_make_on_path(tmp_path, parent, make_dir, path):
+    layout = tmp_path / parent
+    layout.mkdir(exist_ok=True)
+    root = _prepared_checkout(layout, "maple")
+    (root / "tests/oak_test.py").write_text("def test_oak(): pass\n")
+    (root / "checks/checkout_test.py").symlink_to(Path(__file__).resolve())
+
+    # Mirror /opt/tools/bin:/bin:/usr/bin without letting the host's
+    # /usr/bin/make mask a missing executable in the nested checkout.
+    make = _find_make()
+    assert make is not None
+    tools = layout / make_dir
+    tools.mkdir(parents=True, exist_ok=True)
+    (tools / "make").symlink_to(make)
+    # PATH cannot quote a separator. Set it in the child pytest process so
+    # Make cannot expand dollar signs in the temporary directory either.
+    prefix = Path("..") if os.pathsep in str(layout) else layout
+    system = os.pathsep.join(str(prefix / name) for name in ("bin", "usr/bin"))
+    if path is None:
+        path = str(prefix / "opt/tools/bin") + os.pathsep + system
+    with (root / "conftest.py").open("a") as stream:
+        stream.write(
+            f"\nimport os\nos.defpath = {system!a}\n"
+            f"os.environ['PATH'] = {path!a}\n"
+        )
+
+    check = test_default_make_selects_anthropic.__name__
+    result = _run(
+        root, "make", "test",
+        f"PYTEST_ADDOPTS=-p no:cacheprovider -k 'test_oak or {check}'",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sorted((root / "outcomes").read_text().splitlines()) == [
+        f"checks/checkout_test.py::{check} passed",
         "tests/oak_test.py::test_oak passed",
     ], result.stdout
