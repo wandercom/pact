@@ -93,55 +93,83 @@ class ArchitectureLaws(BaseModel):
 
 
 _CLAUSE_BREAK = re.compile(
-    r"\s(?:and|or|with|when|where|while|if|but|for|then|unless)(?=\s|$)"
-    r"|[,;，&|(](?:\s*[^\W\d]|$)|\.\s|\s[^\w\s]\s",
+    r"\s(?:and|or|at|under|during|with|when|where|while|if|but|for|then|unless)(?=\s|$)"
+    r"|&&|\|\||[,;，@&|(](?:\s*[^\W\d]|$)|\.\s|\s[^\w\s]\s",
     re.IGNORECASE,
 )
-_RIGHT_OPERAND = re.compile(r"=?\s*[+±-]?\.?[\w($]")
-_FINAL_OPERAND = re.compile(r"\s*[^\s<>]+\s*\Z")
-_NUMERIC_BOUND = re.compile(r"=?\s*[+-]?\.?\d")
-_MEASUREMENT = re.compile(r"=?\s*[+-]?[\d.]+(?:[%/]|[^\W\d])")
+_RIGHT_OPERAND = re.compile(r"=?\s*[+±−-]?\.?[\w($]")
+_BOUND_WORD = re.compile(r"\s*[^\s<>]+(?=\s+\S)")
+_NUMERIC_BOUND = re.compile(r"=?\s*[+±−-]?\.?\d")
+_LEFT_NUMBER = re.compile(r"(?<![\w.])(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*\Z")
+_NUMBERED_NAME = re.compile(r"\d+(?:(?:st|nd|rd|th)\b|[-_][^\W\d])", re.IGNORECASE)
+_COMMAND_VERB = re.compile(
+    r"(?P<clause>(?:^|[.,:;]|\bthen)\s*)?"
+    r"\b(?:run|execute|check|inspect|verify|use|retry|try|repeat|set)\s+\Z",
+    re.IGNORECASE,
+)
+_COMMAND_SUFFIX = re.compile(
+    r"\s*(?:now|here|first|[a-z]+ly|\d+\s*(?:(?:more\s+)?times?|x))\b",
+    re.IGNORECASE,
+)
+_REPEAT_ADVERB = re.compile(r"\s*(?:once|twice|again)\b(?=\s*[.!?,;]|\s*$)", re.IGNORECASE)
+_FILENAME_SUFFIX = re.compile(r"\d+\.[^\W\d]")
 
 
 def _is_comparison(match: re.Match[str]) -> bool:
     # In "a < b and c > d" the angles belong to separate clauses. Inspect
     # the last '<' so a preceding comparison cannot hide a real <slot>.
     text = match.string
-    opening = text.rfind("<", match.start(), match.end())
-    if opening < 0 or not _RIGHT_OPERAND.match(text, match.end()):
+    end = match.end()
+    opening = text.rfind("<", match.start(), end)
+    if opening < 0 or not _RIGHT_OPERAND.match(text, end) or _REPEAT_ADVERB.match(text, end):
         return False
 
-    body = text[opening + 1:match.end() - 1]
-    terms = body.strip()
+    body = text[opening + 1:end - 1]
+    terms = body.removeprefix("=").strip()
     joined = _CLAUSE_BREAK.search(terms)
-    next_line = re.search(r"\n[ \t]*[^\W\d]", terms)
+    single_bound = joined is not None and len(terms[:joined.start()].split(maxsplit=1)) == 1
+    compact = body == terms and opening > 0 and text[opening - 1].isspace() and text[end] != "="
 
-    # A bracketed phrase within prose needs an explicit join and a final
-    # operand. A line break alone may just wrap a multiword placeholder.
-    attached = opening > 0 and not text[opening - 1].isspace()
-    spaced = body[:1].isspace() and body[-1:].isspace()
-    inclusive = body.startswith("=") or text[match.end()] == "="
-    gap = text[match.end()].isspace()
-    if not (attached or spaced or inclusive) and (body == terms or gap):
-        if not opening or not _FINAL_OPERAND.match(text, match.end()):
+    # Limit lookback to the preceding clause even in a long series of checks.
+    start = text.rfind(">", 0, opening) + 1
+    command = _COMMAND_VERB.search(text, start, opening)
+    first_number = _NUMERIC_BOUND.match(terms)
+    second_number = _NUMERIC_BOUND.match(text, end)
+    numbered = _NUMBERED_NAME.match(terms)
+    numeric_pair = first_number and second_number and not numbered
+
+    # Commands can take a bracketed argument followed by a repetition count.
+    # Only infer a command at a clause boundary or before a tight <slot>.
+    standalone = command and command.group("clause") is not None
+    if command and (standalone or compact) and _COMMAND_SUFFIX.match(text, end):
+        if not (numeric_pair and single_bound):
             return False
-        if body == terms and gap and not _NUMERIC_BOUND.match(terms):
-            return bool(joined)
-        return bool(joined or next_line)
-    if joined or next_line:
-        return True
 
-    # Chained bounds (0 < x > -1) and adjacent measurements
-    # (latency<1ms p99>2ms) need no conjunction.
-    if body != terms and terms.isidentifier() and _NUMERIC_BOUND.match(text, match.end()):
-        while opening and text[opening - 1].isspace():
-            opening -= 1
-        return opening > 0 and text[opening - 1].isdigit()
-    return bool(
-        _NUMERIC_BOUND.match(terms)
-        and _MEASUREMENT.match(text, match.end())
-        and re.search(r"\s", terms)
-    )
+    # Numeric bounds can have arbitrary units and intervening words. A
+    # numbered label like "2nd check" still needs evidence of two clauses.
+    if numeric_pair:
+        return bool(re.search(r"[\s,;，@&|(]", terms))
+
+    # A chain such as 0<x>-1 needs a complete number on the left.
+    # A digit at the end of a name in v2<sample>3.log is insufficient.
+    if second_number and terms.isidentifier():
+        return bool(_LEFT_NUMBER.search(text, start, opening))
+
+    if not opening or _FILENAME_SUFFIX.match(text, end):
+        return False
+    if not joined and not re.search(r"\n[ \t]*[^\W\d]", terms):
+        return False
+
+    if compact and command and (not second_number or numbered):
+        word = _BOUND_WORD.match(text, end)
+        if word and not _CLAUSE_BREAK.match(text, word.end()):
+            return False
+
+    # In "<target and success rate>" the join immediately follows the
+    # bound. A conjunction buried inside an instruction is insufficient.
+    if compact or (standalone and not first_number):
+        return single_bound or (not joined and not text[end].isspace())
+    return True
 
 
 def _validate_required_text(value: str) -> str:
