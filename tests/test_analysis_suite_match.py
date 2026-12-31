@@ -1,0 +1,299 @@
+"""Cross-artifact analysis of visible suites filed under planned components."""
+
+from __future__ import annotations
+
+import argparse
+import re
+from threading import Lock
+
+import pytest
+from pydantic import PrivateAttr, field_serializer
+
+from pact.analyzer import analyze_project
+from pact.cli import cmd_analyze
+from pact.project import ProjectManager
+from pact.schemas import ComponentContract, ContractTestSuite, DecompositionTree, FunctionContract
+from pact.schemas_tasks import AnalysisFinding, AnalysisReport, FindingCategory, FindingSeverity
+from tests.test_analyzer import _contract, _suite
+from tests.test_project import tmp_project as tmp_project
+from tests.test_wavefront import _make_tree
+
+
+def _tree(root: str, *children: str) -> DecompositionTree:
+    return _make_tree([(root, "", list(children))] + [(cid, root, []) for cid in children])
+
+
+def _counter(
+    cid: str, version: int, *extra: str, deps: list[str] | None = None,
+) -> ComponentContract:
+    contract = _contract(
+        cid, description="Tracks the running count of items added to the current batch.",
+        functions=[
+            FunctionContract(
+                name=name, description=f"Run {name}", inputs=[],
+                output_type="int" if name == "count" else "bool",
+            )
+            for name in ("count", *extra)
+        ],
+        deps=deps,
+    )
+    contract.version = version
+    return contract
+
+
+def _cases(cid: str, version: int, *extra: str) -> ContractTestSuite:
+    functions = ["count", *extra]
+    suite = _suite(cid, functions, ["happy_path"] * len(functions))
+    suite.contract_version = version
+    return suite
+
+
+def _coverage(report: AnalysisReport) -> list[AnalysisFinding]:
+    return [f for f in report.findings if f.category == FindingCategory.coverage_gap]
+
+
+def _assert_gap(report: AnalysisReport, cid: str, severity: FindingSeverity, detail: str):
+    gap, = _coverage(report)
+    assert gap.severity == severity
+    assert gap.component_id == cid
+    assert detail in gap.description
+
+
+def _assert_mismatches(
+    report: AnalysisReport, cid: str, *,
+    contract_id: str | None = None, suite_id: str | None = None,
+    versions: tuple[int, int] | None = None,
+):
+    expected: dict[tuple[str, str], tuple[str | int, str | int]] = {}
+    suite_path = f"tests/{cid}/contract_test_suite.json"
+    if contract_id is not None:
+        expected[(f"contracts/{cid}/interface.json", "component_id")] = (cid, contract_id)
+    if suite_id is not None:
+        expected[(suite_path, "component_id")] = (cid, suite_id)
+    if versions is not None:
+        expected[(suite_path, "contract_version")] = versions
+
+    findings = [f for f in report.findings if f.category == FindingCategory.consistency]
+    assert len(findings) == len(expected)
+    assert len({f.id for f in findings}) == len(expected)
+    for (path, field), (wanted, actual) in expected.items():
+        matches = [
+            f for f in findings if path in f.artifacts and path in f.description
+            and re.search(rf"\b{field}\b", f.description)
+        ]
+        assert len(matches) == 1, findings
+        finding = matches[0]
+        findings.remove(finding)
+        assert finding.severity == FindingSeverity.error
+        assert finding.component_id == cid
+        # The directory name alone must not supply the expected component ID.
+        message = finding.description.replace(path, "")
+        match = re.search(rf"\bexpected\b.*?\b({wanted}|{actual})\b", message, re.I)
+        assert match and match.group(1) == str(wanted), message
+        assert re.search(rf"\b{actual}\b", message)
+
+
+def test_older_suite_is_an_error_even_with_complete_coverage():
+    report = analyze_project(
+        _tree("fern"), {"fern": _counter("fern", 4, "fold")},
+        {"fern": _cases("fern", 3, "fold")},
+    )
+
+    assert len(report.errors) == 1
+    _assert_mismatches(report, "fern", versions=(4, 3))
+    assert _coverage(report) == []
+
+
+def test_newer_suite_cannot_establish_function_coverage():
+    tree = _tree("pebble")
+    contracts = {"pebble": _counter("pebble", 2, "reset")}
+    suites = {"pebble": _cases("pebble", 5)}
+    report = analyze_project(tree, contracts, suites)
+
+    assert _coverage(report) == []
+    _assert_mismatches(report, "pebble", versions=(2, 5))
+
+    suites["pebble"] = _cases("pebble", 2)
+    updated = analyze_project(tree, contracts, suites)
+    assert updated.errors == []
+    _assert_mismatches(updated, "pebble")
+    _assert_gap(updated, "pebble", FindingSeverity.warning, "reset")
+
+
+def test_suite_filed_under_another_component_with_the_same_function(tmp_project: ProjectManager):
+    tmp_project.save_tree(_tree("reed", "moss"))
+    tmp_project.save_contract(_counter("reed", 2, deps=["moss"]))
+    tmp_project.save_contract(_counter("moss", 2))
+    reed = tmp_project.save_test_suite(_cases("reed", 2))
+    moss = tmp_project.save_test_suite(_cases("moss", 2))
+    reed.write_bytes(moss.read_bytes())
+
+    reopened = ProjectManager(tmp_project.project_dir)
+    tree = reopened.load_tree()
+    assert tree is not None
+    report = analyze_project(tree, reopened.load_all_contracts(), reopened.load_all_test_suites())
+    _assert_mismatches(report, "reed", suite_id="moss")
+    assert _coverage(report) == []
+    assert any(
+        f.category == FindingCategory.duplication
+        and "reed.count" in f.description and "moss.count" in f.description
+        for f in report.findings
+    )
+
+
+def test_wrong_contract_id_blocks_coverage_even_at_the_same_version():
+    report = analyze_project(
+        _tree("clay"), {"clay": _counter("sand", 2, "reset")}, {"clay": _cases("clay", 2)},
+    )
+
+    _assert_mismatches(report, "clay", contract_id="sand")
+    assert _coverage(report) == []
+
+
+def test_wrong_contract_id_survives_a_missing_suite():
+    report = analyze_project(_tree("clay"), {"clay": _counter("sand", 2, "reset")}, {})
+
+    _assert_mismatches(report, "clay", contract_id="sand")
+    _assert_gap(report, "clay", FindingSeverity.error, "no test suite")
+
+
+def test_wrong_suite_id_survives_a_missing_contract():
+    report = analyze_project(_tree("reed"), {}, {"reed": _cases("moss", 2)})
+
+    _assert_mismatches(report, "reed", suite_id="moss")
+    _assert_gap(report, "reed", FindingSeverity.error, "no contract")
+
+
+def test_wrong_suite_id_blocks_coverage_even_at_the_same_version():
+    report = analyze_project(
+        _tree("reed"), {"reed": _counter("reed", 2, "reset")}, {"reed": _cases("moss", 2)},
+    )
+
+    _assert_mismatches(report, "reed", suite_id="moss")
+    assert _coverage(report) == []
+
+
+def test_bad_suite_does_not_hide_coverage_gaps_in_a_matching_pair():
+    tree = _tree("reed", "moss")
+    contracts = {
+        "reed": _counter("reed", 2, "reset", deps=["moss"]),
+        "moss": _counter("moss", 2, "reset"),
+    }
+    suites = {"reed": _cases("reed", 1), "moss": _cases("moss", 2)}
+    report = analyze_project(tree, contracts, suites)
+
+    _assert_mismatches(report, "reed", versions=(2, 1))
+    _assert_gap(report, "moss", FindingSeverity.warning, "reset")
+
+
+def test_version_error_does_not_hide_a_missing_child_dependency():
+    tree = _tree("reed", "moss")
+    contracts = {cid: _counter(cid, 2) for cid in tree.nodes}
+    suites = {"reed": _cases("reed", 1), "moss": _cases("moss", 2)}
+    report = analyze_project(tree, contracts, suites)
+
+    assert len(report.errors) == 2
+    assert all(f.component_id == "reed" and f.category == FindingCategory.consistency
+               for f in report.errors)
+    assert any("missing dependencies" in f.description and "moss" in f.description
+               for f in report.errors)
+    assert any("contract_version" in f.description for f in report.errors)
+
+
+def test_tree_key_wins_even_when_both_files_agree_with_the_node_field():
+    tree = _tree("birch")
+    tree.nodes["birch"].component_id = "ash"
+    report = analyze_project(
+        tree, {"birch": _counter("ash", 6, "reset")}, {"birch": _cases("ash", 6)},
+    )
+
+    _assert_mismatches(report, "birch", contract_id="ash", suite_id="ash")
+    assert _coverage(report) == []
+
+
+def test_both_ids_and_version_are_three_distinct_errors():
+    contracts = {"birch": _counter("ash", 6)}
+    suites = {"birch": _cases("elm", 5)}
+    report = analyze_project(_tree("birch"), contracts, suites)
+
+    _assert_mismatches(report, "birch", contract_id="ash", suite_id="elm", versions=(6, 5))
+    assert report.summary == "3 error(s), 0 warning(s), 0 info(s)"
+    assert contracts == {"birch": _counter("ash", 6)}
+    assert suites == {"birch": _cases("elm", 5)}
+
+
+@pytest.mark.parametrize("json_output", [True, False], ids=["json", "markdown"])
+def test_reopened_project_reports_only_oak(tmp_project: ProjectManager, capsys, json_output):
+    tmp_project.save_tree(_tree("pine", "oak"))
+    paths = [
+        tmp_project.tree_path,
+        tmp_project.save_contract(_counter("pine", 3, deps=["oak"])),
+        tmp_project.save_contract(_counter("oak", 4)),
+        tmp_project.save_test_suite(_cases("pine", 3)),
+        tmp_project.save_test_suite(_cases("oak", 3)),
+    ]
+    # Preserve even formatting that would be lost by saving the models again.
+    for path in paths:
+        path.write_bytes(path.read_bytes() + b"\n")
+    before = {path: path.read_bytes() for path in paths}
+
+    cmd_analyze(argparse.Namespace(
+        project_dir=str(tmp_project.project_dir), json_output=json_output,
+    ))
+    output = capsys.readouterr().out
+    assert {path: path.read_bytes() for path in paths} == before
+    saved = ProjectManager(tmp_project.project_dir).load_analysis()
+    assert isinstance(saved, AnalysisReport)
+    assert len(saved.errors) == 1
+    _assert_mismatches(saved, "oak", versions=(4, 3))
+    if json_output:
+        assert AnalysisReport.model_validate_json(output) == saved
+    else:
+        assert "## ERRORS (1)" in output
+        assert f"[oak] [consistency] {saved.errors[0].description}" in output
+        assert "[pine] [consistency]" not in output
+
+
+def test_repeated_analysis_does_not_run_the_suite_serializer():
+    class WillowSuite(ContractTestSuite):
+        _journal = PrivateAttr(default_factory=lambda: (Lock(), []))
+
+        @field_serializer("contract_version")
+        def record_version(self, value: int) -> int:
+            lock, history = self._journal
+            with lock:
+                history.append(value)
+            return value
+
+    tree = _tree("willow")
+    contracts = {"willow": _counter("willow", 4)}
+    suite = WillowSuite(
+        component_id="willow", contract_version=3, test_cases=_cases("willow", 3).test_cases,
+    )
+    suites: dict[str, ContractTestSuite] = {"willow": suite}
+    _, history = suite._journal
+    reports = [analyze_project(tree, contracts, suites) for _ in range(2)]
+
+    assert history == []
+    assert suite._journal[1] is history
+    assert suite.contract_version == 3
+    assert contracts["willow"].version == 4
+    for report in reports:
+        _assert_mismatches(report, "willow", versions=(4, 3))
+
+
+def test_analysis_reads_only_public_model_fields(monkeypatch):
+    tree = _tree("fern")
+    contracts = {"fern": _counter("fern", 4)}
+    suites = {"fern": _cases("fern", 3)}
+
+    def unexpected_call(*args, **kwargs):
+        pytest.fail("Analysis must read the model fields directly")
+
+    for model in (DecompositionTree, ComponentContract, ContractTestSuite):
+        monkeypatch.setattr(model, "__pydantic_private__", property(unexpected_call))
+        for method in ("__copy__", "__deepcopy__", "model_copy", "model_dump", "model_dump_json"):
+            monkeypatch.setattr(model, method, unexpected_call)
+
+    report = analyze_project(tree, contracts, suites)
+    _assert_mismatches(report, "fern", versions=(4, 3))
