@@ -31,6 +31,8 @@ Thumbs.db
 
 # Project runtime state (generated per-project, not checked in)
 .pact/
+*.meta.json
+!*.meta.json/
 
 # Secrets
 .env
