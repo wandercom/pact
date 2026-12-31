@@ -393,7 +393,38 @@ _CLASS_DEF_TYPES = {
 _IMPL_TYPES = {"impl_item"}
 
 
-def _walk_tree_sitter(node, rel_path: str, symbols: list[TreeSitterSymbol]) -> None:
+def _python_external_names(class_node) -> set[str]:
+    """Collect global and nonlocal names across branches in this class scope."""
+    names: set[str] = set()
+    pending = list(class_node.children)
+    while pending:
+        node = pending.pop()
+        if node.type in ("global_statement", "nonlocal_statement"):
+            for child in node.children:
+                if child.type == "identifier" and child.text:
+                    names.add(child.text.decode("utf-8", errors="replace"))
+        elif node.type not in _FUNC_DEF_TYPES and node.type not in _CLASS_DEF_TYPES:
+            pending.extend(node.children)
+    return names
+
+
+def _js_method_owner(node) -> str:
+    """Only a direct member of a named JS/TS class has a class owner."""
+    body = node.parent
+    if not body or body.type != "class_body":
+        return ""
+    owner = body.parent
+    if owner and owner.type in ("class_declaration", "abstract_class_declaration", "class"):
+        for child in owner.children:
+            if child.type in ("identifier", "type_identifier"):
+                return (child.text or b"").decode("utf-8", errors="replace")
+    return ""
+
+
+def _walk_tree_sitter(
+    node, rel_path: str, symbols: list[TreeSitterSymbol],
+    python_scope: tuple[str, set[str]] | None = None,
+) -> None:
     """Recursively walk a tree-sitter AST and extract definitions."""
     if node.type in _FUNC_DEF_TYPES:
         name = ""
@@ -413,7 +444,17 @@ def _walk_tree_sitter(node, rel_path: str, symbols: list[TreeSitterSymbol]) -> N
             p = node.parent
             if p and p.type in ("block", "declaration_list"):
                 p = p.parent
-            if p and p.type in _CLASS_DEF_TYPES:
+
+            if node.type == "function_definition" and python_scope is not None:
+                class_name, external_names = python_scope
+                if class_name and name not in external_names:
+                    parent_name = class_name
+                    parent_kind = "class"
+            elif node.type == "method_definition":
+                parent_name = _js_method_owner(node)
+                if parent_name:
+                    parent_kind = "class"
+            elif p and p.type in _CLASS_DEF_TYPES:
                 for child in p.children:
                     if child.type in ("identifier", "type_identifier"):
                         parent_name = child.text.decode("utf-8", errors="replace")
@@ -437,12 +478,18 @@ def _walk_tree_sitter(node, rel_path: str, symbols: list[TreeSitterSymbol]) -> N
                 parent_kind=parent_kind,
             ))
 
+        # A local function never inherits the enclosing method's class.
+        python_scope = None
+
     elif node.type in _CLASS_DEF_TYPES:
         name = ""
         for child in node.children:
             if child.type in ("identifier", "type_identifier"):
                 name = child.text.decode("utf-8", errors="replace")
                 break
+
+        if node.type == "class_definition":
+            python_scope = (name, _python_external_names(node))
 
         if name:
             symbols.append(TreeSitterSymbol(
@@ -471,7 +518,7 @@ def _walk_tree_sitter(node, rel_path: str, symbols: list[TreeSitterSymbol]) -> N
 
     # Recurse into children
     for child in node.children:
-        _walk_tree_sitter(child, rel_path, symbols)
+        _walk_tree_sitter(child, rel_path, symbols, python_scope)
 
 
 def run_tree_sitter(root: Path, language: str = "python") -> list[TreeSitterSymbol]:
