@@ -528,6 +528,29 @@ def _analysis_complete(analysis: CodebaseAnalysis) -> bool:
     return True
 
 
+def _tests_complete(module_name: str, suite: ContractTestSuite) -> bool:
+    """Check the rewritten test file before publishing the module's outputs."""
+    if not suite.generated_code.strip():
+        logger.warning("No executable tests generated for %s", module_name)
+        return False
+    if suite.test_language != "python":
+        return True
+
+    # Compile the bytes we publish without inheriting this module's future flags.
+    try:
+        compile(
+            suite.generated_code.encode("utf-8"), _test_filename(suite), "exec",
+            dont_inherit=True,
+        )
+    except (SyntaxError, ValueError, RecursionError, OverflowError) as exc:
+        logger.warning(
+            "Cannot compile generated tests for %s: %s: %s",
+            module_name, type(exc).__name__, exc,
+        )
+        return False
+    return True
+
+
 async def run_test_gen(
     project_path: str | Path,
     language: str = "python",
@@ -640,8 +663,7 @@ async def run_test_gen(
             suite = await generate_tests_for_contract(
                 agent, contract, source_code, module_name, language,
             )
-            if not suite.generated_code.strip():
-                logger.warning("No executable tests generated for %s", module_name)
+            if not _tests_complete(module_name, suite):
                 del contracts[module_name]
                 continue
             test_suites[module_name] = suite
