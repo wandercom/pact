@@ -12,13 +12,18 @@ kindex:      Persistent knowledge graph. Pulls existing project context.
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import os
 import shutil
 import subprocess
 import tempfile
+from codecs import getincrementaldecoder
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
+from tokenize import detect_encoding
+from unicodedata import normalize
 
 from pact.schemas_testgen import (
     CallGraphEntry,
@@ -393,17 +398,120 @@ _CLASS_DEF_TYPES = {
 _IMPL_TYPES = {"impl_item"}
 
 
-def _walk_tree_sitter(node, rel_path: str, symbols: list[TreeSitterSymbol]) -> None:
+class _PythonScopes:
+    """Python bindings for one source file, independent of tree-sitter's physical lines."""
+
+    def __init__(self, source: bytes) -> None:
+        self._classes: dict[str, dict[int, set[str]]] = {}
+        self._rows: dict[int, int] = {}
+        self.encoding = "utf-8"
+        try:
+            # Python handles the encoding cookie and end of input on the original bytes.
+            self._visit(ast.parse(source), None)
+        except (SyntaxError, ValueError, OverflowError, RecursionError):
+            self._classes.clear()
+            return
+
+        # Read the ASCII cookie even if the rest of the comment uses that encoding.
+        try:
+            with TextIOWrapper(BytesIO(source), encoding="utf-8", errors="replace") as header:
+                self.encoding, _ = detect_encoding(lambda: header.readline().encode("utf-8"))
+        except SyntaxError:
+            return
+
+        if self.encoding not in ("utf-8", "utf-8-sig"):
+            self._map_class_lines(source)
+
+    def _map_class_lines(self, source: bytes) -> None:
+        """Decoding can join lines, even hiding a class inside a comment."""
+        # Only repeated names need positions. Stop at the last such class so a
+        # trailing partial character never determines how a declaration binds.
+        pending = {line for scopes in self._classes.values() if len(scopes) > 1 for line in scopes}
+        if not pending:
+            return
+
+        lines = BytesIO(source.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
+        logical = 1
+        try:
+            decoder = getincrementaldecoder(self.encoding)()
+            for physical, raw in enumerate(lines, 1):
+                if logical in pending:
+                    self._rows[physical] = logical
+                    pending.remove(logical)
+                    if not pending:
+                        break
+                logical += decoder.decode(raw).count("\n")
+        except (LookupError, UnicodeError):
+            self._rows.clear()
+
+    def declarations(self, name: str, line: int) -> set[str] | None:
+        scopes = self._classes.get(normalize("NFKC", name), {})
+        if len(scopes) == 1:
+            return next(iter(scopes.values()))
+        return scopes.get(self._rows.get(line, line))
+
+    def _visit(self, node: ast.AST, names: set[str] | None) -> None:
+        if isinstance(node, ast.ClassDef):
+            names = set()
+            self._classes.setdefault(node.name, {})[node.lineno] = names
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names = None
+        elif names is not None and isinstance(node, (ast.Global, ast.Nonlocal)):
+            names.update(node.names)
+
+        for child in ast.iter_child_nodes(node):
+            if not isinstance(child, ast.expr):
+                self._visit(child, names)
+
+
+def _python_binding(name: str, owner: str) -> str:
+    """Apply Python's identifier normalization and class-private name mangling."""
+    name = normalize("NFKC", name)
+    if name.startswith("__") and not name.endswith("__"):
+        prefix = normalize("NFKC", owner).lstrip("_")
+        if prefix:
+            return f"_{prefix}{name}"
+    return name
+
+
+def _decode_identifier(text: bytes, encoding: str) -> str:
+    try:
+        return text.decode(encoding)
+    except (UnicodeError, LookupError):
+        # Error recovery can leave a partial token, even in a valid source file.
+        return text.decode("utf-8", errors="replace")
+
+
+def _tree_sitter_declarations(node, encoding: str) -> set[str]:
+    """Recover declarations from a class subtree when Python cannot parse the file."""
+    names: set[str] = set()
+    pending = list(node.children)
+    while pending:
+        child = pending.pop()
+        if child.type in ("global_statement", "nonlocal_statement"):
+            names.update(
+                _decode_identifier(part.text, encoding)
+                for part in child.children if part.type == "identifier" and part.text
+            )
+        elif child.type not in ("function_definition", "class_definition"):
+            pending.extend(child.children)
+    return names
+
+
+def _walk_tree_sitter(
+    node,
+    rel_path: str,
+    symbols: list[TreeSitterSymbol],
+    python_scopes: _PythonScopes | None = None,
+    declarations: set[str] | None = None,
+) -> None:
     """Recursively walk a tree-sitter AST and extract definitions."""
+    encoding = python_scopes.encoding if python_scopes else "utf-8"
     if node.type in _FUNC_DEF_TYPES:
         name = ""
         for child in node.children:
-            if child.type == "identifier":
-                name = child.text.decode("utf-8", errors="replace")
-                break
-            # TypeScript/JS: property_identifier for methods
-            if child.type == "property_identifier":
-                name = child.text.decode("utf-8", errors="replace")
+            if child.type in ("identifier", "property_identifier"):
+                name = _decode_identifier(child.text, encoding)
                 break
 
         if name:
@@ -411,14 +519,23 @@ def _walk_tree_sitter(node, rel_path: str, symbols: list[TreeSitterSymbol]) -> N
             parent_name = ""
             parent_kind = ""
             p = node.parent
-            if p and p.type in ("block", "declaration_list"):
+            if node.type == "function_definition":
+                while p and p.type not in ("class_definition", "function_definition", "module", "lambda"):
+                    p = p.parent
+            elif node.type == "method_definition" and p and p.type == "class_body":
                 p = p.parent
-            if p and p.type in _CLASS_DEF_TYPES:
+            elif p and p.type in ("block", "declaration_list"):
+                p = p.parent
+            if p and (p.type in _CLASS_DEF_TYPES or p.type in ("class", "abstract_class_declaration")):
                 for child in p.children:
                     if child.type in ("identifier", "type_identifier"):
-                        parent_name = child.text.decode("utf-8", errors="replace")
+                        parent_name = _decode_identifier(child.text, encoding)
                         parent_kind = "class"
                         break
+                if node.type in ("function_definition", "method_definition") and (
+                    not parent_name or (declarations and _python_binding(name, parent_name) in declarations)
+                ):
+                    parent_name = parent_kind = ""
             elif p and p.type in _IMPL_TYPES:
                 # Rust impl blocks — find the type being implemented
                 for child in p.children:
@@ -441,8 +558,14 @@ def _walk_tree_sitter(node, rel_path: str, symbols: list[TreeSitterSymbol]) -> N
         name = ""
         for child in node.children:
             if child.type in ("identifier", "type_identifier"):
-                name = child.text.decode("utf-8", errors="replace")
+                name = _decode_identifier(child.text, encoding)
                 break
+
+        if node.type == "class_definition":
+            names = python_scopes.declarations(name, node.start_point[0] + 1) if python_scopes else None
+            if names is None:
+                names = _tree_sitter_declarations(node, encoding)
+            declarations = {_python_binding(n, name) for n in names}
 
         if name:
             symbols.append(TreeSitterSymbol(
@@ -471,7 +594,7 @@ def _walk_tree_sitter(node, rel_path: str, symbols: list[TreeSitterSymbol]) -> N
 
     # Recurse into children
     for child in node.children:
-        _walk_tree_sitter(child, rel_path, symbols)
+        _walk_tree_sitter(child, rel_path, symbols, python_scopes, declarations)
 
 
 def run_tree_sitter(root: Path, language: str = "python") -> list[TreeSitterSymbol]:
@@ -524,7 +647,8 @@ def run_tree_sitter(root: Path, language: str = "python") -> list[TreeSitterSymb
             except ValueError:
                 rel_path = str(fpath)
 
-            _walk_tree_sitter(tree.root_node, rel_path, symbols)
+            python_scopes = _PythonScopes(source) if language == "python" else None
+            _walk_tree_sitter(tree.root_node, rel_path, symbols, python_scopes)
 
     logger.info("tree-sitter: %d symbols from %s", len(symbols), root)
     return symbols
