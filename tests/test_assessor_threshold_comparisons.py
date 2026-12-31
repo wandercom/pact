@@ -12,7 +12,6 @@ from pact.assessor import DEFAULT_THRESHOLDS, assess_codebase, render_assessment
 from pact.schemas_assess import AssessmentCategory
 from pact.schemas_tasks import FindingSeverity
 
-
 ORIGINAL_DEFAULTS = DEFAULT_THRESHOLDS.copy()
 
 
@@ -240,3 +239,83 @@ def test_seeded_threshold_actions(tmp_path):
             _check_depth(report, (settings or {}).get("shallow_depth_ratio", 5))
         else:
             _check_readers(report, case, (settings or {}).get("hub_fan_in_warning", 8))
+
+
+@pytest.mark.parametrize(("initializer", "reader", "extra", "targets"), [
+    (
+        "core = 'package value'  # supplied by the initializer\n",
+        "from sample import core\n",
+        {"sample.py": "value = 1\n"},
+        ["__init__.py"],
+    ),
+    (
+        "",
+        "from sample.helpers import core\n",
+        {"helpers.py": "core = 1\n", "helpers/core.py": "value = 1\n"},
+        ["helpers.py"],
+    ),
+    (
+        "ready = True\n",
+        "ready = False\nfrom . import ready\nif ready:\n    from . import core\n",
+        {},
+        ["__init__.py", "core.py"],
+    ),
+    (
+        "ready = False\n",
+        "ready = True\nfrom . import ready\nif ready:\n    from . import core\n",
+        {},
+        ["__init__.py"],
+    ),
+    (
+        "try:\n    core = 1\n    import optional_backend\nexcept ImportError:\n    pass\n",
+        "from sample import core\n",
+        {},
+        ["__init__.py"],
+    ),
+    (
+        "try:\n    import json as core\nexcept ImportError:\n    raise\n",
+        "from sample import core\n",
+        {},
+        ["__init__.py"],
+    ),
+    (
+        TYPE_IMPORT + "if TYPE_CHECKING is False and not TYPE_CHECKING:\n    core = 1\n",
+        "from sample import core\n",
+        {},
+        ["__init__.py"],
+    ),
+    (
+        "from contextlib import nullcontext\nwith nullcontext(1) as core:\n    pass\n",
+        "from sample import core\n",
+        {},
+        ["__init__.py"],
+    ),
+    (
+        "import sys\nif sys.platform == 'win32':\n    from . import win as core\n"
+        "else:\n    from . import unix as core\n",
+        "from sample import core\n",
+        {"win.py": "value = 1\n", "unix.py": "value = 2\n"},
+        ["unix.py", "win.py"],
+    ),
+])
+def test_runtime_import_targets(tmp_path, initializer, reader, extra, targets):
+    root = _project(tmp_path, Readers(initializer, reader=reader))
+    for name, source in extra.items():
+        path = root / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(source)
+    report = assess_codebase(root, thresholds={"hub_fan_in_warning": 5})
+    modules = {m.path: m for m in report.module_metrics}
+    for i in range(6):
+        assert modules[f"read{i}.py"].imports == targets
+    assert sorted(
+        f.module_path for f in report.findings if f.category == AssessmentCategory.hub_dependency
+    ) == [name for name in targets if name in modules]
+
+
+def test_initializer_import_before_rebinding(tmp_path):
+    root = _project(tmp_path, Readers("from . import core\ncore = 'now a package attribute'\n"))
+    modules = {m.path: m for m in assess_codebase(root).module_metrics}
+    assert modules["__init__.py"].imports == ["core.py"]
+    assert modules["core.py"].fan_in == 1
+    assert modules["__init__.py"].fan_in == 6

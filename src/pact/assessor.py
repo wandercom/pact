@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import logging
+from collections.abc import Sequence
 from importlib.util import resolve_name
 from pathlib import Path
 
@@ -167,10 +168,16 @@ def _resolve_import(
 
 # A binding records a dotted import, a known boolean, or an opaque local
 # value (None). Absence means the name is not definitely bound.
-_Bindings = dict[str, str | bool | None]
+_Origin = str | bool | None
+_Value = _Origin | frozenset[_Origin]
+_Bindings = dict[str, _Value]
 
 
-def _binding_value(expr: ast.expr, bindings: _Bindings) -> str | bool | None:
+def _origins(value: _Value) -> frozenset[_Origin]:
+    return value if isinstance(value, frozenset) else frozenset([value])
+
+
+def _binding_value(expr: ast.expr, bindings: _Bindings) -> _Value:
     if isinstance(expr, ast.Name):
         return bindings.get(expr.id)
     if isinstance(expr, ast.Attribute):
@@ -178,7 +185,9 @@ def _binding_value(expr: ast.expr, bindings: _Bindings) -> str | bool | None:
         if isinstance(base, str):
             return f"{base}.{expr.attr}"
     if isinstance(expr, ast.Constant):
-        return bool(expr.value)
+        return expr.value if isinstance(expr.value, bool) else None
+    if isinstance(expr, (ast.Compare, ast.BoolOp)):
+        return _guard_value(expr, bindings)
     if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
         value = _guard_value(expr.operand, bindings)
         if value is not None:
@@ -187,6 +196,32 @@ def _binding_value(expr: ast.expr, bindings: _Bindings) -> str | bool | None:
 
 
 def _guard_value(expr: ast.expr, bindings: _Bindings) -> bool | None:
+    if isinstance(expr, ast.Constant):
+        return bool(expr.value)
+    if isinstance(expr, ast.BoolOp):
+        decisive = isinstance(expr.op, ast.Or)
+        unknown = False
+        for operand in expr.values:
+            result = _guard_value(operand, bindings)
+            if result is decisive:
+                return decisive
+            unknown |= result is None
+        return None if unknown else not decisive
+    if isinstance(expr, ast.Compare):
+        if len(expr.ops) != 1:
+            return None
+        left = _binding_value(expr.left, bindings)
+        right = _binding_value(expr.comparators[0], bindings)
+        if left == "typing.TYPE_CHECKING":
+            left = False
+        if right == "typing.TYPE_CHECKING":
+            right = False
+        if isinstance(left, bool) and isinstance(right, bool):
+            if isinstance(expr.ops[0], (ast.Is, ast.Eq)):
+                return left == right
+            if isinstance(expr.ops[0], (ast.IsNot, ast.NotEq)):
+                return left != right
+        return None
     value = _binding_value(expr, bindings)
     if value == "typing.TYPE_CHECKING":
         return False
@@ -203,79 +238,119 @@ def _target_names(target: ast.expr) -> list[str]:
     return []
 
 
-def _common_bindings(paths: list[_Bindings]) -> _Bindings:
+def _common_bindings(paths: Sequence[_Bindings | None]) -> _Bindings | None:
     """Keep names supplied on every path, even when their values differ."""
-    common = paths[0].copy()
-    for path in paths[1:]:
+    completed = [path for path in paths if path is not None]
+    if not completed:
+        return None
+    common = completed[0].copy()
+    for path in completed[1:]:
         for name in list(common):
             if name not in path:
                 del common[name]
             elif path[name] != common[name]:
-                common[name] = None
+                common[name] = _origins(common[name]) | _origins(path[name])
     return common
 
 
-def _analyze_block(
-    body: list[ast.stmt],
-    package: str,
-    initial: _Bindings,
-    imports: list[ast.Import | ast.ImportFrom],
-) -> _Bindings:
-    """Collect reachable imports and track bindings only at module scope."""
-    bindings = initial.copy()
-    for stmt in body:
-        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
-            imports.append(stmt)
-        elif not isinstance(stmt, (ast.If, ast.Try)):
-            # Nested imports count as dependencies, but local names do not
-            # become package exports.
-            imports.extend(
-                node for node in ast.walk(stmt)
-                if isinstance(node, (ast.Import, ast.ImportFrom))
-            )
+class _ModuleAnalysis:
+    """Track module scope separately from the enclosing package's namespace."""
 
-        if isinstance(stmt, ast.Import):
-            for alias in stmt.names:
-                top = alias.name.split(".")[0]
-                bindings[alias.asname or top] = alias.name if alias.asname else top
-        elif isinstance(stmt, ast.ImportFrom):
-            base = _import_base(stmt, package)
-            for alias in stmt.names:
-                if base == package and alias.name in bindings:
-                    bindings[alias.asname or alias.name] = bindings[alias.name]
-                else:
-                    bindings[alias.asname or alias.name] = f"{base}.{alias.name}"
-        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            bindings[stmt.name] = None
-        elif isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            if stmt.value is None:
+    def __init__(self, package: str, initializer: bool, exports: _Bindings):
+        self.package = package
+        self.initializer = initializer
+        self.exports = exports
+        self.imports: list[ast.Import | ast.ImportFrom] = []
+        self.at_import: dict[ast.ImportFrom, _Bindings] = {}
+
+    def block(
+        self,
+        body: list[ast.stmt],
+        initial: _Bindings,
+        failures: list[_Bindings] | None = None,
+    ) -> _Bindings | None:
+        """Return bindings on normal exit, or None for an unconditional raise."""
+        bindings = initial.copy()
+        for stmt in body:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                self.imports.append(stmt)
+                scope: _Bindings = {}
+                base = ""
+                if isinstance(stmt, ast.ImportFrom):
+                    base = _import_base(stmt, self.package)
+                    if base == self.package:
+                        scope = bindings if self.initializer else self.exports
+                        if self.initializer:
+                            self.at_import[stmt] = bindings.copy()
+                for alias in stmt.names:
+                    if failures is not None:
+                        failures.append(bindings.copy())
+                    if isinstance(stmt, ast.Import):
+                        top = alias.name.split(".")[0]
+                        bindings[alias.asname or top] = alias.name if alias.asname else top
+                    else:
+                        bindings[alias.asname or alias.name] = scope.get(
+                            alias.name, f"{base}.{alias.name}",
+                        )
                 continue
-            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
-            origin = _binding_value(stmt.value, bindings)
-            for target in targets:
-                for name in _target_names(target):
-                    bindings[name] = origin if isinstance(target, ast.Name) else None
-        elif isinstance(stmt, ast.Delete):
-            for target in stmt.targets:
-                for name in _target_names(target):
-                    bindings.pop(name, None)
-        elif isinstance(stmt, ast.If):
-            condition = _guard_value(stmt.test, bindings)
-            if condition is None:
-                bindings = _common_bindings([
-                    _analyze_block(stmt.body, package, bindings, imports),
-                    _analyze_block(stmt.orelse, package, bindings, imports),
-                ])
-            else:
-                branch = stmt.body if condition else stmt.orelse
-                bindings = _analyze_block(branch, package, bindings, imports)
-        elif isinstance(stmt, ast.Try):
-            success = _analyze_block(stmt.body, package, bindings, imports)
-            paths = [_analyze_block(stmt.orelse, package, success, imports)]
-            for handler in stmt.handlers:
-                paths.append(_analyze_block(handler.body, package, bindings, imports))
-            bindings = _analyze_block(stmt.finalbody, package, _common_bindings(paths), imports)
-    return bindings
+            if not isinstance(stmt, (ast.If, ast.Try, ast.With, ast.AsyncWith)):
+                # Function-local imports count as edges, never as exports.
+                self.imports.extend(
+                    node for node in ast.walk(stmt)
+                    if isinstance(node, (ast.Import, ast.ImportFrom))
+                )
+
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bindings[stmt.name] = None
+            elif isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                if stmt.value is None:
+                    continue
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                origin = _binding_value(stmt.value, bindings)
+                for target in targets:
+                    for name in _target_names(target):
+                        bindings[name] = origin if isinstance(target, ast.Name) else None
+            elif isinstance(stmt, ast.Delete):
+                for target in stmt.targets:
+                    for name in _target_names(target):
+                        bindings.pop(name, None)
+            elif isinstance(stmt, ast.Raise):
+                if failures is not None:
+                    failures.append(bindings.copy())
+                return None
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    if item.optional_vars:
+                        for name in _target_names(item.optional_vars):
+                            bindings[name] = None
+                bindings = self.block(stmt.body, bindings, failures)
+            elif isinstance(stmt, ast.If):
+                condition = _guard_value(stmt.test, bindings)
+                if condition is None:
+                    bindings = _common_bindings([
+                        self.block(stmt.body, bindings, failures),
+                        self.block(stmt.orelse, bindings, failures),
+                    ])
+                else:
+                    branch = stmt.body if condition else stmt.orelse
+                    bindings = self.block(branch, bindings, failures)
+            elif isinstance(stmt, ast.Try):
+                # A failed import leaves earlier assignments intact.
+                failed: list[_Bindings] = []
+                success = self.block(stmt.body, bindings, failed)
+                paths: list[_Bindings | None] = []
+                if success is not None:
+                    paths.append(self.block(stmt.orelse, success, failures))
+                before_error = _common_bindings(failed) if failed else bindings
+                if before_error is not None:
+                    for handler in stmt.handlers:
+                        paths.append(self.block(handler.body, before_error, failures))
+                bindings = _common_bindings(paths)
+                if bindings is not None:
+                    bindings = self.block(stmt.finalbody, bindings, failures)
+            if bindings is None:
+                return None
+        return bindings
 
 
 def _build_import_graph(
@@ -302,12 +377,14 @@ def _build_import_graph(
         for parent in path.relative_to(root).parents
     }
     exports: dict[str, _Bindings] = {}
-    imports: dict[str, list[ast.Import | ast.ImportFrom]] = {}
-    for mod_path in sorted(set(modules) | {p for p in initializers if p.is_file()}):
+    analyses: dict[str, _ModuleAnalysis] = {}
+    files = set(modules) | {p for p in initializers if p.is_file()}
+    # Analyze initializers first so readers can evaluate imported guards.
+    for mod_path in sorted(files, key=lambda path: (path.name != "__init__.py", path)):
         dotted = _module_path_to_import_name(mod_path, root)
         rel = str(mod_path.relative_to(root))
         if dotted:
-            known_modules[dotted] = rel
+            known_modules.setdefault(dotted, rel)
         known_modules[f"{root_pkg}.{dotted}" if dotted else root_pkg] = rel
 
         try:
@@ -316,15 +393,20 @@ def _build_import_graph(
             continue
 
         package = ".".join((root_pkg, *mod_path.relative_to(root).parent.parts))
-        imports[rel] = []
-        bindings = _analyze_block(tree.body, package, {}, imports[rel])
-        if mod_path.name == "__init__.py":
-            exports[rel] = bindings
+        init = str(mod_path.with_name("__init__.py").relative_to(root))
+        analysis = _ModuleAnalysis(package, rel == init, exports.get(init, {}))
+        analyses[rel] = analysis
+        bindings = analysis.block(tree.body, {})
+        if analysis.initializer:
+            exports[rel] = bindings or {}
 
     graph: dict[str, set[str]] = {m.path: set() for m in metrics.values()}
     for rel, targets in graph.items():
         package = ".".join((root_pkg, *Path(rel).parent.parts))
-        for node in imports.get(rel, []):
+        if rel not in analyses:
+            continue
+        analysis = analyses[rel]
+        for node in analysis.imports:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     target = _resolve_import(alias.name, known_modules)
@@ -334,21 +416,20 @@ def _build_import_graph(
 
             module_name = _import_base(node, package)
             base = _resolve_import(module_name, known_modules)
-            bindings = exports.get(base, {}) if base else {}
+            if base and Path(base).name != "__init__.py":
+                targets.add(base)
+                continue
+            bindings = analysis.at_import.get(node, exports.get(base, {}) if base else {})
             for alias in node.names:
-                name = alias.name
-                target = base
-                if name not in bindings:
-                    target = known_modules.get(f"{module_name}.{name}", base)
-                else:
-                    # Only a re-export of a child bypasses the initializer.
-                    origin = bindings[name]
+                child = f"{module_name}.{alias.name}"
+                for origin in _origins(bindings.get(alias.name, child)):
+                    target = base
                     if isinstance(origin, str):
                         parent = origin.rpartition(".")[0]
-                        if parent and known_modules.get(parent) == base:
+                        if parent == module_name or (base and known_modules.get(parent) == base):
                             target = known_modules.get(origin, base)
-                if target:
-                    targets.add(target)
+                    if target:
+                        targets.add(target)
         targets.discard(rel)
 
     return graph
