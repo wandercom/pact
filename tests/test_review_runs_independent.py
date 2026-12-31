@@ -192,7 +192,7 @@ def _isolated(output, *, limit=None, ascii_terminal=False, **kwargs):
     return json.loads(report.decode("ascii")), summary.decode(encoding)
 
 
-def test_failed_retry_replaces_approval_with_all_forty_findings():
+def _forty_findings():
     titles = [f"Missing validation for ‘postal_code’ in address form {i:02d}" for i in range(40)]
     findings = [{"severity": "critical", "title": title} for title in titles]
     payload = json.dumps(
@@ -201,6 +201,11 @@ def test_failed_retry_replaces_approval_with_all_forty_findings():
         separators=(",", ":"),
     )
     assert len(payload.encode("utf-8")) <= 4096
+    return titles, payload
+
+
+def test_failed_retry_replaces_approval_with_all_forty_findings():
+    titles, payload = _forty_findings()
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="") as folder:
         output = Path(folder).resolve()
         first, _ = _isolated(output, limit=4096, advocate=(0, _CLEAN, ""), claim="")
@@ -219,6 +224,58 @@ def test_failed_retry_replaces_approval_with_all_forty_findings():
             assert title.encode("utf-8") in raw
         compact = json.dumps(_saved(output), ensure_ascii=False, separators=(",", ":"))
         assert raw.strip() == compact.encode("utf-8")
+
+
+@pytest.mark.parametrize("encoding", ["ascii", "utf-8"])
+def test_redirected_cli_json_keeps_the_complete_retry(encoding):
+    titles, payload = _forty_findings()
+
+    def fake_run(command, **kwargs):
+        return _answer(command, (17, payload, "Input failed"), None)
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="") as folder:
+        output = _long_folder(Path(folder), 90)
+        argv = [
+            "pact", "review", str(output), "--advocate-only", "--output-dir", str(output), "--json",
+        ]
+        destination = output / "cli.json"
+        with destination.open("w", encoding=encoding) as stream, \
+             patch.object(sys, "stdout", stream), patch.object(sys, "argv", argv), \
+             _reviewers(fake_run), pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 1
+        raw = destination.read_bytes()
+        report = _saved(output)
+        assert json.loads(raw.decode(encoding)) == report
+        _check(report, "advocate", "failed", 17, "Input failed")
+        assert report["advocate"]["finding_titles"] == titles
+        if encoding == "utf-8":
+            assert len(raw) <= 4096
+            assert raw.strip() == (output / "review.json").read_bytes()
+
+
+@pytest.mark.parametrize("terminal", [False, True], ids=["redirected", "terminal"])
+def test_cli_json_can_fill_the_last_byte(tmp_path, terminal):
+    def fake_run(command, **kwargs):
+        return _answer(command, (17, None, "Input failed"), None)
+
+    _atomic_run(tmp_path, advocate=(17, None, "Input failed"), claim="")
+    shared = tmp_path / "review.json"
+    claim = "x" * (4096 - shared.stat().st_size)
+    argv = [
+        "pact", "review", str(tmp_path), "--advocate-only", "--claim", claim,
+        "--output-dir", str(tmp_path), "--json",
+    ]
+    destination = tmp_path / "cli.json"
+    with destination.open("w", encoding="utf-8") as stream, \
+         patch.object(stream, "isatty", return_value=terminal), \
+         patch.object(sys, "stdout", stream), patch.object(sys, "argv", argv), \
+         _reviewers(fake_run), pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+    assert shared.stat().st_size == 4096
+    assert _saved(tmp_path)["claim"] == claim
+    assert destination.read_bytes() == shared.read_bytes() + (b"\n" if terminal else b"")
 
 
 def test_partial_simulacrum_response_is_not_evidence(tmp_path):
@@ -519,7 +576,7 @@ def test_configured_simulacrum_receives_claim_immediately_after_quiet(tmp_path, 
     assert _saved(tmp_path) == report
 
 
-@pytest.mark.parametrize("wrapper", ["review-wrapper", "python-wrapper"])
+@pytest.mark.parametrize("wrapper", ["review-wrapper", "python-wrapper", "pact-sim"])
 def test_wrapper_can_take_the_packaged_module_as_a_fixed_argument(tmp_path, wrapper):
     prefix = [wrapper, "-m", "pact.vendor.simulacrum"]
 
@@ -539,6 +596,8 @@ def test_wrapper_can_take_the_packaged_module_as_a_fixed_argument(tmp_path, wrap
 
 @pytest.mark.parametrize("prefix", [
     ["pact-sim"],
+    [sys.executable, str(Path(review.__file__).parent / "vendor/simulacrum/runtime.py")],
+    [sys.executable, "-c", "from pact.vendor.simulacrum.runtime import main\nmain()"],
     [sys.executable, "-m", "pact.vendor.simulacrum"],
     [sys.executable, "-B", "-m", "pact.vendor.simulacrum"],
     [sys.executable, "-Bm", "pact.vendor.simulacrum"],
@@ -551,9 +610,11 @@ def test_configured_packaged_entry_points_still_parse_literal_claims(tmp_path, p
 
     def packaged(command, **kwargs):
         assert command[:len(prefix)] == prefix
+        assert command[-1] == "--help"
         stdout = io.StringIO()
         argv = ["pact-sim", *command[len(prefix):]]
-        with patch.object(sys, "argv", argv), patch.object(sys, "stdout", stdout):
+        with patch.dict("os.environ", kwargs["env"], clear=True), \
+             patch.object(sys, "argv", argv), patch.object(sys, "stdout", stdout):
             runtime.main()
         return subprocess.CompletedProcess(command, 0, stdout.getvalue(), "")
 
@@ -565,6 +626,54 @@ def test_configured_packaged_entry_points_still_parse_literal_claims(tmp_path, p
     answer.assert_called_once()
     assert answer.call_args.args[0] == "--help"
     assert report["ok"] is True
+    assert _saved(tmp_path) == report
+
+
+def test_standalone_simulacrum_still_supports_quiet_help(capsys):
+    from pact.vendor.simulacrum import runtime
+
+    with patch.dict("os.environ", {"PACT_SIMULACRUM_CMD": "pact-sim"}, clear=True), \
+         patch.object(sys, "argv", ["pact-sim", "--quiet", "--help"]), \
+         patch.object(runtime, "call_simulacrum") as answer, pytest.raises(SystemExit) as exc:
+        runtime.main()
+    assert exc.value.code == 0
+    answer.assert_not_called()
+    assert "usage:" in capsys.readouterr().out
+
+
+def _forwarding_command(*options):
+    script = (
+        "from pact.vendor.simulacrum import runtime\n"
+        "runtime.call_simulacrum = lambda question, *_: {'text': question}\n"
+        "runtime.main()"
+    )
+    prefix = [sys.executable, "-B", "-c", script, *options]
+    settings = {
+        "PACT_SIMULACRUM_CMD": shlex.join(prefix),
+        "PYTHONPATH": str(Path(review.__file__).resolve().parents[1]),
+    }
+    return prefix, settings
+
+
+@pytest.mark.parametrize("claim", ["--help", "--", "-h", "--quiet", "--temperature=-1", "Ready"])
+def test_forwarded_claim_reaches_packaged_runtime_in_child(tmp_path, claim):
+    prefix, settings = _forwarding_command()
+    with patch.dict("os.environ", settings, clear=True):
+        report = run_reviews(tmp_path, claim=claim, output_dir=tmp_path, run_advocate=False)
+    assert report["ok"] is True
+    result = _check(report, "simulacrum", "completed", 0)
+    assert result["command"] == [*prefix, "--quiet", claim]
+    assert Path(result["artifact"]).read_text(encoding="utf-8") == claim + "\n"
+    assert _saved(tmp_path) == report
+
+
+@pytest.mark.parametrize("option", ["-h", "--help", "--he"])
+def test_configured_help_is_not_a_completed_review(tmp_path, option):
+    _, settings = _forwarding_command(option)
+    with patch.dict("os.environ", settings, clear=True):
+        report = run_reviews(tmp_path, claim="Ready", output_dir=tmp_path, run_advocate=False)
+    assert report["ok"] is False
+    _check(report, "simulacrum", "failed", 2, option)
     assert _saved(tmp_path) == report
 
 
@@ -585,6 +694,42 @@ def test_retry_cannot_reuse_previous_clean_report(tmp_path):
     assert _saved(tmp_path) == retry
     assert Path(first["advocate"]["artifact"]).read_text(encoding="utf-8") == _CLEAN
     assert Path(completed["artifact"]).read_text(encoding="utf-8") == "Checked"
+
+
+@pytest.mark.parametrize("prior_approval", [False, True], ids=["fresh", "retry"])
+def test_cli_publishes_failure_after_target_rename(tmp_path, monkeypatch, capsys, prior_approval):
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "input.json"
+    target.write_text('{"example":1}', encoding="utf-8")
+    output = tmp_path / "reviews"
+    argv = ["pact", "review", "input.json", "--advocate-only", "--output-dir", "reviews", "--json"]
+
+    def approve(command, **kwargs):
+        return _answer(command, (0, _CLEAN, ""), None)
+
+    def rename_then_fail(command, **kwargs):
+        assert Path(command[2]) == target
+        target.rename(tmp_path / "moved.json")
+        return _answer(command, (17, None, "Input failed"), None)
+
+    with patch.object(sys, "argv", argv):
+        if prior_approval:
+            with _reviewers(approve):
+                cli.main()
+            first = json.loads(capsys.readouterr().out)
+            assert first["ok"] is True
+            _check(first, "advocate", "passed", 0)
+            assert _saved(output) == first
+        with _reviewers(rename_then_fail), _publications(output) as published, \
+             pytest.raises(SystemExit) as exc:
+            cli.main()
+    assert exc.value.code == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is False
+    _check(report, "advocate", "failed", 17, "Input failed")
+    assert _saved(output) == report
+    assert published == [report]
+    assert "error" not in report
 
 
 @pytest.mark.parametrize("advocate_code", [0, 17])
@@ -691,6 +836,8 @@ def test_persona_status_must_be_true_when_supplied(tmp_path, ok):
 @pytest.mark.parametrize("summary", [
     "Error, retry, and timeout paths look sound",
     "Error handling looks sound",
+    "Error\thandling looks sound",
+    "  eRrOr \t handling: sound",
     "Error? No, the input is valid.",
     "Error\u00a0handling looks sound",
 ])
@@ -704,6 +851,7 @@ def test_prose_beginning_with_error_is_not_a_failure(tmp_path, summary):
 
 @pytest.mark.parametrize("summary", [
     "Error", "Error: Cannot read input", "  eRrOr : Cannot read input  ",
+    "\tError\t:\tCannot read input", "Error\t\nCannot read input",
     "Error\nCannot read input", "ERROR\r\nCannot read input",
 ])
 def test_persona_error_summary_cannot_approve(tmp_path, summary):
@@ -905,6 +1053,95 @@ def test_review_json_target_is_not_replaced_by_its_own_review(tmp_path):
     report = _run(tmp_path, target=target, advocate=(0, _CLEAN, ""))
     assert target.read_bytes() == b'{"example":1}'
     assert report["ok"] is False
+
+
+@pytest.mark.parametrize("name", [
+    "advocate.json", "advocate.stdout.txt", "advocate.stderr.txt",
+    "simulacrum.md", "simulacrum.stderr.txt", "review.json",
+])
+def test_publication_preserves_another_running_reviews_target(tmp_path, name):
+    target = tmp_path / name
+    original = '{"example":1}'
+    target.write_text(original, encoding="utf-8")
+    output = tmp_path / "separate"
+    launch = subprocess.run
+
+    def publish_during_review(command, **kwargs):
+        assert Path(command[2]) == target
+        with patch.object(subprocess, "run", launch):
+            other, _ = _isolated(tmp_path, advocate=(0, _CLEAN, ""), simulacrum=(0, "Checked", ""))
+        assert target.read_text(encoding="utf-8") == original
+        if name == "review.json":
+            _publication_failed(other)
+        else:
+            assert other["ok"] is True
+            assert _saved(tmp_path) == other
+        return _answer(command, (0, _CLEAN, ""), None)
+
+    with _reviewers(publish_during_review):
+        report = run_reviews(target, output_dir=output, run_simulacrum=False)
+    assert report["ok"] is True
+    assert _saved(output) == report
+    assert target.read_text(encoding="utf-8") == original
+    # Once the reader finishes, ordinary replacements must still work.
+    retry = _atomic_run(tmp_path, advocate=(0, _CLEAN, ""), simulacrum=(0, "Other", ""))
+    assert retry["ok"] is True
+    assert target.read_text(encoding="utf-8") != original
+
+
+def test_review_of_read_only_input_can_publish_elsewhere(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    target = source / "advocate.json"
+    target.write_text("original", encoding="utf-8")
+    output = tmp_path / "reviews"
+    original_open = os.open
+
+    def read_only(path, flags, *args, **kwargs):
+        if flags & os.O_CREAT and Path(path).parent == source:
+            raise OSError(errno.EROFS, "Read-only file system", path)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", read_only)
+    report = _atomic_run(output, target=target, advocate=(0, _CLEAN, ""))
+    assert report["ok"] is True
+    assert target.read_text(encoding="utf-8") == "original"
+
+
+def test_unrelated_dotfiles_do_not_prevent_replacing_an_approval(tmp_path):
+    unrelated = tmp_path / ".r-example1"
+    unrelated.symlink_to(tmp_path / "missing")
+    (tmp_path / "review.json").write_text('{"ok":true}', encoding="utf-8")
+    report = _atomic_run(tmp_path, advocate=(17, None, "Input failed"))
+    _check(report, "advocate", "failed", 17, "Input failed")
+    assert report["ok"] is False
+    assert unrelated.is_symlink()
+
+
+@pytest.mark.parametrize("name", ["advocate.json", "review.json"])
+@pytest.mark.parametrize("move", [False, True], ids=["hard-link", "renamed"])
+def test_original_input_identity_survives_renaming_and_aliases(tmp_path, name, move):
+    target = tmp_path / "input.json"
+    target.write_text("original", encoding="utf-8")
+    destination = tmp_path / name
+
+    def fake_run(command, **kwargs):
+        if move:
+            target.rename(destination)
+        else:
+            destination.hardlink_to(target)
+        return _answer(command, (0, _CLEAN, ""), None)
+
+    with _reviewers(fake_run):
+        report = run_reviews(target, output_dir=tmp_path, run_simulacrum=False)
+    assert destination.read_text(encoding="utf-8") == "original"
+    _check(report, "advocate", "passed", 0)
+    if name == "review.json":
+        assert report["ok"] is False
+        assert "publish" in report["error"].lower()
+    else:
+        assert report["ok"] is True
+        assert _saved(tmp_path) == report
 
 
 def test_two_printed_response_paths_fit_and_remain_readable(tmp_path, path_boundary, capsys):

@@ -3007,7 +3007,7 @@ def cmd_handoff(args: argparse.Namespace) -> None:
 
 def cmd_review(args: argparse.Namespace) -> None:
     """Run Advocate and Simulacrum and persist their reports."""
-    from pact.review import render_review_summary, run_reviews
+    from pact.review import render_review_json, render_review_summary, run_reviews
 
     report = run_reviews(
         args.target,
@@ -3019,7 +3019,8 @@ def cmd_review(args: argparse.Namespace) -> None:
         timeout=args.timeout,
     )
     if args.json_output:
-        print(json.dumps(report, indent=2))
+        isatty = getattr(sys.stdout, "isatty", None)
+        print(render_review_json(report), end="\n" if isatty and isatty() else "")
     else:
         print(render_review_summary(report))
     if not report["ok"]:

@@ -11,16 +11,18 @@ does not pass these values through a shell.
 
 from __future__ import annotations
 
+import codecs
+import errno
+import fcntl
 import json
 import os
-import re
 import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,14 @@ from uuid import uuid4
 
 
 _SIMULACRUM_MODULE = "pact.vendor.simulacrum"
+_PUBLIC_NAMES = {
+    "advocate.json": "a",
+    "advocate.stdout.txt": "o",
+    "advocate.stderr.txt": "e",
+    "simulacrum.md": "s",
+    "simulacrum.stderr.txt": "d",
+    "review.json": "r",
+}
 
 
 def find_simulacrum_command() -> list[str]:
@@ -36,41 +46,6 @@ def find_simulacrum_command() -> list[str]:
     if configured:
         return shlex.split(configured)
     return [sys.executable, "-m", _SIMULACRUM_MODULE]
-
-
-def _uses_packaged_parser(command: list[str]) -> bool:
-    """Recognize Pact's console script and Python module entry points."""
-    executable = Path(command[0]).name.removesuffix(".exe")
-    if executable == "pact-sim":
-        return True
-    if command[0] != sys.executable and not re.fullmatch(
-        r"(?:pythonw?|pypy|py)(?:\d+(?:\.\d+)?[dt]?)?", executable,
-    ):
-        return False
-
-    # Only inspect interpreter options. A script, -c, or another -m can be
-    # a wrapper that takes the module name as one of its own arguments.
-    args = iter(command[1:])
-    for arg in args:
-        if not arg.startswith("-") or arg in {"-", "--"}:
-            break
-        if arg == "--check-hash-based-pycs":
-            next(args, None)
-            continue
-        # The first option taking a value ends a group, e.g. -Bm or -mpkg.
-        option = re.search(r"[cmWX]", arg)
-        if not option:
-            continue
-        if option[0] == "c":
-            break
-        value = arg[option.end():] or next(args, "")
-        if option[0] == "m":
-            return value in {
-                _SIMULACRUM_MODULE,
-                f"{_SIMULACRUM_MODULE}.__main__",
-                f"{_SIMULACRUM_MODULE}.runtime",
-            }
-    return False
 
 
 def _result(
@@ -94,12 +69,63 @@ def _result(
     }
 
 
+@contextmanager
+def _directory_lock(directory: Path, mode: int):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, mode)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _protect_target(stack: ExitStack, path: Path, info: os.stat_result) -> None:
+    """Register an input that another process could mistake for a public copy."""
+    name = path.name.lower()
+    if name not in _PUBLIC_NAMES or not stat.S_ISREG(info.st_mode):
+        return
+    try:
+        # Only registration excludes publishers. Multiple reviews of the
+        # same input can run together, each holding its own marker.
+        with _directory_lock(path.parent, fcntl.LOCK_EX):
+            if name != path.name and not os.path.samestat(path.with_name(name).lstat(), info):
+                return
+            marker = stack.enter_context(
+                tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{_PUBLIC_NAMES[name]}-")
+            )
+            fcntl.flock(marker, fcntl.LOCK_EX)
+    except OSError as exc:
+        # No replacement is possible in a read-only input directory.
+        if exc.errno not in {errno.ENOENT, errno.EROFS, errno.EACCES}:
+            raise
+
+
+def _check_readers(path: Path) -> None:
+    """Ignore abandoned markers after a process exits without cleanup."""
+    key = _PUBLIC_NAMES[path.name]
+    for marker in path.parent.glob(f".{key}-????????"):
+        try:
+            info = marker.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size or info.st_nlink != 1:
+                continue
+            fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise OSError(f"active review target: {path}") from exc
+        finally:
+            os.close(fd)
+
+
 class _ReviewFiles:
     """Keep each run's evidence independent of the public convenience copies."""
 
-    def __init__(self, directory: Path, target: Path) -> None:
+    def __init__(self, directory: Path, target: Path, target_info: os.stat_result) -> None:
         self.directory = directory
         self.target = target
+        self.target_info = target_info
         directory.mkdir(parents=True, exist_ok=True)
         # An eight-character directory plus a two-character filename fits
         # wherever /review.json fits. Use a/s for reports and o/e for streams.
@@ -107,11 +133,6 @@ class _ReviewFiles:
 
     def write(self, path: Path, data: bytes) -> None:
         """Only expose a complete file, even on a short write or close error."""
-        if path == self.target or path.is_symlink() or (
-            path.exists() and (not path.is_file() or path.samefile(self.target))
-        ):
-            raise OSError(f"unsafe to replace {path}")
-
         # Stage beside review.json, even for nested paths near the path limit.
         with tempfile.NamedTemporaryFile(
             dir=self.directory,
@@ -123,7 +144,20 @@ class _ReviewFiles:
             staged = Path(pending.name)
             if written != len(data) or staged.stat().st_size != len(data):
                 raise OSError(f"incomplete write to {path}")
-            staged.replace(path)
+            # The input can be renamed while the reviewer runs. Protect both
+            # its original name and its identity without reopening that name.
+            if path == self.target:
+                raise OSError(f"unsafe to replace {path}")
+            with suppress(FileNotFoundError):
+                current = path.lstat()
+                if not stat.S_ISREG(current.st_mode) or os.path.samestat(current, self.target_info):
+                    raise OSError(f"unsafe to replace {path}")
+            if path.parent == self.directory:
+                with _directory_lock(self.directory, fcntl.LOCK_SH):
+                    _check_readers(path)
+                    staged.replace(path)
+            else:
+                staged.replace(path)
 
     def copy(self, name: str, data: bytes) -> None:
         with suppress(OSError):
@@ -214,7 +248,7 @@ def _error_summary(summary: str) -> bool:
     lines = summary.lstrip().splitlines()
     if not lines:
         return False
-    label = lines[0].partition(":")[0].partition("\t")[0]
+    label = lines[0].partition(":")[0]
     return label.rstrip().lower() == "error"
 
 
@@ -307,12 +341,17 @@ def _run(
     timeout: int,
 ) -> dict[str, Any]:
     try:
+        env = _tool_env()
+        if tool == "Simulacrum":
+            # An override can forward its positional arguments to the packaged
+            # parser. Let that parser handle the literal without shifting argv.
+            env["_PACT_SIMULACRUM_REVIEW"] = "1"
         completed = subprocess.run(
             command,
             cwd=str(cwd),
             capture_output=True,
             timeout=timeout,
-            env=_tool_env(),
+            env=env,
         )
     except subprocess.TimeoutExpired:
         return _result(
@@ -385,6 +424,12 @@ def _run(
     return result
 
 
+def _review_json(report: dict[str, Any], *, ensure_ascii: bool = False) -> bytes:
+    """Keep the entire report compact, escaping any undecodable path bytes."""
+    text = json.dumps(report, ensure_ascii=ensure_ascii, separators=(",", ":"))
+    return text.encode("utf-8", errors="backslashreplace")
+
+
 def run_reviews(
     target: str | Path,
     *,
@@ -400,10 +445,12 @@ def run_reviews(
         raise ValueError("Review timeout must be greater than zero")
 
     target_path = Path(target).expanduser().resolve()
-    if not target_path.exists():
-        raise FileNotFoundError(f"Review target does not exist: {target_path}")
+    try:
+        target_info = target_path.stat()
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise FileNotFoundError(f"Review target does not exist: {target_path}") from exc
 
-    cwd = target_path if target_path.is_dir() else target_path.parent
+    cwd = target_path if stat.S_ISDIR(target_info.st_mode) else target_path.parent
     if output_dir:
         review_dir = Path(output_dir).expanduser().resolve()
     else:
@@ -420,18 +467,37 @@ def run_reviews(
         "simulacrum": _result(status="not_requested"),
         "ok": False,
     }
-    try:
-        files = _ReviewFiles(review_dir, target_path)
-    except OSError as exc:
-        report["error"] = f"Could not prepare review files in {review_dir}: {exc}"
-        for name, requested in (
-            ("advocate", run_advocate),
-            ("simulacrum", run_simulacrum),
-        ):
-            if requested:
-                report[name] = _result(status="failed", message=report["error"])
-        return report
+    with ExitStack() as stack:
+        try:
+            _protect_target(stack, target_path, target_info)
+            files = _ReviewFiles(review_dir, target_path, target_info)
+        except OSError as exc:
+            report["error"] = f"Could not prepare review files in {review_dir}: {exc}"
+            for name, requested in (
+                ("advocate", run_advocate),
+                ("simulacrum", run_simulacrum),
+            ):
+                if requested:
+                    report[name] = _result(status="failed", message=report["error"])
+            return report
 
+        return _collect_reviews(
+            files, report, cwd, run_advocate, run_simulacrum, advocate_provider, timeout,
+        )
+
+
+def _collect_reviews(
+    files: _ReviewFiles,
+    report: dict[str, Any],
+    cwd: Path,
+    run_advocate: bool,
+    run_simulacrum: bool,
+    advocate_provider: str,
+    timeout: int,
+) -> dict[str, Any]:
+    target_path = files.target
+    review_dir = files.directory
+    claim = report["claim"]
     requested_statuses: list[str] = []
 
     if run_advocate:
@@ -484,9 +550,7 @@ def run_reviews(
             )
         else:
             command = [*simulacrum, "--quiet"]
-            # Only the packaged parser needs an option terminator. Positional
-            # wrappers expect the claim immediately after --quiet.
-            if claim.startswith("-") and _uses_packaged_parser(simulacrum):
+            if claim.startswith("-") and simulacrum == [sys.executable, "-m", _SIMULACRUM_MODULE]:
                 command.append("--")
             command.append(claim)
             report["simulacrum"] = _run(
@@ -503,15 +567,18 @@ def run_reviews(
         status in {"passed", "completed"} for status in requested_statuses
     )
     try:
-        encoded = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
-        files.write(
-            review_dir / "review.json",
-            encoded.encode("utf-8", errors="backslashreplace"),
-        )
+        files.write(review_dir / "review.json", _review_json(report))
     except (OSError, ValueError) as exc:
         report["ok"] = False
         report["error"] = f"Could not publish review.json: {exc}"
     return report
+
+
+def render_review_json(report: dict[str, Any]) -> str:
+    """Use the saved representation on UTF-8 streams and valid JSON escapes elsewhere."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    ensure_ascii = codecs.lookup(encoding).name != "utf-8"
+    return _review_json(report, ensure_ascii=ensure_ascii).decode("utf-8")
 
 
 def render_review_summary(report: dict[str, Any]) -> str:
