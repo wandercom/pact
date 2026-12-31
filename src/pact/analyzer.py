@@ -6,6 +6,7 @@ No LLM calls required.
 
 from __future__ import annotations
 
+from decimal import Decimal
 
 from pact.schemas import (
     ComponentContract,
@@ -44,12 +45,39 @@ def _check_coverage(
     test_suites: dict[str, ContractTestSuite],
     counter: list[int],
 ) -> list[AnalysisFinding]:
-    """Check for coverage gaps: components without contracts, contracts without tests."""
+    """Check artifact identity and version before comparing function coverage."""
     findings: list[AnalysisFinding] = []
 
     for node_id, node in tree.nodes.items():
+        contract = contracts.get(node_id)
+        suite = test_suites.get(node_id)
+        contract_path = f"contracts/{node_id}/interface.json"
+        suite_path = f"tests/{node_id}/contract_test_suite.json"
+
+        # Check each declaration even if the other artifact is missing.
+        artifacts_match = True
+        for label, artifact, path in (
+            ("Contract", contract, contract_path),
+            ("Test suite", suite, suite_path),
+        ):
+            if artifact is None or artifact.component_id == node_id:
+                continue
+            artifacts_match = False
+            findings.append(AnalysisFinding(
+                id=_next_id(counter),
+                severity=FindingSeverity.error,
+                category=FindingCategory.consistency,
+                component_id=node_id,
+                description=(
+                    f"{label} component_id mismatch in {path}: "
+                    f"expected {node_id!r}, got {artifact.component_id!r}"
+                ),
+                suggestion=f"Restore the correct {label.lower()} for {node_id!r}",
+                artifacts=[path],
+            ))
+
         # Component without contract
-        if node_id not in contracts:
+        if contract is None:
             findings.append(AnalysisFinding(
                 id=_next_id(counter),
                 severity=FindingSeverity.error,
@@ -61,7 +89,7 @@ def _check_coverage(
             continue
 
         # Contract without test suite
-        if node_id not in test_suites:
+        if suite is None:
             findings.append(AnalysisFinding(
                 id=_next_id(counter),
                 severity=FindingSeverity.error,
@@ -72,9 +100,26 @@ def _check_coverage(
             ))
             continue
 
+        if suite.contract_version != contract.version:
+            artifacts_match = False
+            # Decimal preserves all digits beyond Python's integer string limit.
+            findings.append(AnalysisFinding(
+                id=_next_id(counter),
+                severity=FindingSeverity.error,
+                category=FindingCategory.consistency,
+                component_id=node_id,
+                description=(
+                    f"Test suite contract_version mismatch in {suite_path}: "
+                    f"expected {Decimal(contract.version)}, got {Decimal(suite.contract_version)}"
+                ),
+                suggestion="Regenerate the test suite from the current contract",
+                artifacts=[contract_path, suite_path],
+            ))
+
+        if not artifacts_match:
+            continue
+
         # Functions without test cases
-        contract = contracts[node_id]
-        suite = test_suites[node_id]
         tested_functions = {tc.function for tc in suite.test_cases}
         for fn in contract.functions:
             if fn.name not in tested_functions:
@@ -392,7 +437,7 @@ def analyze_project(
     - Coverage: components without contracts, functions without tests
     - Ambiguity: short/vague descriptions
     - Duplication: identical type names, similar function signatures
-    - Consistency: contract deps vs tree children, cross-boundary refs
+    - Consistency: artifact IDs and versions, contract deps vs tree children, cross-boundary refs
     """
     counter = [0]
     findings: list[AnalysisFinding] = []
