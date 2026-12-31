@@ -6,7 +6,9 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -14,11 +16,12 @@ from pydantic import ValidationError
 
 from pact.agents.base import AgentBase
 from pact.backends.claude_code import ClaudeCodeBackend
-from pact.budget import BudgetExceeded, estimate_tokens
+from pact.budget import BudgetExceeded, BudgetTracker, estimate_tokens
 from pact.config import GlobalConfig
 from pact.daemon import Daemon
 from pact.decomposer import DECOMPOSE_SYSTEM, decompose_and_contract
 from pact.pitch_utils import build_pitch_context_for_handoff
+from pact.project import ProjectManager
 from pact.scheduler import Scheduler
 from pact.schemas import TypeRegistry
 from pact.schemas_shaping import (
@@ -398,6 +401,17 @@ os.wait()
     assert budget.project_tokens == (0, 0)
 
 
+def _decomposition_daemon(tmp_project, budget):
+    state = tmp_project.create_run()
+    state.phase = "decompose"
+    tmp_project.save_state(state)
+    config = GlobalConfig(autonomous_timeout=1, role_backends={"decomposer": "claude_code"})
+    scheduler = Scheduler(
+        tmp_project, config, tmp_project.load_config(), budget, event_bus=AsyncMock(),
+    )
+    return Daemon(tmp_project, scheduler, phase_timeout=config.autonomous_timeout)
+
+
 @pytest.mark.parametrize("size", [10, 400_000], ids=["drained", "buffered"])
 def test_phase_timeout_delivers_eof_after_complete_prompt(
     tmp_project, budget, claude_exec, size,
@@ -406,14 +420,7 @@ def test_phase_timeout_delivers_eof_after_complete_prompt(
     pitch = ShapingPitch(problem=task[:500], appetite=Appetite.big, status=ShapingStatus.raw)
     tmp_project.task_path.write_text(task)
     tmp_project.save_pitch(pitch)
-    state = tmp_project.create_run()
-    state.phase = "decompose"
-    tmp_project.save_state(state)
-    config = GlobalConfig(autonomous_timeout=1, role_backends={"decomposer": "claude_code"})
-    scheduler = Scheduler(
-        tmp_project, config, tmp_project.load_config(), budget, event_bus=AsyncMock(),
-    )
-    daemon = Daemon(tmp_project, scheduler, phase_timeout=config.autonomous_timeout)
+    daemon = _decomposition_daemon(tmp_project, budget)
 
     # Pause after 256 bytes until the daemon cancels the phase, then echo through EOF.
     script = """
@@ -455,6 +462,148 @@ sys.stdout.buffer.write(prefix + sys.stdin.buffer.read())
             os.close(release_fd)
             os.close(read_fd)
             if proc is not None and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+    asyncio.run(exercise())
+    claude_exec.assert_awaited_once()
+    assert budget.project_tokens == (0, 0)
+
+
+def _run_daemon_with_slow_reader(project_dir, reader_kind):
+    budget = BudgetTracker(input_cost_per_million=1.0, output_cost_per_million=2.0)
+    daemon = _decomposition_daemon(ProjectManager(project_dir), budget)
+    script = """
+import os
+import sys
+import time
+
+prefix = b""
+if sys.argv[2] == "helper":
+    if os.fork():
+        os._exit(0)
+    prefix = os.read(0, 256)
+time.sleep(1.5)
+os.close(1)
+os.close(2)
+with os.fdopen(int(sys.argv[1]), "wb") as report:
+    report.write(prefix + sys.stdin.buffer.read())
+"""
+
+    async def reader(*cmd, **kwargs):
+        # Report directly to pytest, keeping the backend's three pipes intact.
+        fd = os.dup(sys.stdout.fileno())
+        try:
+            return await asyncio.subprocess.create_subprocess_exec(
+                sys.executable, "-B", "-c", script, str(fd), reader_kind,
+                pass_fds=(fd,), **kwargs,
+            )
+        finally:
+            os.close(fd)
+
+    async def fail_peer():
+        await asyncio.sleep(1)
+        raise RuntimeError("peer failed")
+
+    async def run_parallel():
+        # A failed gather leaves its other requests to be cancelled by asyncio.run.
+        with pytest.raises(RuntimeError, match="peer failed"):
+            await asyncio.gather(daemon.scheduler.run_once(), fail_peer())
+
+    with (
+        patch("pact.backends.claude_code.AgentRuntimeSpec.env", return_value={}),
+        patch("asyncio.create_subprocess_exec", side_effect=reader) as execute,
+    ):
+        if reader_kind == "parallel":
+            asyncio.run(run_parallel())
+        else:
+            failed = asyncio.run(daemon.run())
+            assert failed.status == "failed"
+            assert "Phase decompose timed out" in failed.pause_reason
+    execute.assert_awaited_once()
+    assert budget.project_tokens == (0, 0)
+
+
+@pytest.mark.parametrize("size, reader_kind", [
+    (10, "direct"), (100_000, "direct"), (100_000, "helper"), (100_000, "parallel"),
+], ids=["drained", "buffered", "inherited", "parallel"])
+def test_cancellation_delivers_complete_prompt_after_cli_exit(tmp_project, size, reader_kind):
+    task = "Import rows\n" + "A" * size
+    pitch = ShapingPitch(problem=task[:500], appetite=Appetite.big, status=ShapingStatus.raw)
+    tmp_project.task_path.write_text(task)
+    tmp_project.save_pitch(pitch)
+
+    # Give the daemon its own process so nothing keeps its event loop or pipes alive.
+    root = Path(__file__).resolve().parents[1]
+    script = """
+import sys
+from tests.test_pitch_decomposition_context import _run_daemon_with_slow_reader
+
+_run_daemon_with_slow_reader(sys.argv[1], sys.argv[2])
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script, str(tmp_project.project_dir), reader_kind],
+        cwd=root, env={"PYTHONPATH": str(root / "src")}, capture_output=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    prompt = result.stdout.decode()
+    assert prompt.startswith(DECOMPOSE_SYSTEM)
+    assert f"Task:\n{task}\n\nSOPs:" in prompt
+    assert pitch.problem in _shaping_section(prompt)
+    assert prompt.endswith("Respond ONLY with the JSON object matching the schema above.")
+
+
+@pytest.mark.parametrize("prompt, delay, repeat", [
+    ("Sort café labels", 0, False),
+    ("Sort café labels" * 10_000, 0, False),
+    ("Sort café labels" * 10_000, 1.5, False),
+    ("Import rows\n" + "A" * 100_000, 0, False),
+    ("Import rows\n" + "A" * 100_000, 0, True),
+], ids=["short", "buffered", "late", "single", "repeated"])
+def test_cancellation_at_launch_delivers_prompt_once(
+    budget, claude_exec, prompt, delay, repeat,
+):
+    backend = ClaudeCodeBackend(budget, model="test-model", timeout=1)
+    script = """
+import sys
+import time
+
+time.sleep(float(sys.argv[1]))
+sys.stdout.buffer.write(sys.stdin.buffer.read())
+"""
+
+    async def exercise():
+        proc = await asyncio.subprocess.create_subprocess_exec(
+            sys.executable, "-B", "-c", script, str(delay), env={},
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        async def launch(*cmd, **kwargs):
+            # Cancel at the first opportunity after spawn, before the stdin feeder runs.
+            loop = asyncio.get_running_loop()
+            cancel = asyncio.current_task().cancel
+            loop.call_soon(cancel)
+            if repeat:
+                loop.call_soon(loop.call_soon, cancel)
+            return proc
+
+        claude_exec.side_effect = launch
+        try:
+            with patch.object(proc, "communicate", wraps=proc.communicate):
+                async with asyncio.timeout(10):
+                    request = asyncio.create_task(backend.assess(
+                        Affordance, prompt, "Organize the labels.",
+                    ))
+                    with pytest.raises(asyncio.CancelledError):
+                        await request
+                    assert proc.stdin.is_closing()
+                    received = await proc.stdout.read()
+                    assert await proc.wait() == 0
+                    assert received == _stdin(claude_exec.await_args, proc)
+        finally:
+            if proc.returncode is None:
                 proc.kill()
                 await proc.wait()
 

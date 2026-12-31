@@ -26,6 +26,24 @@ T = TypeVar("T", bound=BaseModel)
 logger = logging.getLogger(__name__)
 
 
+async def _drain_prompt(stdin: asyncio.StreamWriter, deadline: float | None) -> None:
+    """Wait for the last buffered byte, even if a helper inherited the pipe."""
+    # A normal drain() can return with data below the high-water mark.
+    stdin.transport.set_write_buffer_limits(high=0)
+    try:
+        async with asyncio.timeout_at(deadline) as limit:
+            try:
+                await stdin.drain()
+            except asyncio.CancelledError:
+                # asyncio.run cancels outstanding tasks before closing the loop.
+                if not limit.expired():
+                    await stdin.drain()
+                raise
+    except (asyncio.TimeoutError, BrokenPipeError, ConnectionResetError):
+        # Stop waiting, but let queued writes finish if the loop stays alive.
+        pass
+
+
 class ClaudeCodeBackend:
     """Backend using the claude CLI with optional tool access."""
 
@@ -44,6 +62,7 @@ class ClaudeCodeBackend:
         self._timeout = timeout  # seconds per CLI invocation
         self._max_retries = max_retries
         self._session_id = session_id
+        self._pending_prompts: set[asyncio.Task[None]] = set()
 
     def set_model(self, model: str) -> None:
         self._model = model
@@ -124,15 +143,7 @@ class ClaudeCodeBackend:
         )
 
         try:
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(input=prompt_bytes), timeout=self._timeout,
-            )
-        except asyncio.CancelledError:
-            # Cancellation during drain() skips communicate()'s stdin close.
-            # Queue EOF after the buffered prompt without delaying the caller.
-            if proc.stdin is not None:
-                proc.stdin.close()
-            raise
+            stdout, stderr = await self._communicate_prompt(proc, prompt_bytes)
         except asyncio.TimeoutError:
             logger.warning(
                 "claude CLI timed out after %ds (pid=%s), killing",
@@ -179,6 +190,48 @@ class ClaudeCodeBackend:
             raise BudgetExceeded(f"Budget exceeded after {in_tok}+{out_tok} tokens")
 
         return schema.model_validate(data), in_tok, out_tok
+
+    async def _communicate_prompt(
+        self, proc: asyncio.subprocess.Process, prompt: bytes,
+    ) -> tuple[bytes, bytes]:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        exchange = asyncio.create_task(asyncio.wait_for(
+            proc.communicate(input=prompt), timeout=self._timeout,
+        ))
+        try:
+            return await asyncio.shield(exchange)
+        except asyncio.CancelledError:
+            # Let communicate()'s scheduled stdin write run once, even if the
+            # caller cancels at launch. A second cancellation must not cut in
+            # ahead of that write or leave the reader waiting for EOF.
+            shutting_down = exchange.cancelling() > 0
+            loop.call_soon(exchange.cancel)
+            finished = asyncio.gather(exchange, return_exceptions=True)
+            while not finished.done():
+                try:
+                    await asyncio.shield(finished)
+                except asyncio.CancelledError:
+                    continue
+
+            stdin = proc.stdin
+            if stdin is None:
+                raise
+            stdin.close()
+            if not stdin.transport.get_write_buffer_size():
+                raise
+
+            deadline = started + self._timeout if self._timeout is not None else None
+            drain = _drain_prompt(stdin, deadline)
+            if shutting_down:
+                # asyncio.run is already cancelling all tasks, including exchange.
+                await drain
+            else:
+                # The caller may need to resume before the child can read.
+                task = asyncio.create_task(drain)
+                self._pending_prompts.add(task)
+                task.add_done_callback(self._pending_prompts.discard)
+            raise
 
     @staticmethod
     def _extract_json(text: str) -> dict:
