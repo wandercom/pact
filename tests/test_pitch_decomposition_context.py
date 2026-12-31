@@ -76,6 +76,67 @@ def test_handoff_escapes_repeated_nuls_in_nested_fields():
     assert r"Drop \u0000" in ctx
 
 
+def test_handoff_distinguishes_opposite_delimiter_exclusions():
+    forward = ShapingPitch.model_validate_json(
+        r'{"problem":"Keep delimiters distinct","appetite":"small",'
+        r'"no_gos":["Never convert [\u0000] to [\\u0000]"]}'
+    )
+    reverse = ShapingPitch.model_validate_json(
+        r'{"problem":"Keep delimiters distinct","appetite":"small",'
+        r'"no_gos":["Never convert [\\u0000] to [\u0000]"]}'
+    )
+
+    forward_ctx = build_pitch_context_for_handoff(forward)
+    reverse_ctx = build_pitch_context_for_handoff(reverse)
+    assert forward_ctx != reverse_ctx
+    assert "\x00" not in forward_ctx
+    assert "\x00" not in reverse_ctx
+    assert r"Never convert [\u0000] to [\\u0000]" in forward_ctx
+    assert r"Never convert [\\u0000] to [\u0000]" in reverse_ctx
+
+
+def test_handoff_preserves_literal_only_exclusions():
+    exclusion = r"Never convert [\u0000] to [\\u0000]"
+    pitch = ShapingPitch(
+        problem="Keep delimiters distinct",
+        appetite=Appetite.small,
+        no_gos=[exclusion],
+    )
+
+    ctx = build_pitch_context_for_handoff(pitch)
+    assert exclusion in ctx
+
+
+def test_handoff_distinguishes_nul_from_literal_in_separate_pitches():
+    delimiters = ["\x00", r"\u0000", "\\" + "\x00", r"\\u0000", r"\\\u0000"]
+    contexts = set()
+    for delimiter in delimiters:
+        pitch = ShapingPitch(
+            problem="Keep delimiters distinct",
+            appetite=Appetite.small,
+            no_gos=[f"Keep [{delimiter}]"],
+        )
+        ctx = build_pitch_context_for_handoff(pitch)
+        assert "\x00" not in ctx
+        contexts.add(ctx)
+
+    assert len(contexts) == len(delimiters)
+
+
+def test_handoff_keeps_unrelated_backslashes_when_escaping_nul():
+    exclusion = r"Keep C:\leaves\new and literal \0, \x00 and \u0001"
+    pitch = ShapingPitch(
+        problem="Split at \x00",
+        appetite=Appetite.small,
+        no_gos=[exclusion, "Keep [\\" + "\x00]", r"Keep [\\u0000]"],
+    )
+
+    ctx = build_pitch_context_for_handoff(pitch)
+    assert exclusion in ctx
+    assert r"Keep [\\\u0000]" in ctx
+    assert r"Keep [\\\\u0000]" in ctx
+
+
 def test_breadboard_keeps_affordance_without_places():
     pitch = ShapingPitch(
         problem="Rows scroll out of view",
