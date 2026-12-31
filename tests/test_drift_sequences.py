@@ -131,6 +131,38 @@ def test_first_failure_survives_contract_directory_loss(tmp_path, monkeypatch, l
     assert _selection(tmp_path) == CLEAN
 
 
+@pytest.mark.parametrize("links", [True, False])
+@pytest.mark.parametrize("remove_contract", [False, True])
+def test_retry_with_distinct_test_suites(tmp_path, monkeypatch, links, remove_contract):
+    def unavailable(*args, **kwargs):
+        raise OSError(errno.EOPNOTSUPP, "hard links unavailable")
+
+    if not links:
+        monkeypatch.setattr(os, "link", unavailable)
+    old, other = "water_meter", "meter_water"
+    _component(tmp_path, old)
+    _component(tmp_path, other)
+    _component(tmp_path, "display", [old])
+    for cid in (old, "display"):
+        source = tmp_path / "src" / cid
+        (source / "reading.py").unlink()
+        source.rmdir()
+    capture_baseline(other, tmp_path)
+    saved = _saved(tmp_path).with_name("meter_water.json")
+    before = saved.read_bytes()
+    capture_baseline("display", tmp_path)
+    assert not capture_baseline(old, tmp_path, test_passed=False).test_passed
+    if remove_contract:
+        directory = tmp_path / "contracts" / old
+        (directory / "interface.json").unlink()
+        directory.rmdir()
+    assert _selection(tmp_path) == ([old], ["display", old])
+    (tmp_path / "src" / other / "reading.py").write_text("reading = 1\n")
+    assert capture_baseline(old, tmp_path, True).component_id == old
+    assert saved.read_bytes() == before
+    assert _selection(tmp_path) == ([other], [other])
+
+
 def test_case_rename_then_another_edit(tmp_path, monkeypatch):
     _pair(tmp_path, "Meter", "Meter")
     for folder in ("contracts", "src"):

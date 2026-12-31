@@ -107,6 +107,13 @@ def _component_paths(project_dir: Path, requested: str | None = None) -> dict[st
     live.update(sources & saved)
     if requested is not None and requested in sources:
         live.add(requested)
+    # Separate suites distinguish components even without source or contracts.
+    # A case-only rename can leave a single suite under the old spelling.
+    suites = {d.name for d in (project_dir / "tests").glob("*") if d.is_dir()}
+    candidates = saved & suites
+    if requested is not None and requested in suites:
+        candidates.add(requested)
+    live.update({cid for cid in candidates - live if _resolve(cid, live) in suites})
     # A first failure can finish linking the old name after a renamed
     # success is already visible. Ignore only superseded failures, never
     # unlink a file that another writer could have replaced with a pass.
