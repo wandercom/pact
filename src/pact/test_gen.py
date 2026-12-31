@@ -12,10 +12,11 @@ import hashlib
 import json
 import logging
 import os
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 from uuid import uuid4
 
 if TYPE_CHECKING:
@@ -23,7 +24,15 @@ if TYPE_CHECKING:
 
 from pact.agents.base import AgentBase
 from pact.budget import BudgetTracker
-from pact.codebase_analyzer import analyze_codebase
+from pact.codebase_analyzer import (
+    _RUST_USE_RE,
+    _extract_rust_test_function_names,
+    _extract_ts_imports,
+    _extract_ts_referenced_names,
+    _extract_ts_test_function_names,
+    _module_name,
+    analyze_codebase,
+)
 from pact.readiness import _atomic_write_text
 from pact.schemas import ComponentContract, ContractTestSuite
 from pact.schemas_testgen import (
@@ -319,11 +328,101 @@ def _test_filename(suite: ContractTestSuite) -> str:
     return "contract_test.py" if suite.test_language == "python" else "contract_test.ts"
 
 
-def _regular_output(path: Path) -> bool:
+def _module_directory(output_dir: Path, category: str, module: str) -> Path:
+    # Stripping ".py" from "..py" or "...py" gives "." or "..". Preserve
+    # the base writer's destinations without walking through a parent link.
+    return output_dir if module == ".." else output_dir / category / module
+
+
+def _linked_output(path: Path) -> bool:
     """Check the category, module and file without following links to fixtures."""
-    if path.parent.parent.is_symlink() or path.parent.is_symlink() or path.is_symlink():
+    return path.parent.parent.is_symlink() or path.parent.is_symlink() or path.is_symlink()
+
+
+def _regular_output(path: Path) -> bool:
+    if path.parent.parent.is_symlink() or path.parent.is_symlink():
         return False
-    return path.is_file()
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def _audit_contract(path: Path, data: bytes) -> bool:
+    """ProjectManager saves a copy in history and a language-specific stub."""
+    history = path.parent / "history"
+    if history.is_symlink():
+        return True
+    if history.is_dir() and any(
+        _regular_output(snapshot) and snapshot.read_bytes() == data
+        for snapshot in history.glob("*.json")
+    ):
+        return True
+    for ext in (".py", ".ts", ".js", ".rs"):
+        stub = path.with_suffix(ext)
+        if _regular_output(stub):
+            try:
+                contract = ComponentContract.model_validate_json(data)
+            except ValueError:
+                return True
+            header = f"=== {contract.name} ({contract.component_id}) v{contract.version} ==="
+            if stub.read_bytes().startswith((f"# {header}".encode(), f"// {header}".encode())):
+                return True
+    return False
+
+
+def _legacy_imports_target(data: bytes, module: str, functions: set[str], source: str) -> bool:
+    """Without suite metadata, require a test importing the planned module and function."""
+    try:
+        code = data.decode()
+        if source.endswith((".ts", ".tsx", ".js", ".jsx")):
+            imports = {_module_name(name.removeprefix("./")) for name in _extract_ts_imports(code)}
+            return bool(
+                imports & {module, module.replace(".", "_")}
+                and functions.intersection(_extract_ts_referenced_names(code))
+                and _extract_ts_test_function_names(code)
+            )
+        if source.endswith(".rs") and _extract_rust_test_function_names(code):
+            for match in _RUST_USE_RE.finditer(code):
+                target, _, name = match.group(1).removeprefix("crate::").rpartition("::")
+                if target.replace("::", ".") == module and name in functions:
+                    return True
+            return False
+        tree = ast.parse(code)
+    except (SyntaxError, UnicodeDecodeError):
+        return False
+    if not any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
+        for node in ast.walk(tree)
+    ):
+        return False
+    names = {
+        node.id for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
+    receivers = {
+        ast.unparse(node.value) for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and node.attr in functions
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and not node.level:
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if node.module == module:
+                    if alias.name == "*" and functions & names:
+                        return True
+                    if alias.name in functions and local in names:
+                        return True
+                if f"{node.module}.{alias.name}" == module and local in receivers:
+                    return True
+        elif isinstance(node, ast.Import):
+            if any(
+                alias.name == module and (alias.asname or alias.name) in receivers
+                for alias in node.names
+            ):
+                return True
+    return False
 
 
 def _previous_outputs(output_dir: Path) -> dict[str, str]:
@@ -333,46 +432,113 @@ def _previous_outputs(output_dir: Path) -> dict[str, str]:
         raise OSError(f"Refusing to use a linked output manifest: {manifest}")
     if manifest.is_file():
         saved = json.loads(manifest.read_bytes())
-        if not isinstance(saved, dict):
+        if not isinstance(saved, dict) or not isinstance(saved.get(".pending", {}), dict):
             raise ValueError(f"Invalid output manifest: {manifest}")
+        # An interrupted publication can leave a mixture of old and new files.
+        # Only adopt a pending fingerprint if those bytes actually reached disk.
+        pending = saved.pop(".pending", {})
+        for path, digest in _tracked_outputs(output_dir, pending).values():
+            if _matches_output(path, digest):
+                saved[str(path.relative_to(output_dir))] = digest
         return saved
 
-    # Before manifests, the writer saved the exact executable in the suite.
-    # A standard Pact audit also writes interface.json, so require test-gen's
-    # own test_suite.json for that module before claiming a legacy contract.
-    previous: dict[str, str] = {}
-    if not (output_dir / "plan.json").is_file():
-        return previous
-    for directory, filename, model in (
-        ("tests", "test_suite.json", ContractTestSuite),
-        ("contracts", "interface.json", ComponentContract),
+    return _legacy_outputs(output_dir)
+
+
+_LegacyRecord = TypeVar("_LegacyRecord", ComponentContract, ContractTestSuite)
+
+
+def _legacy_record(
+    path: Path, module: str, model: type[_LegacyRecord],
+) -> tuple[_LegacyRecord, bytes] | None:
+    """Require the component ID and exact serialization used by the old writer."""
+    if not _regular_output(path):
+        return None
+    data = path.read_bytes()
+    try:
+        record = model.model_validate_json(data)
+    except ValueError:
+        return None
+    if (
+        record.component_id != module.replace(".", "_")
+        or record.model_dump_json(indent=2).encode() != data
     ):
+        return None
+    return record, data
+
+
+def _legacy_outputs(output_dir: Path) -> dict[str, str]:
+    """Recover pre-manifest outputs without claiming a neighboring Pact audit."""
+    previous: dict[str, str] = {}
+    planned: dict[str, list[TestGenPlanEntry]] = {}
+    plan_path = output_dir / "plan.json"
+    if _regular_output(plan_path):
+        try:
+            entries = TestGenPlan.model_validate_json(plan_path.read_bytes()).entries
+        except ValueError:
+            # A torn plan cannot identify a missing suite, but an intact suite
+            # still carries its own contract version and exact executable.
+            entries = []
+        for entry in entries:
+            if entry.module_name == _module_name(entry.file_path):
+                planned.setdefault(entry.module_name, []).append(entry)
+    elif not _regular_output(output_dir / "analysis.json"):
+        return previous
+
+    modules: set[str] = set()
+    for directory in ("tests", "contracts"):
         root = output_dir / directory
-        if root.is_symlink() or not root.is_dir():
+        if not root.is_symlink() and root.is_dir():
+            modules.update(d.name for d in root.iterdir() if not d.is_symlink() and d.is_dir())
+    # Case-only renames can leave the old directory spelling on disk. Avoid
+    # probing arbitrary dry-run names, which need not even fit in a filename.
+    spellings = {name.casefold() for name in modules}
+    modules.update(
+        name for name in planned if name in ("", ".", "..") or name.casefold() in spellings
+    )
+
+    def remember(path: Path, data: bytes) -> None:
+        previous[str(path.relative_to(output_dir))] = hashlib.sha256(data).hexdigest()
+
+    for module in modules:
+        tests = _module_directory(output_dir, "tests", module)
+        metadata = tests / "test_suite.json"
+        pair = _legacy_record(metadata, module, ContractTestSuite)
+        if pair is not None:
+            suite, data = pair
+            remember(metadata, data)
+            if suite.generated_code:
+                remember(tests / _test_filename(suite), suite.generated_code.encode())
+
+        path = _module_directory(output_dir, "contracts", module) / "interface.json"
+        saved = _legacy_record(path, module, ComponentContract)
+        if saved is None:
             continue
-        for module_dir in root.iterdir():
-            suite_name = f"tests/{module_dir.name}/test_suite.json"
-            if model is ComponentContract and suite_name not in previous:
-                continue
-            path = module_dir / filename
-            if not _regular_output(path):
-                continue
-            data = path.read_bytes()
-            try:
-                record = model.model_validate_json(data)
-            except ValueError:
-                continue
-            if (
-                record.component_id != module_dir.name.replace(".", "_")
-                or record.model_dump_json(indent=2).encode() != data
-            ):
-                continue
-            previous[str(path.relative_to(output_dir))] = hashlib.sha256(data).hexdigest()
-            if isinstance(record, ContractTestSuite) and record.generated_code:
-                code = module_dir / _test_filename(record)
-                previous[str(code.relative_to(output_dir))] = hashlib.sha256(
-                    record.generated_code.encode(),
-                ).hexdigest()
+        contract, data = saved
+        if _audit_contract(path, data):
+            continue
+        if pair is not None:
+            if contract.version == pair[0].contract_version:
+                remember(path, data)
+            continue
+
+        # Never treat a linked or edited suite as absent. With a missing
+        # suite, use the prior plan and canonical contract as independent evidence.
+        if _linked_output(metadata) or metadata.exists():
+            continue
+        entries = planned.get(module, [])
+        functions = {entry.function_name for entry in entries}.intersection(
+            fn.name for fn in contract.functions
+        )
+        if not functions:
+            continue
+        remember(path, data)
+        source = entries[0].file_path
+        code = tests / ("contract_test.py" if source.endswith(".py") else "contract_test.ts")
+        if _regular_output(code):
+            content = code.read_bytes()
+            if _legacy_imports_target(content, module, functions, source):
+                remember(code, content)
     return previous
 
 
@@ -383,7 +549,27 @@ def _output_key(path: Path) -> tuple[int, int, str]:
 
 
 def _matches_output(path: Path, digest: str) -> bool:
-    return _regular_output(path) and hashlib.sha256(path.read_bytes()).hexdigest() == digest
+    if not _regular_output(path):
+        return False
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        return False
+    if path.name == "interface.json" and _audit_contract(path, data):
+        return False
+    if path.name == "contract_test.py":
+        audit = path.with_name("contract_test_suite.json")
+        if audit.is_symlink():
+            return False
+        if audit.exists():
+            if not _regular_output(audit):
+                return False
+            try:
+                suite = ContractTestSuite.model_validate_json(audit.read_bytes())
+            except ValueError:
+                return False
+            if suite.generated_code and suite.generated_code.encode() == data:
+                return False
+    return True
 
 
 def _tracked_outputs(
@@ -398,7 +584,12 @@ def _tracked_outputs(
     for name, digest in previous.items():
         # Never follow arbitrary paths from a saved manifest.
         parts = Path(name).parts
-        if len(parts) != 3 or parts[1] == ".." or parts[2] not in filenames.get(parts[0], ()):
+        if ".." in parts:
+            continue
+        if len(parts) == 1:
+            if not any(name in allowed for allowed in filenames.values()):
+                continue
+        elif len(parts) not in (2, 3) or parts[-1] not in filenames.get(parts[0], ()):
             continue
         path = output_dir / name
         if _regular_output(path):
@@ -420,10 +611,10 @@ def _write_output(
     """Write reports and module files, pruning only after a complete generation."""
     files: dict[Path, str] = {}
     for module_name, contract in contracts.items():
-        path = output_dir / "contracts" / module_name / "interface.json"
+        path = _module_directory(output_dir, "contracts", module_name) / "interface.json"
         files[path] = contract.model_dump_json(indent=2)
     for module_name, suite in test_suites.items():
-        test_dir = output_dir / "tests" / module_name
+        test_dir = _module_directory(output_dir, "tests", module_name)
         files[test_dir / "test_suite.json"] = suite.model_dump_json(indent=2)
         files[test_dir / _test_filename(suite)] = suite.generated_code
 
@@ -431,15 +622,49 @@ def _write_output(
         if (output_dir / ".run-id").read_text() != run_id:
             raise RuntimeError("Test generation superseded by a newer run")
 
-        previous = _previous_outputs(output_dir) if complete or files else {}
+        manifest = output_dir / ".generated.json"
+        previous = {}
+        if complete or files or not manifest.exists():
+            previous = _previous_outputs(output_dir)
         tracked = _tracked_outputs(output_dir, previous)
-        for path in files:
+        written = {
+            str(path.relative_to(output_dir)): hashlib.sha256(content.encode()).hexdigest()
+            for path, content in files.items()
+        }
+
+        # A dry run can preserve the legacy contract but have no evidence for
+        # code without imports. Accept only an exact re-creation beside that
+        # tracked contract, subject to the same audit and fingerprint checks.
+        for module, suite in test_suites.items():
+            tests = _module_directory(output_dir, "tests", module)
+            metadata = tests / "test_suite.json"
+            if _linked_output(metadata) or metadata.exists():
+                continue
+            code = tests / _test_filename(suite)
+            contract_path = _module_directory(output_dir, "contracts", module) / "interface.json"
+            if _regular_output(code) and _regular_output(contract_path):
+                if _output_key(contract_path) in tracked:
+                    digest = written[str(code.relative_to(output_dir))]
+                    tracked.setdefault(_output_key(code), (code, digest))
+
+        def check_destination(path: Path) -> None:
             if path.parent.parent.is_symlink() or path.parent.is_symlink():
                 raise OSError(f"Refusing to write through a linked directory: {path.parent}")
             if path.is_symlink() or path.exists():
-                prior = tracked.pop(_output_key(path), None)
+                prior = tracked.get(_output_key(path))
                 if prior is None or not _matches_output(*prior):
                     raise FileExistsError(f"Refusing to overwrite an unowned file: {path}")
+
+        for path in files:
+            check_destination(path)
+
+        if files:
+            # Keep both fingerprints until every replacement succeeds. A failed
+            # manifest write must never strand files unknown to the next run.
+            _atomic_write_text(manifest, json.dumps({**previous, ".pending": written}, indent=2))
+        elif previous and not manifest.exists():
+            # Even a dry run replaces the only plan identifying a missing legacy suite.
+            _atomic_write_text(manifest, json.dumps(previous, indent=2))
 
         _atomic_write_text(output_dir / "analysis.json", analysis.model_dump_json(indent=2))
         _atomic_write_text(output_dir / "plan.json", plan.model_dump_json(indent=2))
@@ -450,17 +675,13 @@ def _write_output(
             output_dir / "security_audit.json", security_report.model_dump_json(indent=2),
         )
 
-        manifest = output_dir / ".generated.json"
-        written: dict[str, str] = {}
-        try:
-            for path, content in files.items():
-                _atomic_write_text(path, content)
-                name = str(path.relative_to(output_dir))
-                written[name] = hashlib.sha256(content.encode()).hexdigest()
-        finally:
-            # Record even partial writes for retries before retiring any prior files.
-            if complete or written:
-                _atomic_write_text(manifest, json.dumps(previous | written, indent=2))
+        for path, content in files.items():
+            # ProjectManager and handwritten edits do not take the test-gen lock.
+            check_destination(path)
+            _atomic_write_text(path, content)
+            tracked.pop(_output_key(path), None)
+        if complete or written:
+            _atomic_write_text(manifest, json.dumps(previous | written, indent=2))
 
         if complete and previous.keys() - written.keys():
             for path, digest in tracked.values():
