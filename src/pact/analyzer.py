@@ -187,6 +187,136 @@ def _check_duplication(
     return findings
 
 
+def _owner_at(expression: str, components: list[str], start: int, end: int) -> str | None:
+    """Components are ordered longest first, including IDs with punctuation."""
+    return next((
+        cid for cid in components if expression.startswith(cid + ".", start, end)
+    ), None)
+
+
+def _matching_delimiters(expression: str, components: list[str]) -> dict[int, int]:
+    """Index balanced groups so even deeply nested expressions need one scan."""
+    pairs = {}
+    stack: list[int] = []
+    closing = {"(": ")", "[": "]", "{": "}"}
+    quote = ""
+    start = 0
+    escaped = False
+    boundary = True
+    i = 0
+    while i < len(expression):
+        # Punctuation in a known owner cannot open or close a group.
+        if boundary and not quote:
+            owner = _owner_at(expression, components, i, len(expression))
+            if owner is not None:
+                i += len(owner) + 1
+                boundary = False
+                continue
+        char = expression[i]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                pairs[start] = i
+                quote = ""
+        elif boundary and char in ("'", '"'):
+            quote = char
+            start = i
+        elif char in closing:
+            stack.append(i)
+        elif stack and char == closing[expression[stack[-1]]]:
+            pairs[stack.pop()] = i
+        if not char.isspace():
+            boundary = char in "([,{|"
+        i += 1
+    return pairs
+
+
+# Only a trailing comma separates a single argument from the closing bracket.
+_SINGLE_ARGUMENT = {
+    "list", "List", "set", "Set", "frozenset", "FrozenSet", "Optional",
+    "Iterator", "Sequence", "Iterable", "Awaitable", "AsyncIterator",
+    "type", "Type", "ClassVar", "Final", "Required", "NotRequired",
+}
+
+
+def _qualified_references(
+    expression: str,
+    components: list[str],
+) -> list[tuple[str, str | None]]:
+    """Read references using syntax and longest-first component IDs only."""
+    if "." not in expression:
+        return []
+
+    pairs = _matching_delimiters(expression, components)
+    references: list[tuple[str, str | None]] = []
+    quote_ends: set[int] = set()
+    pending = [(0, len(expression), "")]
+    while pending:
+        start, end, container = pending.pop()
+        # Quoted forward references preserve their outer whitespace.
+        quoted = start > 0 and expression[start - 1] in ("'", '"')
+        # Try the intact ID before treating leading spaces as formatting.
+        owner = None
+        while start < end:
+            owner = _owner_at(expression, components, start, end)
+            if quoted or owner is not None or not expression[start].isspace():
+                break
+            start += 1
+        if start == end:
+            continue
+
+        # Skip paired punctuation inside names. Commas separate arguments
+        # only inside containers, and never inside a recognized owner.
+        i = start if owner is None else start + len(owner) + 1
+        bracket = None
+        split_args = container and container not in _SINGLE_ARGUMENT
+        while i < end:
+            char = expression[i]
+            if char == "|" or (char == "," and split_args):
+                if char != "," or container != "Annotated":
+                    pending.append((i + 1, end, container))
+                end = i
+                break
+            # Only a type identifier can introduce generic arguments.
+            # A suffix such as (draft)[id] is part of the exported name.
+            if char == "[" and expression[start:i].rstrip().rsplit(".", 1)[-1].isidentifier():
+                bracket = i
+            i = pairs.get(i, i) + 1
+
+        while end > start and end not in quote_ends and expression[end - 1].isspace():
+            end -= 1
+        if end == start:
+            continue
+        if owner is None and pairs.get(start) == end - 1:
+            if expression[start] in ("'", '"'):
+                # The outer scan treated the quoted region as opaque.
+                quote_ends.add(end - 1)
+                inner = _matching_delimiters(expression[start + 1:end - 1], components)
+                pairs.update({start + 1 + a: start + 1 + b for a, b in inner.items()})
+            pending.append((start + 1, end - 1, "[]" if expression[start] == "[" else ""))
+        elif bracket is not None and pairs.get(bracket) == end - 1:
+            base = expression[start:bracket].rstrip()
+            if base not in ("Literal", "typing.Literal"):
+                generic = base.removeprefix("typing.")
+                args_end = end - 1
+                if generic in _SINGLE_ARGUMENT:
+                    while args_end > bracket + 1 and expression[args_end - 1].isspace():
+                        args_end -= 1
+                    if expression[args_end - 1] == ",":
+                        args_end -= 1
+                pending.append((bracket + 1, args_end, generic))
+            if "." in base and (owner is not None or not base.startswith("typing.")):
+                references.append((base, owner))
+        else:
+            ref = expression[start:end]
+            if "." in ref and ref != "...":
+                references.append((ref, owner))
+    return references
+
+
 def _check_consistency(
     tree: DecompositionTree,
     contracts: dict[str, ComponentContract],
@@ -194,6 +324,9 @@ def _check_consistency(
 ) -> list[AnalysisFinding]:
     """Check consistency between tree structure and contracts."""
     findings: list[AnalysisFinding] = []
+
+    components = sorted(tree.nodes.keys() | contracts.keys(), key=len, reverse=True)
+    exports = {cid: {spec.name for spec in contract.types} for cid, contract in contracts.items()}
 
     for cid, contract in contracts.items():
         node = tree.nodes.get(cid)
@@ -219,18 +352,29 @@ def _check_consistency(
 
         # Cross-boundary type references should resolve
         for fn in contract.functions:
+            seen: set[str] = set()
             for inp in fn.inputs:
-                if "." in inp.type_ref:
-                    ref_component = inp.type_ref.split(".")[0]
-                    if ref_component not in contracts:
-                        findings.append(AnalysisFinding(
-                            id=_next_id(counter),
-                            severity=FindingSeverity.warning,
-                            category=FindingCategory.consistency,
-                            component_id=cid,
-                            description=f"Cross-boundary type reference '{inp.type_ref}' in '{fn.name}' references unknown component",
-                            suggestion=f"Ensure component '{ref_component}' exists and has the referenced type",
-                        ))
+                for ref, owner in _qualified_references(inp.type_ref, components):
+                    if ref in seen:
+                        continue
+                    seen.add(ref)
+                    if owner is None:
+                        problem = "references unknown component"
+                        suggestion = f"Check the component and type in '{ref}'"
+                    else:
+                        name = ref[len(owner) + 1:]
+                        if name in exports.get(owner, set()):
+                            continue
+                        problem = f"references missing type '{name}' on component '{owner}'"
+                        suggestion = f"Export '{name}' from '{owner}' or correct '{ref}'"
+                    findings.append(AnalysisFinding(
+                        id=_next_id(counter),
+                        severity=FindingSeverity.warning,
+                        category=FindingCategory.consistency,
+                        component_id=cid,
+                        description=f"Cross-boundary type reference '{ref}' in '{fn.name}' {problem}",
+                        suggestion=suggestion,
+                    ))
 
     return findings
 
