@@ -13,7 +13,9 @@ Usage:
 from __future__ import annotations
 
 import ast
+import builtins
 import logging
+import operator
 from collections.abc import Sequence
 from importlib.util import resolve_name
 from pathlib import Path
@@ -166,15 +168,30 @@ def _resolve_import(
     return None
 
 
-# A binding records a dotted import, a known boolean, or an opaque local
-# value (None). Absence means the name is not definitely bound.
-_Origin = str | bool | None
+# Keep literal nodes distinct from dotted imports and opaque local values
+# (None), even for string literals and the literal None.
+_Origin = str | ast.Constant | None
 _Value = _Origin | frozenset[_Origin]
 _Bindings = dict[str, _Value]
+_Failures = list[tuple[_Bindings, type[BaseException] | None]]
+_UNKNOWN = object()
 
 
 def _origins(value: _Value) -> frozenset[_Origin]:
     return value if isinstance(value, frozenset) else frozenset([value])
+
+
+def _literal(value: _Value) -> object:
+    if value == "typing.TYPE_CHECKING":
+        return False
+    if isinstance(value, ast.Constant):
+        return value.value
+    if isinstance(value, frozenset):
+        values = [_literal(item) for item in value]
+        first = values[0]
+        if all(type(item) is type(first) and item == first for item in values):
+            return first
+    return _UNKNOWN
 
 
 def _binding_value(expr: ast.expr, bindings: _Bindings) -> _Value:
@@ -185,14 +202,56 @@ def _binding_value(expr: ast.expr, bindings: _Bindings) -> _Value:
         if isinstance(base, str):
             return f"{base}.{expr.attr}"
     if isinstance(expr, ast.Constant):
-        return expr.value if isinstance(expr.value, bool) else None
-    if isinstance(expr, (ast.Compare, ast.BoolOp)):
-        return _guard_value(expr, bindings)
+        return expr
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Dict, ast.Set)) or (
+        isinstance(expr, (ast.UnaryOp, ast.BinOp))
+        and isinstance(expr.op, (ast.UAdd, ast.USub, ast.Add, ast.Sub))
+    ):
+        # Containers, signed numbers and complex literals are not Constant nodes.
+        try:
+            return ast.Constant(value=ast.literal_eval(expr))
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if isinstance(expr, ast.BoolOp):
+        for operand in expr.values[:-1]:
+            result = _binding_value(operand, bindings)
+            literal = _literal(result)
+            if literal is _UNKNOWN:
+                return None
+            if bool(literal) == isinstance(expr.op, ast.Or):
+                return result
+        return _binding_value(expr.values[-1], bindings)
+    if isinstance(expr, ast.Compare):
+        comparison = _guard_value(expr, bindings)
+        return ast.Constant(value=comparison) if comparison is not None else None
     if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
         value = _guard_value(expr.operand, bindings)
         if value is not None:
-            return not value
+            return ast.Constant(value=not value)
     return None
+
+
+_COMPARISONS = {
+    ast.Eq: operator.eq, ast.NotEq: operator.ne,
+    ast.Lt: operator.lt, ast.LtE: operator.le,
+    ast.Gt: operator.gt, ast.GtE: operator.ge,
+}
+
+
+def _compare(left: object, op: ast.cmpop, right: object) -> bool | None:
+    if left is _UNKNOWN or right is _UNKNOWN:
+        return None
+    if isinstance(op, (ast.Is, ast.IsNot)):
+        # Identity of non-singleton literals can depend on compiler interning.
+        if left is None or right is None or isinstance(left, bool) or isinstance(right, bool):
+            return (left is right) == isinstance(op, ast.Is)
+        return None
+    try:
+        if isinstance(op, (ast.In, ast.NotIn)):
+            return operator.contains(right, left) == isinstance(op, ast.In)
+        return _COMPARISONS[type(op)](left, right)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _guard_value(expr: ast.expr, bindings: _Bindings) -> bool | None:
@@ -208,24 +267,79 @@ def _guard_value(expr: ast.expr, bindings: _Bindings) -> bool | None:
             unknown |= result is None
         return None if unknown else not decisive
     if isinstance(expr, ast.Compare):
-        if len(expr.ops) != 1:
-            return None
-        left = _binding_value(expr.left, bindings)
-        right = _binding_value(expr.comparators[0], bindings)
-        if left == "typing.TYPE_CHECKING":
-            left = False
-        if right == "typing.TYPE_CHECKING":
-            right = False
-        if isinstance(left, bool) and isinstance(right, bool):
-            if isinstance(expr.ops[0], (ast.Is, ast.Eq)):
-                return left == right
-            if isinstance(expr.ops[0], (ast.IsNot, ast.NotEq)):
-                return left != right
+        left = _literal(_binding_value(expr.left, bindings))
+        unknown = False
+        for op, operand in zip(expr.ops, expr.comparators, strict=True):
+            right = _literal(_binding_value(operand, bindings))
+            comparison = _compare(left, op, right)
+            if comparison is False:
+                return False
+            unknown |= comparison is None
+            left = right
+        return None if unknown else True
+    value = _literal(_binding_value(expr, bindings))
+    return None if value is _UNKNOWN else bool(value)
+
+
+def _matches(pattern: ast.pattern, subject: _Value, bindings: _Bindings) -> bool | None:
+    """True guarantees a match, False rules it out, None keeps both paths."""
+    if isinstance(pattern, ast.MatchAs):
+        matched = True if pattern.pattern is None else _matches(pattern.pattern, subject, bindings)
+        if matched is not False and pattern.name:
+            bindings[pattern.name] = subject
+        return matched
+    if isinstance(pattern, ast.MatchOr):
+        unknown = False
+        for part in pattern.patterns:
+            scope = bindings.copy()
+            matched = _matches(part, subject, scope)
+            if matched is True:
+                bindings.update(scope)
+                return True
+            unknown |= matched is None
+        return None if unknown else False
+    value = _literal(subject)
+    if value is _UNKNOWN:
         return None
-    value = _binding_value(expr, bindings)
-    if value == "typing.TYPE_CHECKING":
+    if isinstance(pattern, ast.MatchSingleton):
+        return value is pattern.value
+    if isinstance(pattern, ast.MatchValue):
+        expected = _literal(_binding_value(pattern.value, bindings))
+        if expected is not _UNKNOWN:
+            return value == expected
+    if isinstance(pattern, ast.MatchMapping) and not isinstance(value, dict):
         return False
-    return value if isinstance(value, bool) else None
+    if isinstance(pattern, ast.MatchSequence):
+        if not isinstance(value, (list, tuple)):
+            return False
+        if any(isinstance(part, ast.MatchStar) for part in pattern.patterns):
+            return None
+        if len(value) != len(pattern.patterns):
+            return False
+        unknown = False
+        for part, item in zip(pattern.patterns, value, strict=True):
+            matched = _matches(part, ast.Constant(value=item), bindings)
+            if matched is False:
+                return False
+            unknown |= matched is None
+        return None if unknown else True
+    if isinstance(pattern, ast.MatchClass) and isinstance(pattern.cls, ast.Name):
+        name = pattern.cls.id
+        if name not in bindings:
+            cls = vars(builtins).get(name)
+            if isinstance(cls, type):
+                if not isinstance(value, cls):
+                    return False
+                if not pattern.kwd_patterns:
+                    if not pattern.patterns:
+                        return True
+                    # These builtin classes match a single positional pattern
+                    # against the subject itself.
+                    if len(pattern.patterns) == 1 and cls in (
+                        bool, bytes, dict, float, int, list, set, str, tuple,
+                    ):
+                        return _matches(pattern.patterns[0], subject, bindings)
+    return None
 
 
 def _target_names(target: ast.expr) -> list[str]:
@@ -236,6 +350,51 @@ def _target_names(target: ast.expr) -> list[str]:
     if isinstance(target, (ast.Tuple, ast.List)):
         return [name for item in target.elts for name in _target_names(item)]
     return []
+
+
+def _iterations(expr: ast.expr, bindings: _Bindings, limit: int) -> list[_Value] | None:
+    """None means possibly empty, [None] means nonempty with an unknown item."""
+    if (
+        isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)
+        and expr.func.id == "range" and "range" not in bindings
+        and not expr.keywords and 1 <= len(expr.args) <= 3
+    ):
+        numbers = []
+        for arg in expr.args:
+            number = _literal(_binding_value(arg, bindings))
+            if not isinstance(number, int):
+                return None
+            numbers.append(number)
+        if len(numbers) == 3 and not numbers[2]:
+            return None
+        items = range(*numbers)
+        # Even len(range(...)) can overflow for a valid Python range.
+        if items[limit:]:
+            return [None]
+        return [ast.Constant(value=item) for item in items]
+
+    literal = _literal(_binding_value(expr, bindings))
+    if isinstance(literal, (list, tuple, dict, set, str, bytes)):
+        if len(literal) > limit or (isinstance(literal, set) and len(literal) > 1):
+            return [None]
+        return [ast.Constant(value=item) for item in literal]
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        result: list[_Value] = []
+        for element in expr.elts:
+            if isinstance(element, ast.Starred):
+                expanded = _iterations(element.value, bindings, limit)
+                if expanded is None:
+                    nonempty = any(not isinstance(e, ast.Starred) for e in expr.elts)
+                    return [None] if nonempty else None
+                result.extend(expanded)
+            else:
+                result.append(_binding_value(element, bindings))
+            if len(result) > limit:
+                return [None]
+        return result
+    if isinstance(expr, ast.Dict) and any(key is not None for key in expr.keys):
+        return [None]
+    return None
 
 
 def _common_bindings(paths: Sequence[_Bindings | None]) -> _Bindings | None:
@@ -253,6 +412,14 @@ def _common_bindings(paths: Sequence[_Bindings | None]) -> _Bindings | None:
     return common
 
 
+def _exception_type(expr: ast.expr | None, bindings: _Bindings) -> type[BaseException] | None:
+    if isinstance(expr, ast.Name) and expr.id not in bindings:
+        cls = vars(builtins).get(expr.id)
+        if isinstance(cls, type) and issubclass(cls, BaseException):
+            return cls
+    return None
+
+
 class _ModuleAnalysis:
     """Track module scope separately from the enclosing package's namespace."""
 
@@ -260,20 +427,130 @@ class _ModuleAnalysis:
         self.package = package
         self.initializer = initializer
         self.exports = exports
-        self.imports: list[ast.Import | ast.ImportFrom] = []
-        self.at_import: dict[ast.ImportFrom, _Bindings] = {}
+        self.imports: list[tuple[ast.Import | ast.ImportFrom, _Bindings | None]] = []
+        # Bound the product of nested loop sizes, independent of project input.
+        self.loop_limit = 16
+        self.loops: list[tuple[list[_Bindings], list[_Bindings]]] = []
+
+    def _match(
+        self, stmt: ast.Match, bindings: _Bindings, failures: _Failures | None,
+    ) -> _Bindings | None:
+        # Test each known subject separately, but visit each reachable body once.
+        pending = [(value, bindings) for value in _origins(_binding_value(stmt.subject, bindings))]
+        alternatives: list[_Bindings | None] = []
+        for case in stmt.cases:
+            selected = []
+            remaining = []
+            for value, scope in pending:
+                branch = scope.copy()
+                matched = _matches(case.pattern, value, branch)
+                if matched is False:
+                    remaining.append((value, scope))
+                    continue
+                guard = True if case.guard is None else _guard_value(case.guard, branch)
+                if guard is not False:
+                    selected.append(branch)
+                if matched is not True or guard is not True:
+                    # Captures survive a failed guard after a successful match.
+                    remaining.append((value, branch if matched is True else scope))
+            start = _common_bindings(selected)
+            if start is not None:
+                alternatives.append(self.block(case.body, start, failures))
+            pending = remaining
+            if not pending:
+                break
+        alternatives.extend(scope for _, scope in pending)
+        return _common_bindings(alternatives)
+
+    def _for_loop(
+        self, stmt: ast.For, bindings: _Bindings, failures: _Failures | None,
+    ) -> _Bindings | None:
+        items = _iterations(stmt.iter, bindings, self.loop_limit)
+        breaks: list[_Bindings] = []
+        normal: _Bindings | None = bindings
+        limit = self.loop_limit
+        if items:
+            self.loop_limit //= len(items)
+        for item in items if items is not None else [None]:
+            if normal is None:
+                break
+            scope = normal.copy()
+            for name in _target_names(stmt.target):
+                scope[name] = item if isinstance(stmt.target, ast.Name) else None
+            continued: list[_Bindings] = []
+            self.loops.append((breaks, continued))
+            end = self.block(stmt.body, scope, failures)
+            self.loops.pop()
+            normal = _common_bindings([*continued, end])
+        self.loop_limit = limit
+        if items is None:
+            normal = _common_bindings([bindings, normal])
+        if normal is not None:
+            normal = self.block(stmt.orelse, normal, failures)
+        return _common_bindings([*breaks, normal])
+
+    def _try_block(
+        self, stmt: ast.Try, bindings: _Bindings, failures: _Failures | None,
+    ) -> _Bindings | None:
+        # A break or continue must run finally before reaching the loop.
+        intercept = bool(self.loops and stmt.finalbody)
+        if intercept:
+            self.loops.append(([], []))
+        failed: _Failures = []
+        success = self.block(stmt.body, bindings, failed)
+        paths: list[_Bindings | None] = []
+        if success is not None:
+            paths.append(self.block(stmt.orelse, success, failures))
+        for handler in stmt.handlers:
+            types: list[type[BaseException] | None]
+            if handler.type is None:
+                types = [BaseException]
+            elif isinstance(handler.type, ast.Tuple):
+                types = [_exception_type(item, bindings) for item in handler.type.elts]
+            else:
+                types = [_exception_type(handler.type, bindings)]
+            caught = tuple(cls for cls in types if cls is not None)
+            # Keep the bindings at each possible failure, in handler order.
+            candidates = []
+            remaining: _Failures = []
+            for scope, raised in failed:
+                if None in types or (caught and (raised is None or issubclass(raised, caught))):
+                    candidates.append(scope)
+                if not issubclass(raised or Exception, caught):
+                    remaining.append((scope, raised))
+            failed = remaining
+            start = _common_bindings(candidates)
+            if start is not None:
+                if handler.name:
+                    start[handler.name] = None
+                end = self.block(handler.body, start, failures)
+                if end is not None and handler.name:
+                    end.pop(handler.name, None)
+                paths.append(end)
+        if failures is not None:
+            failures.extend(failed)
+        if intercept:
+            jumps = self.loops.pop()
+            for scopes, destination in zip(jumps, self.loops[-1], strict=True):
+                before = _common_bindings(scopes)
+                if before is not None:
+                    after = self.block(stmt.finalbody, before, failures)
+                    if after is not None:
+                        destination.append(after)
+        normal = _common_bindings(paths)
+        return self.block(stmt.finalbody, normal, failures) if normal is not None else None
 
     def block(
         self,
         body: list[ast.stmt],
         initial: _Bindings,
-        failures: list[_Bindings] | None = None,
+        failures: _Failures | None = None,
     ) -> _Bindings | None:
-        """Return bindings on normal exit, or None for an unconditional raise."""
+        """Return bindings on normal exit, or None if control left the block."""
         bindings = initial.copy()
         for stmt in body:
             if isinstance(stmt, (ast.Import, ast.ImportFrom)):
-                self.imports.append(stmt)
+                snapshot = None
                 scope: _Bindings = {}
                 base = ""
                 if isinstance(stmt, ast.ImportFrom):
@@ -281,10 +558,11 @@ class _ModuleAnalysis:
                     if base == self.package:
                         scope = bindings if self.initializer else self.exports
                         if self.initializer:
-                            self.at_import[stmt] = bindings.copy()
+                            snapshot = bindings.copy()
+                self.imports.append((stmt, snapshot))
                 for alias in stmt.names:
                     if failures is not None:
-                        failures.append(bindings.copy())
+                        failures.append((bindings.copy(), None))
                     if isinstance(stmt, ast.Import):
                         top = alias.name.split(".")[0]
                         bindings[alias.asname or top] = alias.name if alias.asname else top
@@ -293,10 +571,10 @@ class _ModuleAnalysis:
                             alias.name, f"{base}.{alias.name}",
                         )
                 continue
-            if not isinstance(stmt, (ast.If, ast.Match, ast.Try, ast.With, ast.AsyncWith)):
+            if not isinstance(stmt, (ast.If, ast.Match, ast.For, ast.Try, ast.With, ast.AsyncWith)):
                 # Function-local imports count as edges, never as exports.
                 self.imports.extend(
-                    node for node in ast.walk(stmt)
+                    (node, None) for node in ast.walk(stmt)
                     if isinstance(node, (ast.Import, ast.ImportFrom))
                 )
 
@@ -307,6 +585,22 @@ class _ModuleAnalysis:
                     continue
                 targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
                 origin = _binding_value(stmt.value, bindings)
+                if isinstance(stmt, ast.AugAssign):
+                    left = _literal(_binding_value(stmt.target, bindings))
+                    right = _literal(origin)
+                    origin = None
+                    if isinstance(left, bool) and isinstance(right, bool):
+                        if isinstance(stmt.op, ast.BitOr):
+                            origin = ast.Constant(value=left | right)
+                        elif isinstance(stmt.op, ast.BitAnd):
+                            origin = ast.Constant(value=left & right)
+                        elif isinstance(stmt.op, ast.BitXor):
+                            origin = ast.Constant(value=left ^ right)
+                if failures is not None and (
+                    origin is None or isinstance(stmt, ast.AugAssign)
+                    or any(not isinstance(target, ast.Name) for target in targets)
+                ):
+                    failures.append((bindings.copy(), None))
                 for target in targets:
                     for name in _target_names(target):
                         bindings[name] = origin if isinstance(target, ast.Name) else None
@@ -316,9 +610,21 @@ class _ModuleAnalysis:
                         bindings.pop(name, None)
             elif isinstance(stmt, ast.Raise):
                 if failures is not None:
-                    failures.append(bindings.copy())
+                    exc = stmt.exc.func if isinstance(stmt.exc, ast.Call) else stmt.exc
+                    failures.append((bindings.copy(), _exception_type(exc, bindings)))
                 return None
+            elif isinstance(stmt, ast.For):
+                bindings = self._for_loop(stmt, bindings, failures)
+            elif isinstance(stmt, (ast.Break, ast.Continue)) and self.loops:
+                breaks, continued = self.loops[-1]
+                (breaks if isinstance(stmt, ast.Break) else continued).append(bindings)
+                return None
+            elif isinstance(stmt, (ast.Expr, ast.Assert)) and failures is not None:
+                if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Constant):
+                    failures.append((bindings.copy(), None))
             elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                if failures is not None:
+                    failures.append((bindings.copy(), None))
                 for item in stmt.items:
                     if item.optional_vars:
                         for name in _target_names(item.optional_vars):
@@ -335,38 +641,9 @@ class _ModuleAnalysis:
                     branch = stmt.body if condition else stmt.orelse
                     bindings = self.block(branch, bindings, failures)
             elif isinstance(stmt, ast.Match):
-                alternatives: list[_Bindings | None] = []
-                subject = _binding_value(stmt.subject, bindings)
-                for case in stmt.cases:
-                    branch_scope = bindings.copy()
-                    pattern: ast.pattern | None = case.pattern
-                    while isinstance(pattern, ast.MatchAs):
-                        if pattern.name:
-                            branch_scope[pattern.name] = subject
-                        pattern = pattern.pattern
-                    guard = True if case.guard is None else _guard_value(case.guard, branch_scope)
-                    if guard is not False:
-                        alternatives.append(self.block(case.body, branch_scope, failures))
-                    if pattern is None and guard is True:
-                        break
-                else:
-                    # No unconditional catch-all, so the subject may fall through.
-                    alternatives.append(bindings)
-                bindings = _common_bindings(alternatives)
+                bindings = self._match(stmt, bindings, failures)
             elif isinstance(stmt, ast.Try):
-                # A failed import leaves earlier assignments intact.
-                failed: list[_Bindings] = []
-                success = self.block(stmt.body, bindings, failed)
-                paths: list[_Bindings | None] = []
-                if success is not None:
-                    paths.append(self.block(stmt.orelse, success, failures))
-                before_error = _common_bindings(failed) if failed else bindings
-                if before_error is not None:
-                    for handler in stmt.handlers:
-                        paths.append(self.block(handler.body, before_error, failures))
-                bindings = _common_bindings(paths)
-                if bindings is not None:
-                    bindings = self.block(stmt.finalbody, bindings, failures)
+                bindings = self._try_block(stmt, bindings, failures)
             if bindings is None:
                 return None
         return bindings
@@ -425,7 +702,7 @@ def _build_import_graph(
         if rel not in analyses:
             continue
         analysis = analyses[rel]
-        for node in analysis.imports:
+        for node, snapshot in analysis.imports:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     target = _resolve_import(alias.name, known_modules)
@@ -438,7 +715,7 @@ def _build_import_graph(
             if base and Path(base).name != "__init__.py":
                 targets.add(base)
                 continue
-            bindings = analysis.at_import.get(node, exports.get(base, {}) if base else {})
+            bindings = snapshot if snapshot is not None else exports.get(base or "", {})
             for alias in node.names:
                 child = f"{module_name}.{alias.name}"
                 for origin in _origins(bindings.get(alias.name, child)):

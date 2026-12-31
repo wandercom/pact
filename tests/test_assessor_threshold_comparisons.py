@@ -180,6 +180,130 @@ def test_match_reader_dependencies(tmp_path, case, threshold):
     _check_readers(report, case, threshold)
 
 
+@pytest.mark.parametrize("case", [
+    Readers(
+        TYPE_IMPORT + "match TYPE_CHECKING:\n    case False:\n        core = 'runtime'\n",
+        ("__init__.py",),
+        "from sample import core\ncore.upper()\n",
+    ),
+    Readers(
+        TYPE_IMPORT + "match TYPE_CHECKING:\n    case True:\n        core = 'typing'\n",
+        reader="from sample import core\ncore.item()\n",
+    ),
+], ids=["runtime", "typing_only"])
+def test_match_type_checking(tmp_path, case):
+    root = _project(tmp_path, case)
+    report = assess_codebase(root, thresholds={"hub_fan_in_warning": 5})
+    _check_readers(report, case, 5)
+
+
+@pytest.mark.parametrize(("source", "target"), [
+    ("match TYPE_CHECKING:\n    case 0:\n        core = 1\n", "__init__.py"),
+    ("match 0:\n    case False:\n        core = 1\n", "core.py"),
+    ("match None:\n    case None:\n        core = 1\n", "__init__.py"),
+    ("match -2:\n    case -1 | -2:\n        core = 1\n", "__init__.py"),
+    ("match '':\n    case '':\n        core = 1\n", "__init__.py"),
+    ("match 'False':\n    case False:\n        core = 1\n", "core.py"),
+    ("match TYPE_CHECKING:\n    case core if core:\n        pass\n", "__init__.py"),
+    ("match [False]:\n    case [False]:\n        core = 1\n", "__init__.py"),
+    ("match TYPE_CHECKING:\n    case bool():\n        core = 1\n", "__init__.py"),
+    ("match TYPE_CHECKING:\n    case bool(False):\n        core = 1\n", "__init__.py"),
+    (
+        "match TYPE_CHECKING:\n"
+        "    case {}:\n        from . import core\n"
+        "    case False:\n        core = 'runtime'\n"
+        "    case _:\n        from . import core\n",
+        "__init__.py",
+    ),
+    ("for unused in ():\n    from . import core\n", "core.py"),
+    ("try:\n    core = 1\nexcept Exception:\n    import sample.core\n", "__init__.py"),
+    (
+        "match TYPE_CHECKING:\n    case []:\n        pass\n    case False:\n        core = 1\n",
+        "__init__.py",
+    ),
+    (
+        "match TYPE_CHECKING:\n"
+        "    case (False as flag) | (True as flag) if not flag:\n        core = 1\n",
+        "__init__.py",
+    ),
+    (
+        "import sys\nif sys.platform == 'win32':\n    flag = True\nelse:\n    flag = False\n"
+        "match flag:\n    case True:\n        core = 1\n    case False:\n        core = 2\n",
+        "__init__.py",
+    ),
+    (
+        "import typing as t\nmatch t.TYPE_CHECKING:\n"
+        "    case True:\n        pass\n"
+        "    case False as flag if not flag:\n        core = 1\n"
+        "    case _:\n        pass\n",
+        "__init__.py",
+    ),
+    (
+        "match TYPE_CHECKING:\n"
+        "    case False if TYPE_CHECKING:\n        pass\n"
+        "    case False:\n        core = 1\n",
+        "__init__.py",
+    ),
+    (
+        "match TYPE_CHECKING:\n"
+        "    case False:\n        pass\n"
+        "    case _:\n        core = 1\n",
+        "core.py",
+    ),
+    ("if TYPE_CHECKING == 0:\n    core = 1\n", "__init__.py"),
+    ("if 0.0 != TYPE_CHECKING:\n    core = 1\n", "core.py"),
+    ("if TYPE_CHECKING == '':\n    core = 1\n", "core.py"),
+    ("if TYPE_CHECKING == 0 == False:\n    core = 1\n", "__init__.py"),
+    ("if TYPE_CHECKING < 1:\n    core = 1\n", "__init__.py"),
+    ("if TYPE_CHECKING in (False,):\n    core = 1\n", "__init__.py"),
+    ("flag = True\nflag |= False\nif flag:\n    core = 1\n", "__init__.py"),
+    ("for i in (1,):\n    core = 1\n", "__init__.py"),
+    ("for i in []:\n    core = 1\n", "core.py"),
+    ("for core in range(2, -1, -1):\n    pass\n", "__init__.py"),
+    ("for core in range(0):\n    pass\n", "core.py"),
+    ("for core in range(100000000000000000000):\n    pass\n", "__init__.py"),
+    ("for i in ():\n    pass\nelse:\n    core = 1\n", "__init__.py"),
+    ("for i in [1]:\n    break\nelse:\n    core = 1\n", "core.py"),
+    ("for i in [1]:\n    continue\n    core = 1\n", "core.py"),
+    ("for flag in [False]:\n    if not flag:\n        core = 1\n", "__init__.py"),
+    ("for core in [*('val',)]:\n    pass\n", "__init__.py"),
+    ("items = ['runtime']\nfor core in items:\n    pass\n", "__init__.py"),
+    ("for i in range(2):\n    if i == 1:\n        core = 1\n", "__init__.py"),
+    ("for i in (1, 2):\n    if i:\n        core = 1\n", "__init__.py"),
+    (
+        "for i in (1,):\n    try:\n        break\n    finally:\n        core = 1\n",
+        "__init__.py",
+    ),
+    ("range = lambda n: []\nfor core in range(1):\n    pass\n", "core.py"),
+    ("try:\n    core = 'runtime'\nexcept ImportError:\n    pass\n", "__init__.py"),
+    ("try:\n    pass\nexcept Exception:\n    core = 1\n", "core.py"),
+    ("try:\n    raise ImportError\nexcept ImportError:\n    core = 1\n", "__init__.py"),
+    ("try:\n    core = int('bad')\nexcept ValueError:\n    pass\n", "core.py"),
+    ("try:\n    core = 1\n    int('bad')\nexcept ValueError:\n    pass\n", "__init__.py"),
+    ("try:\n    core = []\nexcept ImportError:\n    pass\n", "__init__.py"),
+    (
+        "try:\n    raise ValueError\n"
+        "except TypeError:\n    pass\nexcept ValueError:\n    core = 1\n",
+        "__init__.py",
+    ),
+    (
+        "try:\n    import json as core\n"
+        "except Exception:\n    core = 1\nexcept ImportError:\n    pass\n",
+        "__init__.py",
+    ),
+    (
+        "try:\n    raise ModuleNotFoundError\n"
+        "except (ImportError, ValueError):\n    core = 1\nexcept Exception:\n    pass\n",
+        "__init__.py",
+    ),
+])
+def test_reachable_package_bindings(tmp_path, source, target):
+    case = Readers(TYPE_IMPORT + source, (target,))
+    root = _project(tmp_path, case)
+    report = assess_codebase(root, thresholds={"hub_fan_in_warning": 5})
+    _check_readers(report, case, 5)
+
+
 def test_small_initializer_supplies_value_without_execution(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     root = _project(tmp_path, Readers("core = 'runtime'\nopen('marker', 'w').close()\n"))
@@ -338,6 +462,16 @@ def test_runtime_import_targets(tmp_path, initializer, reader, extra, targets):
 
 def test_initializer_import_before_rebinding(tmp_path):
     root = _project(tmp_path, Readers("from . import core\ncore = 'now a package attribute'\n"))
+    modules = {m.path: m for m in assess_codebase(root).module_metrics}
+    assert modules["__init__.py"].imports == ["core.py"]
+    assert modules["core.py"].fan_in == 1
+    assert modules["__init__.py"].fan_in == 6
+
+
+def test_repeated_initializer_import_before_rebinding(tmp_path):
+    root = _project(tmp_path, Readers(
+        "for i in (1, 2):\n    from . import core\n    core = 'runtime'\n",
+    ))
     modules = {m.path: m for m in assess_codebase(root).module_metrics}
     assert modules["__init__.py"].imports == ["core.py"]
     assert modules["core.py"].fan_in == 1
