@@ -520,47 +520,64 @@ def _collect_reviews(
                 str(artifact),
                 "--no-color",
             ]
-            provider = select_advocate_provider(advocate_provider)
-            if provider:
-                command.extend(["--provider", provider])
-            report["advocate"] = _run(
-                "advocate",
-                command,
-                cwd=cwd,
-                files=files,
-                artifact=artifact,
-                timeout=timeout,
-            )
+            try:
+                provider = select_advocate_provider(advocate_provider)
+            except ValueError as exc:
+                report["advocate"] = _result(
+                    status="failed",
+                    message=f"{exc}. Check --provider or PACT_ADVOCATE_PROVIDER.",
+                )
+            else:
+                if provider:
+                    command.extend(["--provider", provider])
+                report["advocate"] = _run(
+                    "advocate",
+                    command,
+                    cwd=cwd,
+                    files=files,
+                    artifact=artifact,
+                    timeout=timeout,
+                )
         requested_statuses.append(report["advocate"]["status"])
 
     if run_simulacrum:
-        simulacrum = find_simulacrum_command()
-        if not claim.strip():
+        try:
+            simulacrum = find_simulacrum_command()
+        except ValueError as exc:
             report["simulacrum"] = _result(
                 status="failed",
-                message="--claim is required when running Simulacrum",
-            )
-        elif not simulacrum:
-            report["simulacrum"] = _result(
-                status="unavailable",
-                message=(
-                    "Pact's packaged Simulacrum runtime is unavailable; "
-                    "reinstall Pact or set PACT_SIMULACRUM_CMD"
-                ),
+                message=f"Invalid quoting in PACT_SIMULACRUM_CMD: {exc}",
             )
         else:
-            command = [*simulacrum, "--quiet"]
-            if claim.startswith("-") and simulacrum == [sys.executable, "-m", _SIMULACRUM_MODULE]:
-                command.append("--")
-            command.append(claim)
-            report["simulacrum"] = _run(
-                "Simulacrum",
-                command,
-                cwd=cwd,
-                files=files,
-                artifact=files.private / "s",
-                timeout=timeout,
-            )
+            if not claim.strip():
+                report["simulacrum"] = _result(
+                    status="failed",
+                    message="--claim is required when running Simulacrum",
+                )
+            elif not simulacrum:
+                report["simulacrum"] = _result(
+                    status="unavailable",
+                    message=(
+                        "Pact's packaged Simulacrum runtime is unavailable; "
+                        "reinstall Pact or set PACT_SIMULACRUM_CMD"
+                    ),
+                )
+            else:
+                command = [*simulacrum, "--quiet"]
+                if (
+                    claim.startswith("-")
+                    and simulacrum == [sys.executable, "-m", _SIMULACRUM_MODULE]
+                ):
+                    command.append("--")
+                command.append(claim)
+                report["simulacrum"] = _run(
+                    "Simulacrum",
+                    command,
+                    cwd=cwd,
+                    files=files,
+                    artifact=files.private / "s",
+                    timeout=timeout,
+                )
         requested_statuses.append(report["simulacrum"]["status"])
 
     report["ok"] = bool(requested_statuses) and all(
