@@ -15,16 +15,18 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
 import tempfile
 from dataclasses import is_dataclass
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, get_args, get_origin, get_type_hints
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 
 class ReadinessLevel(StrEnum):
@@ -249,6 +251,8 @@ class BuildSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    _source: tuple[Path, bytes] | None = PrivateAttr(default=None)
+
     version: str = "1"
     task: str = ""
     sops: str = ""
@@ -277,44 +281,90 @@ class _Exponent(str):
 class _SpecLoader(yaml.SafeLoader):
     """Keep ambiguous YAML scalars distinguishable from quoted strings."""
 
+    def resolve(self, kind, value, implicit):
+        tag = super().resolve(kind, value, implicit)
+        if kind is not yaml.ScalarNode or not implicit[0]:
+            return tag
+        if value in {"Infinity", "-Infinity", "NaN"}:
+            return "!exponent"
+        if re.fullmatch(
+            r"[+-]?(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9_]+)[eE][+-]?[0-9]+", value,
+        ):
+            return "!implicit-float" if tag == "tag:yaml.org,2002:float" else "!exponent"
+        return tag
+
     def construct_scalar(self, node: yaml.ScalarNode) -> str:
         value = super().construct_scalar(node)
         if node.style == '"' and re.search(r"[\ud800-\udfff]", value):
             # YAML decodes each JSON surrogate escape separately.
             return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
-        if node.style is None and re.fullmatch(r"-?\d+(?:\.\d+)?[eE][+-]?\d+", value):
-            return _Exponent(value)
         return value
 
 
-def _resolve_exponents(value: Any, annotation: Any, *, is_json: bool) -> Any:
-    """Resolve each bare exponent using its field, including nested config."""
-    if type(None) in get_args(annotation):
-        annotation = get_args(annotation)[0]
-    if isinstance(value, _Exponent):
-        if annotation in (float, int) or (annotation is Any and is_json):
-            return float(value)
-        return str(value)
-    if isinstance(value, dict):
-        fields: dict[str, Any] = {}
-        if annotation is BuildSpec:
-            from pact.config import ProjectConfig
+class _ImplicitFloat(_Exponent):
+    """An exponent YAML would normally resolve to a float."""
 
-            fields = {**get_type_hints(BuildSpec), "config": ProjectConfig}
-        elif is_dataclass(annotation) or (isinstance(annotation, type) and issubclass(annotation, BaseModel)):
-            fields = get_type_hints(annotation)
+
+_SpecLoader.add_constructor("!implicit-float", lambda loader, node: _ImplicitFloat(node.value))
+_SpecLoader.add_constructor("!exponent", lambda loader, node: _Exponent(node.value))
+
+
+def _resolve_exponents(data: Any, *, is_json: bool) -> Any:
+    """Resolve ambiguous scalars by field while retaining YAML aliases."""
+    from pact.config import ProjectConfig
+
+    memo: dict[tuple[int, Any], Any] = {}
+
+    def resolve(value: Any, annotation: Any) -> Any:
+        if type(None) in get_args(annotation):
+            annotation = get_args(annotation)[0]
+        if isinstance(value, _Exponent):
+            if annotation is int:
+                number = Decimal(value)
+                if not math.isfinite(float(number)) or number != number.to_integral_value():
+                    raise ValueError(f"Expected a finite integer, got {value}")
+                return int(number)
+            if annotation is float or (annotation is Any and (is_json or isinstance(value, _ImplicitFloat))):
+                value = float(value)
+            else:
+                return str(value)
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError(f"Expected a finite number, got {value}")
+            if annotation is int:
+                if not value.is_integer():
+                    raise ValueError(f"Expected an integer, got {value}")
+                return int(value)
+        if isinstance(value, str):
+            value.encode("utf-8")
+        if not isinstance(value, (dict, list, tuple, set)):
+            return value
+
+        key = (id(value), annotation)
+        if key in memo:
+            return memo[key]
         args = get_args(annotation)
-        item_type = args[1] if get_origin(annotation) is dict else Any
-        return {
-            (str(key) if isinstance(key, _Exponent) else key): _resolve_exponents(
-                item, fields.get(key, item_type), is_json=is_json,
-            )
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        item_type = get_args(annotation)[0] if get_origin(annotation) is list else Any
-        return [_resolve_exponents(item, item_type, is_json=is_json) for item in value]
-    return value
+        if isinstance(value, dict):
+            fields: dict[str, Any] = {}
+            if annotation is BuildSpec:
+                fields = {**get_type_hints(BuildSpec), "config": ProjectConfig}
+            elif is_dataclass(annotation) or (isinstance(annotation, type) and issubclass(annotation, BaseModel)):
+                fields = get_type_hints(annotation)
+            key_type, item_type = args if get_origin(annotation) is dict else (Any, Any)
+            result = {}
+            memo[key] = result
+            for name, item in value.items():
+                result[resolve(name, key_type)] = resolve(item, fields.get(name, item_type))
+            return result
+        if isinstance(value, list):
+            item_type = args[0] if get_origin(annotation) is list else Any
+            items = []
+            memo[key] = items
+            items.extend(resolve(item, item_type) for item in value)
+            return items
+        return type(value)(resolve(item, Any) for item in value)
+
+    return resolve(data, BuildSpec)
 
 
 def load_build_spec(path: str | Path) -> BuildSpec:
@@ -322,7 +372,8 @@ def load_build_spec(path: str | Path) -> BuildSpec:
 
     path = Path(path)
     try:
-        text = path.read_text(encoding="utf-8")
+        source = path.read_bytes()
+        text = source.decode("utf-8")
     except OSError as exc:
         raise BuildSpecError(f"Unable to read build spec {path}: {exc}") from exc
 
@@ -338,7 +389,7 @@ def load_build_spec(path: str | Path) -> BuildSpec:
         data = json.loads(
             text,
             parse_float=lambda token: _Exponent(token) if "e" in token.lower() else float(token),
-            parse_constant=str,
+            parse_constant=_Exponent,
         )
         is_json = True
     except json.JSONDecodeError as exc:
@@ -351,8 +402,10 @@ def load_build_spec(path: str | Path) -> BuildSpec:
             raise BuildSpecError(f"Unable to parse YAML build spec {path}: {yaml_exc}") from yaml_exc
 
     try:
-        return BuildSpec.model_validate(_resolve_exponents(data, BuildSpec, is_json=is_json))
-    except ValidationError as exc:
+        spec = BuildSpec.model_validate(_resolve_exponents(data, is_json=is_json))
+        spec._source = (path.resolve(), source)
+        return spec
+    except (ValueError, InvalidOperation) as exc:
         raise BuildSpecError(f"Invalid build spec {path}: {exc}") from exc
 
 
@@ -415,31 +468,28 @@ def _apply_build_spec_locked(
     config_path = project_dir / "pact.yaml"
     destination = project_dir / "build_spec.yaml"
     try:
-        # Another application may have replaced the tracked input since
-        # the CLI loaded it. Reapply the revision we actually hold the lock on.
-        if source_path and Path(source_path).resolve() == destination.resolve():
-            spec = load_build_spec(source_path)
+        # init may have scaffolded over the input since it was parsed.
+        if source_path is None:
+            destination_content = dump_build_spec(spec).encode("utf-8")
+        elif spec._source is not None and spec._source[0] == Path(source_path).resolve():
+            destination_content = spec._source[1]
+        else:
+            destination_content = Path(source_path).read_bytes()
         raw_config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
         if not isinstance(raw_config, dict):
             raise BuildSpecError(f"Unable to prepare build spec application for {project_dir}: pact.yaml must be a mapping.")
         raw_config.update(spec.config)
         raw_config["readiness"] = spec.readiness.model_dump(mode="json")
-        destination_content = (
-            Path(source_path).read_bytes()
-            if source_path
-            else dump_build_spec(spec)
-        )
-    except (OSError, yaml.YAMLError) as exc:
+        updates = {
+            config_path: yaml.safe_dump(raw_config, sort_keys=False).encode("utf-8"),
+            destination: destination_content,
+        }
+        if spec.task:
+            updates[project_dir / "task.md"] = spec.task.encode("utf-8")
+        if spec.sops:
+            updates[project_dir / "sops.md"] = spec.sops.encode("utf-8")
+    except (OSError, yaml.YAMLError, UnicodeError) as exc:
         raise BuildSpecError(f"Unable to prepare build spec application for {project_dir}: {exc}") from exc
-
-    updates: dict[Path, str | bytes] = {
-        config_path: yaml.safe_dump(raw_config, sort_keys=False),
-        destination: destination_content,
-    }
-    if spec.task:
-        updates[project_dir / "task.md"] = spec.task
-    if spec.sops:
-        updates[project_dir / "sops.md"] = spec.sops
 
     previous_contents: dict[Path, bytes | None] = {}
     written: list[Path] = []

@@ -4,19 +4,18 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import dis
+import fcntl
 import json
 import os
 from pathlib import Path
 import random
-import sys
 import threading
 
 import pytest
 import yaml
 
 import pact.readiness as readiness
-from pact.cli import cmd_spec
+from pact.cli import cmd_init, cmd_spec
 from pact.config import load_project_config
 from pact.ledger import load_all_ledger_assertions
 from pact.production_templates import production_dir
@@ -344,11 +343,19 @@ def test_failed_duplicate_cannot_undo_success(project, monkeypatch):
     original = readiness._atomic_write_text
     at_sops = threading.Event()
     resume = threading.Event()
-    writing = threading.Event()
+    original_flock = fcntl.flock
+
+    def observe_lock(fd, operation):
+        if operation == fcntl.LOCK_EX and at_sops.is_set():
+            try:
+                return original_flock(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                resume.set()
+        return original_flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", observe_lock)
 
     def interrupt(path, content):
-        if at_sops.is_set():
-            writing.set()
         if path.name == "sops.md" and not at_sops.is_set():
             at_sops.set()
             resume.wait()
@@ -365,12 +372,7 @@ def test_failed_duplicate_cannot_undo_success(project, monkeypatch):
         finally:
             at_sops.set()
 
-    started = threading.Event()
-    winner_id = []
-
     def winning_writer():
-        winner_id.append(threading.get_ident())
-        started.set()
         try:
             apply_build_spec(project, spec, source_path=source)
         finally:
@@ -382,23 +384,75 @@ def test_failed_duplicate_cannot_undo_success(project, monkeypatch):
         loser = pool.submit(losing_writer)
         at_sops.wait()
         winner = pool.submit(winning_writer)
-        started.wait()
-        try:
-            while not resume.is_set() and not writing.is_set():
-                frame = sys._current_frames().get(winner_id[0])
-                if frame and frame.f_globals is vars(readiness):
-                    opcode = dis.opname[frame.f_code.co_code[frame.f_lasti]]
-                    if opcode == "BEFORE_WITH" or (
-                        opcode == "CALL" and any(
-                            name in frame.f_code.co_names for name in ("acquire", "flock", "lockf")
-                        )
-                    ):
-                        break
-                os.sched_yield()
-            else:
-                resume.wait()
-        finally:
-            resume.set()
         winner.result()
         loser.result()
     _check_revision(project, source, names)
+
+
+def test_init_uses_original_tracked_input(tmp_path, monkeypatch):
+    monkeypatch.setattr("pact.cli._kindex_prompt_and_index", lambda path: None)
+    monkeypatch.setattr("pact.cli._kindex_fetch_context", lambda path: None)
+    tracked = tmp_path / "build_spec.yaml"
+    raw = b"task: Sort shapes\r\nconfig: {budget: 25}\r\n"
+    tracked.write_bytes(raw)
+    cmd_init(argparse.Namespace(project_dir=str(tmp_path), spec=str(tracked), budget=10))
+    assert tracked.read_bytes() == raw
+    assert (tmp_path / "task.md").read_bytes() == b"Sort shapes"
+    assert load_project_config(tmp_path).budget == 25
+
+
+def test_yaml_implicit_float_and_integer_fields(project, capsys):
+    tracked = project / "build_spec.yaml"
+    tracked.write_text("config:\n  production_artifact_dir: 1.0e+3\n  max_implementation_attempts: 2e0\n")
+    _apply(project, tracked, capsys)
+    config = load_project_config(project)
+    assert config.production_artifact_dir == "1.0e+3"
+    assert list(range(config.max_implementation_attempts)) == [0, 1]
+
+
+@pytest.mark.parametrize("entry", [
+    '"max_implementation_attempts":2.5e0',
+    '"register_check_rate":Infinity',
+    '"register_check_rate":1e999',
+])
+def test_invalid_numeric_revision(project, tmp_path, entry):
+    source = tmp_path / "bad.json"
+    source.write_text('{"config":{' + entry + '}}')
+    before = _files(project)
+    with pytest.raises(BuildSpecError):
+        load_build_spec(source)
+    assert _files(project) == before
+
+
+def test_yaml_nonfinite_rate(tmp_path):
+    source = tmp_path / "bad.yaml"
+    source.write_text("config:\n  register_check_rate: Infinity\n")
+    with pytest.raises(BuildSpecError):
+        load_build_spec(source)
+
+
+def test_unencodable_sops_leave_project_untouched(project, tmp_path):
+    source = tmp_path / "bad.json"
+    source.write_bytes(br'{"task":"Sort","sops":"\ud800"}')
+    before = _files(project)
+    with pytest.raises(BuildSpecError):
+        apply_build_spec(project, load_build_spec(source), source_path=source)
+    assert _files(project) == before
+    with pytest.raises(BuildSpecError):
+        apply_build_spec(project, readiness.BuildSpec(task="Sort", sops="\ud800"))
+    assert _files(project) == before
+
+
+def test_yaml_aliases_sets_and_pairs(project, tmp_path, capsys):
+    source = tmp_path / "collections.yaml"
+    source.write_text(
+        "config:\n"
+        "  cycle: &items [*items]\n"
+        "  labels: !!set {1e3: null}\n"
+        "  pairs: !!pairs [{label: 2e3}]\n"
+    )
+    _apply(project, source, capsys)
+    saved = yaml.safe_load((project / "pact.yaml").read_bytes())
+    assert saved["cycle"][0] is saved["cycle"]
+    assert saved["labels"] == {"1e3"}
+    assert saved["pairs"] == [["label", "2e3"]]
