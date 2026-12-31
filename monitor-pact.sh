@@ -31,6 +31,12 @@ else
     exit 1
 fi
 
+# Use Pact's local Python when available. Only the standard library is needed.
+PYTHON_BIN=python3
+if [[ -x "$SCRIPT_DIR/.venv/bin/python" ]]; then
+    PYTHON_BIN="$SCRIPT_DIR/.venv/bin/python"
+fi
+
 # ── load API key ──────────────────────────────────────────────────────────────
 if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
     dir="$PROJECT"
@@ -55,31 +61,31 @@ fi
 ts()  { date '+%H:%M:%S'; }
 sep() { printf '%0.s─' {1..64}; echo; }
 
-# Only the run summary describes the current state. Interview answers, component
-# names and audit details further down can contain the same words.
+# Plain status starts with the daemon line and run header. A multiline reason
+# or audit detail can contain lines that look exactly like either one.
 read_status() {
-    local status line
+    local status line daemon summary
     local header='^\[(.*)\][[:space:]]+([^[:space:]]+)([[:space:]]+(\$[^[:space:]]+))?'
     local running='^running( \(PID (-?[0-9]+)\))?$'
     status=$("$PACT" status "$PROJECT") || return 1
 
-    RUN_ID="" STATE="" PHASE="" COST="" DAEMON="" DPID="" HEALTH="" REASON=""
+    {
+        IFS= read -r daemon
+        IFS= read -r summary
+    } <<< "$status"
+    [[ "$daemon" == "Daemon: "* && "$summary" =~ $header ]] || return 1
+    DAEMON=${daemon#Daemon: }
+    RUN_ID=${BASH_REMATCH[1]}
+    STATE=${BASH_REMATCH[2]}
+    COST=${BASH_REMATCH[4]}
+    PHASE="" DPID="" HEALTH="" REASON=""
     while IFS= read -r line; do
         case "$line" in
-            "Daemon: "*)
-                [[ -z "$DAEMON" ]] || return 1
-                DAEMON=${line#Daemon: }
-                ;;
-            "["*)
-                [[ -z "$STATE" && "$line" =~ $header ]] || return 1
-                RUN_ID=${BASH_REMATCH[1]}
-                STATE=${BASH_REMATCH[2]}
-                COST=${BASH_REMATCH[4]}
-                ;;
-            "  Phase: "*|"Phase: "*)   PHASE=${line#*Phase: } ;;
-            "  Reason: "*|"Reason: "*) REASON=${line#*Reason: } ;;
+            "  Phase: "*|"Phase: "*)   [[ -n "$PHASE" ]] || PHASE=${line#*Phase: } ;;
+            "  Reason: "*|"Reason: "*) [[ -n "$REASON" ]] || REASON=${line#*Reason: } ;;
             "  Health: "*|"Health: "*)
                 HEALTH=$(printf '%s' "${line#*Health: }" | tr '[:lower:]' '[:upper:]')
+                break
                 ;;
             "Interview:"*|"Decomposition:"*|"Audit trail:"*) break ;;
         esac
@@ -106,46 +112,41 @@ print_status() {
         "$(ts)" "$DAEMON" "$STATE" "${PHASE:-?}" "${COST:-\$?.??}" "$HEALTH"
 }
 
-# Index one snapshot so an append between counting and printing can't move the tail.
+# Keep one structured snapshot. Details may contain timestamps or whole log lines.
 read_log() {
-    local log line stamp footer latest
-    local timestamp='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
+    local log metadata
     AUDIT_TS=""
-    log=$("$PACT" log "$PROJECT") || return 1
-    LOG=$log
-    ENTRY_LINES=()
-    while IFS=: read -r line stamp; do
-        ENTRY_LINES+=("$line")
-        AUDIT_TS=$stamp
-    done < <(printf '%s\n' "$LOG" | grep -noE "$timestamp")
-
-    LOG_COUNT=${#ENTRY_LINES[@]}
-    footer=${LOG##*$'\n'}
-    if [[ "$footer" =~ ^([0-9]+)\ entries\ total$ ]]; then
-        LOG_COUNT=${BASH_REMATCH[1]}
-        LOG=${LOG%$'\n'*}
-        LOG=${LOG%$'\n'}
-        # A timestamp in a continuation can look just like an entry header.
-        if (( LOG_COUNT != ${#ENTRY_LINES[@]} )); then
-            AUDIT_TS=""
-            if latest=$("$PACT" log "$PROJECT" --tail 1) && [[ "$latest" =~ $timestamp ]]; then
-                AUDIT_TS=${BASH_REMATCH[0]}
-            fi
-        fi
+    log=$("$PACT" log "$PROJECT" --json) || return 1
+    # cmd_log reports an empty audit in plain text even with --json.
+    if [[ "$log" == "No audit entries." ]]; then
+        LOG_COUNT=0 LOG="[]"
+        return 0
     fi
+    metadata=$("$PYTHON_BIN" -BIS -c '
+import json
+import sys
+
+entries = json.load(sys.stdin)
+print(len(entries), entries[-1].get("timestamp", "")[:19] if entries else "")
+' <<< "$log") || return 1
+    read -r LOG_COUNT AUDIT_TS <<< "$metadata"
+    LOG=$log
 }
 
 print_log_tail() {
-    local limit="$1" label="${2:-(last $1 entries)}" out="$LOG" first=1
+    local limit="$1" label="${2:-(last $1 entries)}"
     (( LOG_COUNT > 0 )) || return 0
-    if (( LOG_COUNT > limit && LOG_COUNT == ${#ENTRY_LINES[@]} )); then
-        first=${ENTRY_LINES[LOG_COUNT - limit]}
-    elif (( LOG_COUNT > limit )); then
-        # Only Pact can select whole entries when the rendered boundaries are ambiguous.
-        out=$("$PACT" log "$PROJECT" --tail "$limit") || return 1
-    fi
     echo "  ┌─ pact log $label ─────────────────────────"
-    printf '%s\n' "$out" | sed -n "$first,\$s/^/  │ /p"
+    "$PYTHON_BIN" -BIS -c '
+import json
+import sys
+
+for entry in json.load(sys.stdin)[-int(sys.argv[1]):]:
+    ts = entry.get("timestamp", "")[:19]
+    action = entry.get("action", "")
+    detail = entry.get("detail", "")
+    print(f"  │ {ts}  {action:<20s}  {detail}".replace("\n", "\n  │ "))
+' "$limit" <<< "$LOG" || return 1
     echo "  └──────────────────────────────────────────────────────"
 }
 
@@ -187,10 +188,32 @@ iso_to_epoch() {
         || date -d "$1" '+%s' 2>/dev/null
 }
 
+# A replacement can finish while we wait. pact resume deliberately reopens
+# failed runs, so only resume the same active or paused state we observed.
+resume_run() {
+    if ! "$PYTHON_BIN" -BIS -c '
+import json
+import sys
+
+path, run_id, status = sys.argv[1:]
+try:
+    with open(path, encoding="utf-8") as stream:
+        state = json.load(stream)
+except (OSError, ValueError):
+    sys.exit(1)
+if not isinstance(state, dict) or state.get("id") != run_id or state.get("status") != status:
+    sys.exit(1)
+' "$PROJECT/.pact/state.json" "$RUN_ID" "$STATE"; then
+        echo "[$(ts)] ⚠  run changed or unavailable — deferring to next status" >&2
+        return
+    fi
+    "$PACT" resume "$PROJECT" || echo "[$(ts)] ⚠  pact resume failed" >&2
+}
+
 restart_daemon() {
     "$PACT" daemon "$PROJECT" &
     sleep 4
-    "$PACT" resume "$PROJECT" || echo "[$(ts)] ⚠  pact resume failed" >&2
+    resume_run
     RESTARTED=1
     LAST_AUDIT_TS=""
 }
@@ -235,7 +258,7 @@ recover_run() {
     elif [[ "$HEALTH" == CRITICAL || "$HEALTH" == DEGRADED ]]; then
         if [[ "$DAEMON" == running ]]; then
             echo "[$(ts)] → HEALTH GATE — running: pact resume"
-            "$PACT" resume "$PROJECT" 2>&1 || true
+            resume_run
         fi
     elif [[ "$STATE" == paused ]]; then
         return

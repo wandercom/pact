@@ -53,7 +53,8 @@ args = parser.parse_args()
 if Path(args.project_dir).resolve() != (root / "project").resolve():
     (root / "unexpected").write_text("Wrong project directory")
 poll = int((root / "poll").read_text())
-statuses, logs, approval = json.loads((root / "scenario").read_text())
+statuses, logs, approval, restart_state, append_after = json.loads((root / "scenario").read_text())
+state_path = root / "project" / ".pact" / "state.json"
 
 if args.command == "status":
     poll += 1
@@ -67,13 +68,29 @@ if args.command == "status":
     else:
         code, text = statuses[poll - 1]
         print(text)
+        # A successful Pact run summary has a corresponding saved RunState.
+        lines = text.splitlines()
+        if not code and len(lines) > 1 and lines[1].startswith("["):
+            run_id, status, *_ = lines[1].split()
+            state_path.write_text(json.dumps({
+                "id": run_id[1:-1], "status": status, "project_dir": args.project_dir,
+            }))
         if not code and logs[poll]:
             print(f"\nAudit trail: {len(logs[poll])} entries")
             for entry in logs[poll][-5:]:
                 print(f"  {entry['timestamp'][:19]} {entry['action']} — {entry['detail']}")
         raise SystemExit(code)
+elif args.command == "daemon" and restart_state:
+    # The replacement finishes before the simulated restart wait returns.
+    state_path.write_text(restart_state)
 elif args.command == "log":
     audit = logs[poll]
+    if poll == append_after:
+        # An append after this snapshot is visible to any reread and the next poll.
+        marker = root / "snapshot-read"
+        if marker.exists():
+            audit = logs[poll + 1]
+        marker.touch()
     if not audit:
         print("No audit entries.")
     elif args.json:
@@ -106,12 +123,12 @@ def _complete(run_id: str) -> str:
 
 def _monitor(
     tmp_path: Path, statuses, entries=(), *, additions=None, approval=(0, _APPROVED),
-    stuck_timeout=2**31, exit_code=0,
+    stuck_timeout=2**31, exit_code=0, restart_state=None, append_after=None,
 ) -> tuple[list[str], list[str]]:
     script = tmp_path / "monitor-pact.sh"
     shutil.copyfile(Path(__file__).resolve().parents[1] / script.name, script)
     project = tmp_path / "project"
-    project.mkdir()
+    (project / ".pact").mkdir(parents=True)
     (tmp_path / "shell").write_text(_SHELL)
     (tmp_path / "pact.py").write_text(_PACT)
     (tmp_path / "poll").write_text("0")
@@ -126,7 +143,9 @@ def _monitor(
             {"timestamp": f"2025-01-01T12:00:{i:02d}", "action": "daemon_dispatch", "detail": text}
             for i, text in enumerate(details, 1)
         ])
-    (tmp_path / "scenario").write_text(json.dumps([responses, logs, approval]))
+    (tmp_path / "scenario").write_text(json.dumps([
+        responses, logs, approval, restart_state, append_after,
+    ]))
 
     output = tmp_path / "output"
     with output.open("a") as stream:
@@ -202,12 +221,47 @@ def test_mint_failed_run_takes_precedence_over_critical_health(tmp_path):
     assert re.findall(r"\b(?:cut|fold)\b", history) == ["cut", "fold"]
 
 
+@pytest.mark.parametrize("detail", ["[worker] stopped", "[a1] active", "Daemon: running (PID 42)"])
+def test_failure_reason_continuation_cannot_replace_the_summary(tmp_path, detail):
+    failed = _status(
+        "b2", "failed", "implement", _MISSING, reason=f"Unexpected error: cut\n{detail}",
+    )
+    calls, (report,) = _monitor(tmp_path, [failed], ["fold"], exit_code=1)
+    assert calls == ["status"]
+    assert "BUILD FAILED" in report
+    assert "fold" in report.partition("BUILD FAILED")[2]
+
+
 @pytest.mark.parametrize("daemon", [_STALE, _MISSING])
 def test_oak_active_outage_restarts_then_resumes(tmp_path, daemon):
     active = _status("d4", "active", "decompose", daemon)
     calls, polls = _monitor(tmp_path, [active, _complete("d4")])
     assert calls == ["status", "daemon", "resume", "status"]
     assert "BUILD COMPLETE" in polls[1]
+
+
+@pytest.mark.parametrize("outcome", ["failed", "budget_exceeded", "completed"])
+def test_replacement_finishes_during_restart_wait_without_resume(tmp_path, outcome):
+    down = _status("d4", "active", "implement", _MISSING)
+    phase = "complete" if outcome == "completed" else "implement"
+    finished = RunState(id="d4", project_dir="project", status=outcome, phase=phase)
+    terminal = f"{_MISSING}\n{format_run_summary(finished)}"
+    calls, polls = _monitor(
+        tmp_path, [down, terminal], restart_state=finished.model_dump_json(),
+        exit_code=0 if outcome == "completed" else 1,
+    )
+    assert calls == ["status", "daemon", "status"]
+    expected = "BUILD COMPLETE" if outcome == "completed" else "BUILD FAILED"
+    assert expected in polls[1]
+
+
+def test_restart_cannot_resume_a_different_run(tmp_path):
+    down = _status("d4", "active", "implement", _MISSING)
+    replacement = RunState(id="d5", project_dir="project", status="active", phase="interview")
+    calls, _ = _monitor(
+        tmp_path, [down, _complete("d5")], restart_state=replacement.model_dump_json(),
+    )
+    assert calls == ["status", "daemon", "status"]
 
 
 def test_restart_once_per_outage_until_running_again(tmp_path):
@@ -245,6 +299,12 @@ def test_failed_approval_cannot_be_bypassed_by_recovery(tmp_path, daemon, health
     paused = _status("e5", "paused", "interview", daemon, reason=_PENDING, health=health)
     conflict = "Interview conflict — the draft changed. Please retry."
     calls, _ = _monitor(tmp_path, [paused, _complete("e5")], approval=(1, conflict))
+    assert calls == ["status", "approve", "status"]
+
+
+def test_missing_interview_refuses_recovery_even_with_zero_exit_code(tmp_path):
+    paused = _status("e5", "paused", "interview", _STALE, reason=_PENDING, health="critical")
+    calls, _ = _monitor(tmp_path, [paused, _complete("e5")], approval=(0, "No interview found."))
     assert calls == ["status", "approve", "status"]
 
 
@@ -327,6 +387,19 @@ def test_multiple_new_entries_keep_their_details_and_are_not_replayed(tmp_path):
     words = r"\b(?:seed|bud|leaf|stem|bloom|petal)\b"
     assert re.findall(words, polls[1]) == ["bud", "leaf", "stem", "bloom", "petal"]
     assert not re.search(words, polls[2])
+
+
+def test_timestamp_continuation_and_concurrent_append_keep_each_entry_once(tmp_path):
+    active = _status("a8", "active", "decompose")
+    detail = "2025-01-01T12:00:00  daemon_dispatch       leaf"
+    calls, polls = _monitor(
+        tmp_path, [active, active, _complete("a8")], ["seed"],
+        additions={1: [f"bud\n{detail}"], 2: ["bloom"]}, append_after=1,
+    )
+    assert calls == ["status"] * 3
+    words = r"\b(?:seed|bud|leaf|bloom)\b"
+    assert [re.findall(words, poll) for poll in polls] == [["bud", "leaf"], ["bloom"], []]
+    assert detail in polls[0]
 
 
 def test_health_gate_resumes_paused_run(tmp_path):
