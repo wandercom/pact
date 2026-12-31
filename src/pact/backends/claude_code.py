@@ -99,7 +99,7 @@ class ClaudeCodeBackend:
             f"Respond ONLY with the JSON object matching the schema above."
         )
 
-        cmd = ["claude", "-p", full_prompt, "--output-format", "json"]
+        cmd = ["claude", "-p", "--output-format", "json"]
         cmd.extend(["--model", self._model])
 
         if self._repo_path and self._repo_path.exists():
@@ -112,8 +112,10 @@ class ClaudeCodeBackend:
             session_id=self._session_id,
         )
 
+        prompt_bytes = full_prompt.encode()
         proc = await asyncio.create_subprocess_exec(
             *cmd,
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(self._repo_path) if self._repo_path else None,
@@ -122,7 +124,7 @@ class ClaudeCodeBackend:
 
         try:
             stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=self._timeout,
+                proc.communicate(input=prompt_bytes), timeout=self._timeout,
             )
         except asyncio.TimeoutError:
             logger.warning(

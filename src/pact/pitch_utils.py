@@ -55,34 +55,65 @@ def format_pitch_summary(pitch: ShapingPitch) -> str:
     return "\n".join(lines)
 
 
-def build_pitch_context_for_handoff(pitch: ShapingPitch) -> str:
-    """Build pitch context string for render_handoff_brief()."""
-    sections = [f"Appetite: {pitch.appetite}"]
+def _pitch_item(label: str, detail: str | None) -> str:
+    text = " — ".join(part for part in (label, detail) if part)
+    return f"  - {text}"
 
-    if pitch.solution_breadboard and pitch.solution_breadboard.places:
+
+def build_pitch_context_for_handoff(pitch: ShapingPitch) -> str:
+    """Build the full shaping context for decomposition and handoff."""
+    sections = [f"Appetite: {pitch.appetite}", f"Problem: {pitch.problem}"]
+
+    board = pitch.solution_breadboard
+    if board and (board.places or board.affordances or board.connections):
         sections.append("")
         sections.append("Breadboard:")
-        for place in pitch.solution_breadboard.places:
-            desc = f" — {place.description}" if place.description else ""
-            sections.append(f"  - {place.name}{desc}")
-        if pitch.solution_breadboard.connections:
+        for place in board.places:
+            sections.append(_pitch_item(place.name, place.description))
+        if board.affordances:
+            sections.append("Affordances:")
+            for action in board.affordances:
+                sections.append(_pitch_item(action.name, action.description))
+        if board.connections:
             sections.append("Flows:")
-            for conn in pitch.solution_breadboard.connections:
-                sections.append(
-                    f"  - {conn.from_place} -> {conn.to_place} ({conn.affordance})"
-                )
+            for conn in board.connections:
+                flow = f"{conn.from_place} -> {conn.to_place} ({conn.affordance})"
+                sections.append(_pitch_item(flow, conn.description))
+
+    region_map = pitch.solution_region_map
+    if region_map:
+        region_lines = []
+        for name, responsibilities in region_map.regions.items():
+            details = ", ".join(item for item in responsibilities if item)
+            if name or details:
+                region_lines.append(_pitch_item(name, details))
+        if region_map.annotations:
+            region_lines.append(f"  Annotations: {region_map.annotations}")
+        if region_lines:
+            sections.extend(["", "Region Map:", *region_lines])
 
     if pitch.rabbit_holes:
         sections.append("")
         sections.append("Rabbit Holes:")
         for rh in pitch.rabbit_holes:
             status = f" [{rh.status}]" if rh.status else ""
-            sections.append(f"  - {rh.description}{status}")
+            mitigation = f"Mitigation: {rh.mitigation}" if rh.mitigation else ""
+            sections.append(_pitch_item(f"{rh.description}{status}", mitigation))
 
     if pitch.no_gos:
         sections.append("")
         sections.append("No-Gos:")
         for ng in pitch.no_gos:
             sections.append(f"  - {ng}")
+
+    fit = pitch.fit_check
+    if fit is not None:
+        verdict = "fits" if fit.fits else "does not fit"
+        sections.append("")
+        sections.append(
+            f"Fit Check: The solution {verdict} the {fit.appetite} appetite."
+        )
+        if fit.notes:
+            sections.append(f"  Notes: {fit.notes}")
 
     return "\n".join(sections)

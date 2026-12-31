@@ -1,0 +1,343 @@
+"""Saved shaping details in fresh decompositions and Claude Code assessments."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from unittest.mock import MagicMock, patch
+
+import pytest
+from pydantic import ValidationError
+
+from pact.agents.base import AgentBase
+from pact.backends.claude_code import ClaudeCodeBackend
+from pact.budget import BudgetExceeded, estimate_tokens
+from pact.decomposer import DECOMPOSE_SYSTEM, decompose_and_contract
+from pact.pitch_utils import build_pitch_context_for_handoff
+from pact.schemas import TypeRegistry
+from pact.schemas_shaping import (
+    Affordance,
+    Appetite,
+    Breadboard,
+    Connection,
+    FitCheck,
+    Place,
+    RabbitHole,
+    RabbitHoleStatus,
+    RegionMap,
+    ShapingPitch,
+    ShapingStatus,
+)
+from tests.test_agent_fence_order import recording_agent as recording_agent
+from tests.test_codex_reply_usage import budget as budget
+from tests.test_contracts import _make_contract, _make_test_suite
+from tests.test_project import tmp_project as tmp_project
+
+
+DECOMPOSITION = {
+    "components": [{"id": "leaves", "name": "Leaves", "description": "Index imported leaves"}],
+    "is_trivial": True,
+}
+
+
+def _decompose(project, agent, task, pitch):
+    project.task_path.write_text(task)
+    project.save_pitch(pitch)
+    # Leave the tree absent, but seed the later stages so only decomposition calls the agent.
+    project.save_type_registry(TypeRegistry())
+    project.save_contract(_make_contract("leaves", "Leaves"))
+    project.save_test_suite(_make_test_suite("leaves"))
+
+    gate = asyncio.run(decompose_and_contract(agent, project))
+
+    assert gate.passed, gate.details
+    tree = project.load_tree()
+    assert tree is not None
+    assert tree.root_id == "leaves"
+    assert tree.nodes["leaves"].description == "Index imported leaves"
+
+
+def _shaping_section(prompt):
+    _, heading, rest = prompt.partition("## SHAPING CONTEXT\n")
+    assert heading
+    section, end, _ = rest.partition("\nFor each component provide:")
+    assert end
+    return section
+
+
+def test_light_pitch_in_fresh_decomposition(tmp_project, recording_agent):
+    agent, assess = recording_agent
+    assess.side_effect = lambda schema, *args: (schema(**DECOMPOSITION), 100, 20)
+    pitch = ShapingPitch(
+        problem="Duplicate leaf labels", appetite=Appetite.small,
+        no_gos=["No bulk renaming"], status=ShapingStatus.shaped,
+    )
+    _decompose(tmp_project, agent, "Index leaves", pitch)
+
+    assess.assert_awaited_once()
+    prompt = assess.await_args.args[1]
+    assert "Task:\nIndex leaves" in prompt
+    section = _shaping_section(prompt)
+    assert "Duplicate leaf labels" in section
+    assert "Appetite: small" in section
+    assert "No bulk renaming" in section
+    for absent in (
+        "breadboard", "place", "affordance", "action", "flow", "connection",
+        "rabbit hole", "risk", "mitigation", "region", "annotation", "fit", "notes",
+        "none", "null",
+    ):
+        assert absent not in section.lower()
+
+
+def _context(appetite=Appetite.small, **details):
+    return build_pitch_context_for_handoff(ShapingPitch(
+        problem="Duplicate leaf labels", appetite=appetite, status=ShapingStatus.shaped,
+        **details,
+    ))
+
+
+def test_problem_keeps_text_beyond_the_raw_fallback_length():
+    problem = "First label\n" + "leaf " * 100 + "Last label"
+    pitch = ShapingPitch(problem=problem, appetite=Appetite.big, status=ShapingStatus.shaped)
+    assert problem in build_pitch_context_for_handoff(pitch)
+
+
+def test_affordances_without_places():
+    board = Breadboard(affordances=[
+        Affordance(name="Pin", description="Keep this row visible"),
+        Affordance(name="Release"),
+    ])
+    context = _context(solution_breadboard=board)
+    assert "Pin" in context
+    assert "Keep this row visible" in context
+    assert "Release" in context
+    assert "None" not in context
+
+
+@pytest.mark.parametrize("with_places", [False, True])
+def test_connection_keeps_flow_and_description(with_places):
+    places = [
+        Place(name="Tray", description="Pending leaves"),
+        Place(name="Shelf", description="Stored leaves"),
+    ] if with_places else []
+    board = Breadboard(
+        places=places,
+        connections=[Connection(
+            from_place="Tray", to_place="Shelf", affordance="Move",
+            description="Move selected leaves",
+        )],
+    )
+    context = _context(solution_breadboard=board)
+    assert "Tray -> Shelf (Move)" in context
+    assert "Move selected leaves" in context
+    for place in places:
+        assert context.count(place.name) == 2
+        assert place.description is not None
+        assert place.description in context
+
+
+def test_patched_risk_keeps_its_mitigation():
+    context = _context(rabbit_holes=[
+        RabbitHole(
+            description="Lost edits", status=RabbitHoleStatus.patched,
+            mitigation="Keep a draft copy",
+        ),
+        RabbitHole(description="Stale counts"),
+    ])
+    assert "Lost edits [patched]" in context
+    assert "Stale counts [needs_review]" in context
+    risk = context.split("Lost edits", 1)[1].split("Stale counts", 1)[0]
+    assert "Keep a draft copy" in risk
+    assert "None" not in context
+
+
+def test_region_keeps_responsibilities_and_map_annotation():
+    context = _context(solution_region_map=RegionMap(
+        regions={"Sorting": ["Compare leaves", "Break ties"], "Preview": ["Show labels"]},
+        annotations="Stable order",
+    ))
+    assert "Sorting" in context
+    assert "Preview" in context
+    sorting = context.split("Sorting", 1)[1].split("Preview", 1)[0]
+    assert "Compare leaves" in sorting
+    assert "Break ties" in sorting
+    assert "Show labels" in context
+    assert "Stable order" in context
+
+
+def test_optional_details_are_omitted_in_populated_sections():
+    context = _context(
+        solution_breadboard=Breadboard(
+            places=[Place(name="Tray")],
+            connections=[Connection(from_place="Tray", to_place="Shelf", affordance="Move")],
+        ),
+        solution_region_map=RegionMap(regions={"Sorting": ["Compare leaves"]}),
+        fit_check=FitCheck(appetite=Appetite.small, fits=True),
+    )
+    assert "Tray -> Shelf (Move)" in context
+    assert "Compare leaves" in context
+    assert "fit" in context.lower()
+    for absent in ("none", "null", "annotation", "notes"):
+        assert absent not in context.lower()
+
+
+@pytest.mark.parametrize("appetite, fits, notes", [
+    (Appetite.small, False, "Remove bulk editing"),
+    (Appetite.big, True, "Keep both views"),
+])
+def test_fit_check_has_explicit_verdict_and_own_appetite(appetite, fits, notes):
+    # The shaper takes the pitch appetite from the budget and the check from enrichment.
+    pitch_appetite = Appetite.big if appetite == Appetite.small else Appetite.small
+    context = _context(
+        appetite=pitch_appetite, fit_check=FitCheck(appetite=appetite, fits=fits, notes=notes),
+    )
+    assert f"Appetite: {pitch_appetite}" in context
+    assert appetite.value in context.lower()
+    assert notes in context
+    assert re.search(r"\bfits?\b", context, re.I)
+    negative = re.search(r"\b(?:not|no|false|doesn['’]t)\b", context, re.I)
+    if fits:
+        assert not negative
+        assert re.search(r"\b(?:fits|yes|true)\b", context, re.I)
+    else:
+        assert negative
+
+
+@pytest.fixture
+def claude_exec():
+    with (
+        patch("pact.backends.claude_code.AgentRuntimeSpec.env", return_value={}),
+        patch("asyncio.create_subprocess_exec") as execute,
+    ):
+        yield execute
+
+
+def _process(stdout=b"", stderr=b"", returncode=0):
+    proc = MagicMock(spec=asyncio.subprocess.Process, pid=1234, returncode=returncode)
+    proc.communicate.return_value = (stdout, stderr)
+    return proc
+
+
+def _stdin(call, proc, repo_path=None):
+    assert call.kwargs.get("stdin") == asyncio.subprocess.PIPE
+    assert call.kwargs.get("stdout") == asyncio.subprocess.PIPE
+    assert call.kwargs.get("stderr") == asyncio.subprocess.PIPE
+    assert call.kwargs.get("cwd") == (str(repo_path) if repo_path else None)
+    options = {"--output-format": "json", "--model": "test-model"}
+    if repo_path:
+        options["--allowedTools"] = "Read,Glob,Grep,Bash"
+    # Every argument must be accounted for, even when the prompt is short.
+    assert call.args[:2] == ("claude", "-p")
+    assert len(call.args) == 2 + 2 * len(options)
+    for flag, value in options.items():
+        assert call.args[call.args.index(flag) + 1] == value
+
+    proc.communicate.assert_awaited_once()
+    args, kwargs = proc.communicate.await_args
+    data = args[0] if args else kwargs.get("input")
+    assert isinstance(data, bytes)
+    return data
+
+
+def test_long_task_and_saved_raw_problem_reach_claude_stdin(tmp_project, budget, claude_exec):
+    task = "Import rows\n" + "A" * 1_046_240
+    pitch = ShapingPitch(problem=task[:500], appetite=Appetite.big, status=ShapingStatus.raw)
+    agent = AgentBase(budget, model="test-model", backend="claude_code")
+    reply = json.dumps({"result": DECOMPOSITION})
+    proc = _process(reply.encode())
+    claude_exec.return_value = proc
+
+    _decompose(tmp_project, agent, task, pitch)
+
+    claude_exec.assert_awaited_once()
+    prompt = _stdin(claude_exec.await_args, proc).decode("utf-8")
+    assert prompt.startswith(DECOMPOSE_SYSTEM)
+    assert f"Task:\n{task}\n\nSOPs:" in prompt
+    assert prompt.endswith("Respond ONLY with the JSON object matching the schema above.")
+    # The same prefix already occurs in the task, outside the shaping section.
+    section = _shaping_section(prompt)
+    assert pitch.problem in section
+    assert task[:501] not in section
+    assert budget.project_tokens == (estimate_tokens(prompt), estimate_tokens(reply))
+
+
+def test_timeout_retries_complete_utf8_assessment_and_charges_once(
+    tmp_path, budget, claude_exec,
+):
+    backend = ClaudeCodeBackend(budget, model="test-model", repo_path=tmp_path)
+    first = _process()
+    first.communicate.side_effect = asyncio.TimeoutError()
+    second = _process(json.dumps({
+        "result": '{"name":"Sort"}', "input_tokens": 120, "output_tokens": 25,
+    }).encode())
+    claude_exec.side_effect = [first, second]
+
+    with patch.object(
+        budget, "record_tokens_validated", wraps=budget.record_tokens_validated,
+    ) as charge:
+        result, in_tok, out_tok = asyncio.run(backend.assess(
+            Affordance, "Sort café labels", "Organize the labels.",
+        ))
+
+    first.kill.assert_called_once()
+    first.wait.assert_awaited_once()
+    assert claude_exec.await_count == 2
+    schema = json.dumps(Affordance.model_json_schema(), indent=2)
+    expected = (
+        "Organize the labels.\n\n"
+        "You MUST respond with a JSON object matching this schema:\n"
+        f"```json\n{schema}\n```\n\n"
+        f"You have access to the codebase at: {tmp_path}\n"
+        "Use your tools to explore before responding.\n\n"
+        "Task:\nSort café labels\n\n"
+        "Respond ONLY with the JSON object matching the schema above."
+    ).encode("utf-8")
+    for call, proc in zip(claude_exec.await_args_list, (first, second)):
+        assert _stdin(call, proc, tmp_path) == expected
+    assert result == Affordance(name="Sort")
+    charge.assert_called_once()
+    assert (in_tok, out_tok) == budget.project_tokens == (120, 25)
+    assert budget.project_spend == budget.tokens_to_dollars(120, 25)
+
+
+def test_final_timeout_stops_without_charging(budget, claude_exec):
+    backend = ClaudeCodeBackend(budget, max_retries=1)
+    proc = _process()
+    proc.communicate.side_effect = asyncio.TimeoutError()
+    claude_exec.return_value = proc
+    with pytest.raises(RuntimeError, match="timed out"):
+        asyncio.run(backend.assess(Affordance, "Sort café labels", "Organize the labels."))
+    claude_exec.assert_awaited_once()
+    proc.kill.assert_called_once()
+    proc.wait.assert_awaited_once()
+    assert budget.project_tokens == (0, 0)
+
+
+@pytest.mark.parametrize("stdout, stderr, returncode, error, message", [
+    (b"", b"unavailable", 1, RuntimeError, "unavailable"),
+    (b"{", b"", 0, RuntimeError, "Failed to parse"),
+    (b'{"result":"unfinished"}', b"", 0, RuntimeError, "No valid JSON"),
+    (b'{"result":[]}', b"", 0, RuntimeError, "Unexpected result type"),
+    (b'{"result":{"name":""}}', b"", 0, ValidationError, "name"),
+], ids=["cli-failure", "invalid-envelope", "invalid-json", "wrong-type", "invalid-schema"])
+def test_invalid_assessment_is_not_retried(
+    budget, claude_exec, stdout, stderr, returncode, error, message,
+):
+    claude_exec.return_value = _process(stdout, stderr, returncode)
+    backend = ClaudeCodeBackend(budget)
+    with pytest.raises(error, match=message):
+        asyncio.run(backend.assess(Affordance, "Sort café labels", "Organize the labels."))
+    claude_exec.assert_awaited_once()
+
+
+def test_over_budget_assessment_is_charged_once_without_retry(budget, claude_exec):
+    budget.per_project_cap = 0.0
+    claude_exec.return_value = _process(
+        b'{"result":{"name":"Sort"},"input_tokens":120,"output_tokens":25}',
+    )
+    backend = ClaudeCodeBackend(budget)
+    with pytest.raises(BudgetExceeded):
+        asyncio.run(backend.assess(Affordance, "Sort café labels", "Organize the labels."))
+    claude_exec.assert_awaited_once()
+    assert budget.project_tokens == (120, 25)
