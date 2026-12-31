@@ -6,6 +6,7 @@ import inspect
 import time
 from collections.abc import Awaitable, Callable
 from functools import partial, wraps
+from itertools import chain
 from reprlib import recursive_repr
 from types import CoroutineType
 from typing import Any, TypeVar, cast
@@ -84,12 +85,33 @@ async def _await_result(trace: IOTrace, started: float, pending: Awaitable[Any])
     return result
 
 
+def _wraps_async(func: object) -> bool:
+    """Follow Python forwarding decorators, including interleaved partials."""
+    seen: set[int] = set()
+    while callable(func) and id(func) not in seen:
+        seen.add(id(func))
+        if isinstance(func, partial):
+            func = func.func
+        elif inspect.isfunction(func) or inspect.ismethod(func):
+            if inspect.iscoroutinefunction(func):
+                return True
+            func = getattr(func, "__wrapped__", None)
+        else:
+            call = type(func).__call__
+            # Opaque callables such as functools.cache can return a stored object.
+            if not (inspect.isfunction(call) or inspect.ismethod(call)):
+                return False
+            func = inspect.getattr_static(func, "__wrapped__", call)
+    return False
+
+
 class ChildTraceRecorder:
     """Collect one parent test's child calls in entry order.
 
     Use ``add = recorder.wrap("tiles", tiles.add)`` and read ``recorder.traces``
     after the test. Async calls reserve their position at invocation and
-    record the outcome when awaited.
+    record the outcome when awaited. A coroutine returned as data by a
+    synchronous child is recorded at return and passed through unchanged.
     """
 
     def __init__(self) -> None:
@@ -103,25 +125,39 @@ class ChildTraceRecorder:
             partials.append(target)
             target = target.func
         name = getattr(target, "__name__", _type_name(target))
+        is_async = inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(
+            type(target).__call__
+        )
+        trace_async = is_async or _wraps_async(target)
 
-        def inputs(*args: Any, **kwargs: Any) -> dict[str, str]:
+        def inputs(
+            *args: Any, **kwargs: Any,
+        ) -> tuple[dict[str, str], set[CoroutineType]]:
             for frozen in partials:
                 args = frozen.args + args
                 kwargs = frozen.keywords | kwargs
             try:
                 bound = inspect.signature(target).bind_partial(*args, **kwargs)
-            except (TypeError, ValueError):
-                # A missing signature or a bad call must not mask the child's own error.
-                return {"args": _text(args), "kwargs": _text(kwargs)}
-            bound.apply_defaults()
-            return {key: _text(value) for key, value in bound.arguments.items()}
+            except Exception:
+                # Dynamic signature metadata can fail independently of the child.
+                values = {"args": args, "kwargs": kwargs}
+            else:
+                bound.apply_defaults()
+                values = bound.arguments
+            snapshot = {key: _text(value) for key, value in values.items()}
+            # Include defaults, frozen arguments and individual variadic arguments.
+            jobs = {
+                value for value in chain(args, kwargs.values(), values.values())
+                if type(value) is CoroutineType
+            }
+            return snapshot, jobs
 
         @wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             # Signature lookup itself can run Python and let another call finish.
             trace = IOTrace(component_id=component_id, function=name)
             self.traces.append(trace)
-            trace.inputs = inputs(*args, **kwargs)
+            trace.inputs, jobs = inputs(*args, **kwargs)
             started = time.perf_counter()
             try:
                 # Even async functions validate their arguments at invocation.
@@ -129,14 +165,12 @@ class ChildTraceRecorder:
             except BaseException as exc:
                 _finish(trace, started, error=exc)
                 raise
-            # A synchronous decorator can forward an async child's coroutine.
-            if type(result) is CoroutineType:
+            # Even an async forwarder can pass a caller's own coroutine back.
+            if trace_async and type(result) is CoroutineType and result not in jobs:
                 return _await_result(trace, started, result)
             _finish(trace, started, result)
             return result
 
-        if inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(
-            type(target).__call__
-        ):
+        if is_async:
             inspect.markcoroutinefunction(wrapper)
         return cast(F, wrapper)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial, update_wrapper, wraps
+from functools import cache, partial, update_wrapper, wraps
 from unittest.mock import MagicMock
 
 import pytest
@@ -213,6 +213,142 @@ class TestChildTraceBoundaries:
         (trace,) = recorder.traces
         assert "empty blue" in trace.error
         assert trace.output == ""
+
+    @pytest.mark.parametrize("marked", [False, True])
+    def test_sync_echo_preserves_shared_coroutine(self, marked):
+        def echo(job):
+            return job
+
+        if marked:
+            inspect.markcoroutinefunction(echo)
+        recorder = ChildTraceRecorder()
+        wrapped = recorder.wrap("tint", echo)
+        assert inspect.iscoroutinefunction(wrapped) is marked
+
+        async def collect():
+            job = asyncio.sleep(0, result="indigo")
+            first = wrapped(job)
+            second = wrapped(job)
+            results = await asyncio.gather(first, second, return_exceptions=True)
+            assert results == ["indigo", "indigo"]
+            assert first is second is job
+
+        asyncio.run(collect())
+        first, second = recorder.traces
+        for trace in (first, second):
+            _check_trace(trace, "tint", "echo", {"job": "<coroutine>"}, "<coroutine>")
+
+    def test_async_child_records_completed_job(self):
+        async def resolve(job):
+            return await job
+
+        recorder = ChildTraceRecorder()
+        wrapped = recorder.wrap("tint", resolve)
+        job = asyncio.sleep(0, result="indigo")
+        assert asyncio.run(wrapped(job)) == "indigo"
+        (trace,) = recorder.traces
+        _check_trace(trace, "tint", "resolve", {"job": "<coroutine>"}, "indigo")
+
+    def test_cached_coroutine_keeps_its_identity(self):
+        @cache
+        async def name(shade):
+            return {7: "indigo"}[shade]
+
+        recorder = ChildTraceRecorder()
+        job = name(7)
+        result = recorder.wrap("tint", name)(7)
+        assert asyncio.run(result) == "indigo"
+        assert result is job
+        (trace,) = recorder.traces
+        _check_trace(trace, "tint", "name", {"shade": "7"}, "<coroutine>")
+
+    def test_sync_return_does_not_reread_consumed_callable(self):
+        error = ValueError("empty queue")
+
+        def echo(job):
+            return job
+
+        class Queue:
+            def __init__(self):
+                self.pending = [echo]
+
+            @property
+            def __wrapped__(self):
+                return self.pending[0]
+
+            def __call__(self, job):
+                if not self.pending:
+                    raise error
+                return self.pending.pop()(job)
+
+        recorder = ChildTraceRecorder()
+        wrapped = recorder.wrap("tint", Queue())
+        job = asyncio.sleep(0, result="indigo")
+        try:
+            assert wrapped(job) is job
+        finally:
+            job.close()
+        (trace,) = recorder.traces
+        _check_trace(trace, "tint", "Queue", {"job": "<coroutine>"}, "<coroutine>")
+
+        with pytest.raises(ValueError) as caught:
+            wrapped(job)
+        assert caught.value is error
+        assert recorder.traces[1].output == ""
+        assert "empty queue" in recorder.traces[1].error
+
+    def test_forwarder_can_return_an_existing_job_or_start_a_new_one(self):
+        async def name(job=None):
+            return "indigo"
+
+        @wraps(name)
+        def forward(job=None):
+            return name() if job is None else job
+
+        recorder = ChildTraceRecorder()
+        wrapped = recorder.wrap("tint", forward)
+        job = asyncio.sleep(0, result="blue")
+        result = wrapped(job=job)
+        assert asyncio.run(result) == "blue"
+        assert result is job
+        assert asyncio.run(wrapped()) == "indigo"
+        first, second = recorder.traces
+        _check_trace(first, "tint", "name", {"job": "<coroutine>"}, "<coroutine>")
+        _check_trace(second, "tint", "name", {"job": "None"}, "indigo")
+
+    def test_class_method_forwarder_records_completed_output(self):
+        async def name(cls, shade):
+            return {7: "indigo"}[shade]
+
+        class Tint:
+            @classmethod
+            @wraps(name)
+            def __call__(cls, shade):
+                return name(cls, shade)
+
+        recorder = ChildTraceRecorder()
+        assert asyncio.run(recorder.wrap("tint", Tint())(7)) == "indigo"
+        (trace,) = recorder.traces
+        _check_trace(trace, "tint", "Tint", {"shade": "7"}, "indigo")
+
+    def test_decorator_forwards_async_child_through_partial(self):
+        async def name(shade):
+            return {7: "indigo"}[shade]
+
+        @wraps(name)
+        def forward(shade):
+            return name(shade)
+
+        fixed = partial(forward, shade=7)
+
+        @wraps(fixed)
+        def lookup():
+            return fixed()
+
+        recorder = ChildTraceRecorder()
+        assert asyncio.run(recorder.wrap("tint", lookup)()) == "indigo"
+        (trace,) = recorder.traces
+        _check_trace(trace, "tint", "lookup", {"shade": "7"}, "indigo")
 
     def test_sync_decorator_forwards_async_result_and_error(self):
         error = ValueError("unknown shade")
