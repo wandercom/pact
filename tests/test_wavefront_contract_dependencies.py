@@ -170,6 +170,97 @@ def test_shared_dependency_edit_during_ready_query(monkeypatch):
     assert ws.compute_ready_set() == after
 
 
+def _ready_during_state_copy(monkeypatch, ws, target, update):
+    def update_once(state, **changes):
+        snapshot = replace(state, **changes)
+        if state.component_id == target:
+            patch.setattr("pact.wavefront.replace", replace)
+            update()
+        return snapshot
+
+    with monkeypatch.context() as patch:
+        patch.setattr("pact.wavefront.replace", update_once)
+        return ws.compute_ready_set()
+
+
+@pytest.mark.parametrize(("zinc_implemented", "expected"), [
+    (True, "alpha"), (False, "zinc"),
+])
+@pytest.mark.parametrize("in_place", [False, True])
+def test_dependency_registered_before_test_completion_during_state_copy(
+    monkeypatch, zinc_implemented, expected, in_place,
+):
+    ws = _scheduler("alpha", "zinc", max_concurrent=1)
+    alpha = _make_contract("alpha", dependencies=["zinc"])
+    ws.tree.nodes["alpha"].contract = alpha
+    ws.tree.nodes["zinc"].contract = _make_contract("zinc")
+    deps = []
+    if in_place:
+        ws.set_dependencies("alpha", deps)
+    ws.advance("alpha", "contract")
+    ws.advance("zinc", "contract")
+    ws.advance("zinc", "test")
+    if zinc_implemented:
+        ws.advance("zinc", "implement")
+    assert ws.compute_ready_set() == [("alpha", "test")]
+
+    def finish_tests():
+        if in_place:
+            deps.extend(alpha.dependencies)
+        else:
+            ws.set_dependencies("alpha", alpha.dependencies)
+        ws.advance("alpha", "test")
+
+    ready = _ready_during_state_copy(monkeypatch, ws, "root", finish_tests)
+    assert ready == [(expected, "implement")]
+    assert ws.compute_ready_set() == [(expected, "implement")]
+
+
+def test_contract_revision_during_state_copy_keeps_implementation_blocked(monkeypatch):
+    ws = _scheduler("alpha", "zinc", max_concurrent=1)
+    alpha = _make_contract("alpha", dependencies=["zinc"])
+    ws.tree.nodes["alpha"].contract = alpha
+    ws.set_dependencies("alpha", alpha.dependencies)
+    for cid in ("alpha", "zinc"):
+        ws.advance(cid, "contract")
+        ws.advance(cid, "test")
+    assert ws.compute_ready_set() == [("zinc", "implement")]
+
+    def revise_then_implement():
+        alpha.version += 1
+        ws.advance("alpha", "contract")
+        ws.advance("zinc", "implement")
+
+    ready = _ready_during_state_copy(monkeypatch, ws, "alpha", revise_then_implement)
+    # Alpha's old tests were invalidated before zinc finished implementing.
+    assert ready in ([("zinc", "implement")], [("alpha", "test")])
+    assert ws.compute_ready_set() == [("alpha", "test")]
+
+
+def test_equivalent_registration_on_every_copy_allows_progress(monkeypatch):
+    ws = _scheduler("alpha", "zinc", max_concurrent=1)
+    alpha = _make_contract("alpha", dependencies=["zinc"])
+    ws.set_dependencies("alpha", alpha.dependencies)
+    registrations = []
+
+    def refresh(state, **changes):
+        snapshot = replace(state, **changes)
+        if state.component_id == "alpha":
+            # Bound the callback so a retry loop fails instead of hanging the suite.
+            if len(registrations) == 3:
+                pytest.fail("Equivalent registrations keep restarting the ready query")
+            registrations.append(alpha.dependencies.copy())
+            ws.set_dependencies("alpha", registrations[-1])
+        return snapshot
+
+    with monkeypatch.context() as patch:
+        patch.setattr("pact.wavefront.replace", refresh)
+        assert ws.compute_ready_set() == [("zinc", "contract")]
+
+    registrations[-1].clear()
+    assert ws.compute_ready_set() == [("alpha", "contract")]
+
+
 def _paint_and_mix():
     ws = _scheduler("paint", "mix", max_concurrent=1)
     root = _make_contract("root", dependencies=["paint", "mix"])

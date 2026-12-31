@@ -64,6 +64,14 @@ class ComponentState:
     contract_snapshot: object = field(default=None, repr=False)
 
 
+def _copy_dependencies(states: dict[str, ComponentState]) -> dict[str, list[str]]:
+    """Bind each registration once and copy shared lists only once per pass."""
+    registered = {cid: state.dependencies for cid, state in states.items()}
+    sources = {id(deps): deps for deps in registered.values()}
+    copies = dict(zip(sources, map(list, sources.values()), strict=True))
+    return {cid: copies[id(deps)] for cid, deps in registered.items()}
+
+
 class WavefrontScheduler:
     """Dependency-driven execution scheduler.
 
@@ -102,29 +110,23 @@ class WavefrontScheduler:
         """Capture phases and dependencies together before selecting work."""
         while True:
             with self._advance_lock:
-                # Bind each component to its list once. A reentrant registration
-                # can replace the list while we copy the component states.
-                registered = {cid: s.dependencies for cid, s in self.states.items()}
-                sources = {id(deps): deps for deps in registered.values()}
-
-                # In-place edits bypass the lock. Read each distinct list once
-                # per pass and retry if the two batches disagree.
-                copies = list(map(list, sources.values()))
+                # Capture the phase and registered list from the same state.
+                states = {cid: replace(state) for cid, state in self.states.items()}
+                dependencies = _copy_dependencies(states)
                 max_concurrent = self.max_concurrent
-                if copies != list(map(list, sources.values())):
+
+                # In-place edits bypass the lock, and callbacks can reenter it.
+                # Compare values so an equivalent registration can still progress.
+                if dependencies != _copy_dependencies(self.states):
                     continue
-                # Both reads could agree on a list that was just replaced.
                 if any(
-                    registered[cid] is not state.dependencies
+                    states[cid].current_phase != state.current_phase
                     for cid, state in self.states.items()
                 ):
                     continue
 
-                dependencies = dict(zip(sources, copies, strict=True))
-                states = {
-                    cid: replace(state, dependencies=dependencies[id(registered[cid])])
-                    for cid, state in self.states.items()
-                }
+                for cid, state in states.items():
+                    state.dependencies = dependencies[cid]
                 return states, max_concurrent
 
     def compute_ready_set(self) -> list[tuple[str, str]]:
