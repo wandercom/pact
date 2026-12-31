@@ -64,8 +64,9 @@ def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
                 continue
             dest.mkdir(parents=True, exist_ok=True)
             # Publish only complete files, even if copies overlap or fail.
-            with tempfile.TemporaryDirectory(dir=dest) as staging:
-                staged = Path(staging) / name
+            with tempfile.TemporaryDirectory(dir=dest, prefix=".sync-") as staging:
+                # Recursive test discovery must ignore the in-progress copy.
+                staged = Path(staging) / "copy.tmp"
                 shutil.copy2(source, staged)
                 staged.replace(target)
             results[cid] = "synced"

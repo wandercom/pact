@@ -12,7 +12,7 @@ import random
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from unittest.mock import patch
 
 import pytest
@@ -128,6 +128,9 @@ def _case_insensitive_lookup(monkeypatch, roots):
 
     for module, name in [(os, "stat"), (os, "lstat"), (io, "open"), (builtins, "open")]:
         monkeypatch.setattr(module, name, wrap(getattr(module, name)))
+    for name in ("listxattr", "getxattr"):
+        if hasattr(os, name):
+            monkeypatch.setattr(os, name, wrap(getattr(os, name)))
 
 
 def test_writer_updates_case_variant_across_rename(project, monkeypatch):
@@ -271,14 +274,26 @@ def test_ignore_unrelated_and_nested_files_in_visible_component(project):
 
 def _overlap(project, expected):
     before = _snapshot(project.audit_root)
-    start = Barrier(2)
+    overlapped = Event()
+    transfers = Barrier(2, action=overlapped.set)
+    copy = shutil.copy2
+
+    def hold_copy(src, dst, *args, **kwargs):
+        result = copy(src, dst, *args, **kwargs)
+        if Path(src).name == SOURCE:
+            transfers.wait()
+        return result
 
     def run():
-        start.wait()
-        return sync_visible_tests(project)
+        try:
+            return sync_visible_tests(project)
+        finally:
+            if not overlapped.is_set():
+                transfers.abort()
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with patch.object(shutil, "copy2", hold_copy), ThreadPoolExecutor(max_workers=2) as pool:
         calls = [pool.submit(run) for _ in range(2)]
+    assert overlapped.is_set()
     _preserved(project, before)
     _copies(project, expected)
     for call in calls:
@@ -288,11 +303,25 @@ def _overlap(project, expected):
 def _interrupt(project, cid):
     before = _snapshot(project.audit_root)
     copy = shutil.copy2
+    local = project.dev_test_code_path(cid).parent
+
+    def partial_copy(src, dst, *args, **kwargs):
+        Path(dst).write_bytes(Path(src).read_bytes()[:1])
+        assert not (local / Path(src).name).exists()
+        raise InterruptedError("interrupted during visible copy")
+
+    with patch.object(shutil, "copy2", partial_copy), pytest.raises(
+        InterruptedError, match="interrupted during visible copy",
+    ):
+        sync_visible_tests(project)
+    _preserved(project, before)
+    assert not any(local.rglob("*"))
 
     def interrupt(src, dst, *args, **kwargs):
         result = copy(src, dst, *args, **kwargs)
         if Path(src).parent.name == cid and Path(src).name in (SOURCE, META):
             assert Path(result).read_bytes() == Path(src).read_bytes()
+            assert not list(local.rglob("*_test.py"))
             raise InterruptedError("interrupted after first visible copy")
         return result
 
@@ -302,7 +331,6 @@ def _interrupt(project, cid):
         sync_visible_tests(project)
     _preserved(project, before)
     # A staged copy may be cleaned up before any file becomes visible.
-    local = project.dev_test_code_path(cid).parent
     copied = [p.name for p in local.glob("*") if p.is_file()]
     _copies(project, {cid: copied})
 
