@@ -27,6 +27,7 @@ from pact.schemas_production import (
 )
 from pact.production_templates import (
     DERIVED_SOURCES,
+    FALLBACK_PACK,
     REQUIRED_FILES,
     _configured_pack,
     _report_path,
@@ -634,12 +635,13 @@ def save_production_report(report: ProductionValidationReport, project_dir: str 
     """Persist a machine-readable validation report under production/reports."""
 
     project = ProjectManager(project_dir)
+    fallback = project.project_dir / FALLBACK_PACK
     try:
         root = _configured_pack(project)
-        path = _report_path(project.project_dir, root)
+        # Don't recreate a moved source tree just to save its failed validation.
+        path = _report_path(project.project_dir, root if root.parent.is_dir() else fallback)
     except (OSError, RuntimeError, ValueError, yaml.YAMLError):
-        root = project.project_dir / ".pact" / "production-validation"
-        path = _report_path(project.project_dir, root)
+        path = _report_path(project.project_dir, fallback)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(report.model_dump_json(indent=2))
     return path

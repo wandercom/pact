@@ -195,6 +195,67 @@ def test_missing_linked_app_and_configured_pack(tmp_project, capsys):
     _recheck(root, capsys, stamp)
 
 
+def test_root_source_ignores_fallback_report_after_restore(tmp_project, capsys):
+    root = tmp_project.project_dir
+    _ready(tmp_project, "app/production")
+    src = root / "src"
+    src.rmdir()
+    src.symlink_to(".", target_is_directory=True)
+    stamp = _stamp(root)
+    _recheck(root, capsys, stamp)
+
+    app = root / "app"
+    moved = app.rename(root / "moved")
+    fallback = root / ".pact" / "production-validation" / "reports" / "validation.json"
+    _validate(root, capsys, False, saved=fallback)
+    moved.rename(app)
+    _recheck(root, capsys, stamp)
+    fallback.with_name("helper.py").write_text("value = 1\n")
+    _recheck(root, capsys, stamp, changed=True)
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_source_link_to_missing_reports_directory(ready, capsys, linked):
+    reports = _pack(ready) / "reports"
+    reports.rmdir()
+    if linked:
+        reports.symlink_to("run-1", target_is_directory=True)
+    (ready / "src" / "results").symlink_to("../production/reports", target_is_directory=True)
+    assert not reports.exists()
+    stamp = _stamp(ready)
+    _recheck(ready, capsys, stamp)
+    _recheck(ready, capsys, stamp)
+    (reports / "helper.py").write_text("value = 1\n")
+    _recheck(ready, capsys, stamp, changed=True)
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_intermediate_link_switch_with_same_endpoint(ready, capsys, directory):
+    shared = ready / "shared"
+    if directory:
+        shared.mkdir()
+        (shared / "helper.py").write_text("value = 1\n")
+    else:
+        shared.write_text("value = 1\n")
+    for name in ("left", "right"):
+        (ready / name).symlink_to("shared", target_is_directory=directory)
+    link = ready / "current"
+    link.symlink_to("left", target_is_directory=directory)
+    source = ready / "src" / "selected.py"
+    source.symlink_to("../current/helper.py" if directory else "../current")
+    endpoint = source.resolve()
+    stamp = _stamp(ready)
+    _recheck(ready, capsys, stamp)
+
+    link.unlink()
+    link.symlink_to("right", target_is_directory=directory)
+    assert source.resolve() == endpoint
+    _recheck(ready, capsys, stamp, changed=True)
+    link.unlink()
+    link.symlink_to("left", target_is_directory=directory)
+    _recheck(ready, capsys, stamp)
+
+
 @pytest.mark.parametrize("location", ["src", "src/pkg"])
 def test_missing_empty_directory_target(ready, capsys, location):
     target = ready / "modules"

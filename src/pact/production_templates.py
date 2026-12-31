@@ -17,6 +17,7 @@ from pact.readiness import ReadinessProfile
 
 PRODUCTION_DIR = "production"
 REPORTS_DIR = "reports"
+FALLBACK_PACK = Path(".pact") / "production-validation"
 
 REQUIRED_FILES = {
     "manifest": "manifest.yaml",
@@ -89,15 +90,43 @@ def _configured_pack(project: ProjectManager) -> Path:
 
 
 def _report_path(root: Path, pack: Path) -> Path:
-    # Don't recreate a moved source tree just to save its failed validation.
-    if not pack.parent.is_dir():
-        pack = root / ".pact" / "production-validation"
     path = (pack / REPORTS_DIR / "validation.json").resolve()
     if not path.is_relative_to(root):
         raise ValueError("validation.json resolves outside the project directory")
     if path.exists() and not path.is_file():
         raise ValueError("validation.json must be a regular file")
     return path
+
+
+def _resolve_source_link(hasher: Any, root: Path, link: Path, active: set[Path]) -> Path | None:
+    """Record every hop, including links in directory components of a target."""
+
+    if link in active:
+        raise RuntimeError(f"Symlink loop at {link}")
+    name = link.relative_to(root).as_posix()
+    destination = os.readlink(link)
+    hasher.update(os.fsencode(f"SYMLINK\0{name}\0{destination}\0"))
+
+    path = Path(destination)
+    target = link.parent
+    if path.is_absolute():
+        if not path.is_relative_to(root):
+            return None
+        target = root
+        path = path.relative_to(root)
+    for part in path.parts:
+        if part == "..":
+            if target == root:
+                return None
+            target = target.parent
+            continue
+        target = target / part
+        if target.is_symlink():
+            resolved = _resolve_source_link(hasher, root, target, active | {link})
+            if resolved is None:
+                return None
+            target = resolved
+    return target
 
 
 def _hash_path(hasher: Any, root: Path, path: Path) -> None:
@@ -113,7 +142,10 @@ def _hash_path(hasher: Any, root: Path, path: Path) -> None:
 def _source_snapshot(root: Path, pack: Path) -> tuple[str, list[str]]:
     """Hash inputs and flag unsafe links before validation runs its file scans."""
 
-    outputs = {(pack / REQUIRED_FILES["manifest"]).resolve(), _report_path(root, pack)}
+    # A failed validation can leave a fallback report behind when the pack returns.
+    reports = {_report_path(root, pack), _report_path(root, root / FALLBACK_PACK)}
+    report_dirs = {report.parent for report in reports}
+    outputs = reports | {(pack / REQUIRED_FILES["manifest"]).resolve()}
     output_ids = set()
     for output in outputs:
         if output.is_relative_to(root):
@@ -136,9 +168,8 @@ def _source_snapshot(root: Path, pack: Path) -> tuple[str, list[str]]:
         name = path.relative_to(root).as_posix()
         try:
             if path.is_symlink():
-                hasher.update(os.fsencode(f"SYMLINK\0{name}\0{os.readlink(path)}\0"))
-                target = path.resolve()
-                if not target.is_relative_to(root):
+                target = _resolve_source_link(hasher, root, path, set())
+                if target is None:
                     unsafe.append(f"{name} resolves outside the project directory")
                     continue
                 hasher.update(os.fsencode(f"TARGET\0{target.relative_to(root).as_posix()}\0"))
@@ -147,8 +178,8 @@ def _source_snapshot(root: Path, pack: Path) -> tuple[str, list[str]]:
             try:
                 info = path.stat()
             except (FileNotFoundError, NotADirectoryError):
-                # A link can already point to a not-yet-written report.
-                if target not in outputs:
+                # Saving creates the directory too. Still scan its files when present.
+                if target not in outputs and target not in report_dirs:
                     hasher.update(os.fsencode(f"MISSING\0{name}\0"))
                 continue
             identity = (info.st_dev, info.st_ino)
