@@ -163,6 +163,11 @@ class GeminiBackend:
             or node.get("patternProperties")
             for node in _schemas(json_schema)
         ):
+            # Gemini allows only $-prefixed siblings of $ref. Pydantic adds
+            # default annotations here, including inside referenced models.
+            for node in _schemas(json_schema):
+                if "$ref" in node:
+                    node.pop("default", None)
             schema_args: dict = {"response_json_schema": json_schema}
         else:
             schema_args = {"response_schema": json_schema}

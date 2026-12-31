@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import socket
+from functools import partial
 from unittest.mock import patch
 
 import httpx
 import pytest
 
+from pact.backends.openai import _schemas
 from pact.budget import BudgetExceeded
 from pact.schemas import ComponentContract, InterviewResult
 from pact.schemas_shaping import Appetite, ShapingPitch
@@ -19,18 +22,37 @@ from tests.test_structured_backend_boundaries import _accepts
 @pytest.fixture
 def developer_api(monkeypatch, budget):
     """Capture requests after SDK conversion and serve local HTTP replies."""
+    from google import genai
+
+    def reject_outbound(*args, **kwargs):
+        pytest.fail("Gemini Developer API tests must stay offline")
+
+    monkeypatch.setattr(socket, "getaddrinfo", reject_outbound)
+    monkeypatch.setattr(socket.socket, "connect", reject_outbound)
+    monkeypatch.setattr(socket.socket, "connect_ex", reject_outbound)
+
+    # Legacy clients are covered separately by test_gemini_reply_budget.
+    assert "response_json_schema" in genai.types.GenerateContentConfig.model_fields, (
+        "Developer API schema tests require google-genai with response_json_schema"
+    )
     replies = []
     requests = []
 
-    def respond(request):
+    async def respond(request):
         requests.append((json.loads(request.content), budget.project_tokens))
         assert replies, "Unexpected Gemini request"
-        return httpx.Response(200, json=replies.pop(0))
+        # The response stream must belong to the SDK's HTTP client.
+        if isinstance(request, httpx.Request):
+            return httpx.Response(200, json=replies.pop(0))
+        import httpx2
 
-    transport = httpx.MockTransport(respond)
-    monkeypatch.setattr(
-        httpx.AsyncHTTPTransport, "handle_async_request", transport.handle_async_request,
+        return httpx2.Response(200, json=replies.pop(0))
+
+    options = genai.types.HttpOptions(
+        async_client_args={"transport": httpx.MockTransport(respond)},
     )
+    client = partial(genai.Client, vertexai=False, http_options=options)
+    monkeypatch.setattr(genai, "Client", client)
     # _assess supplies a fake API key. Keep ambient Vertex AI settings out.
     with patch.dict("os.environ", {}, clear=True):
         yield replies, requests
@@ -57,7 +79,11 @@ def _schema(request, before=(0, 0)):
     config = body["generationConfig"]
     assert config["responseMimeType"] == "application/json"
     assert "responseSchema" not in config
-    return config["responseJsonSchema"]
+    schema = config["responseJsonSchema"]
+    for node in _schemas(schema):
+        if "$ref" in node:
+            assert all(key.startswith("$") for key in node), node
+    return schema
 
 
 def test_pitch_without_optional_region_map(developer_api, budget):
@@ -72,6 +98,9 @@ def test_pitch_without_optional_region_map(developer_api, budget):
     assert _accepts(schema, data)
     assert set(schema["required"]) == {"problem", "appetite"}
     assert not _accepts(schema, {**data, "appetite": "medium"})
+    # The defaulted status reference must still enforce its enum.
+    assert _accepts(schema, {**data, "status": "shaped"})
+    assert not _accepts(schema, {**data, "status": "unknown"})
     assert result == ShapingPitch(problem="Sort beads", appetite=Appetite.small)
     assert (in_tok, out_tok) == budget.project_tokens == (80, 20)
     assert budget.records == [(80, 20)]
@@ -123,6 +152,8 @@ def test_interview_requests_string_answers_without_local_fields(developer_api, b
     assert properties["user_answers"]["additionalProperties"]["type"] == "string"
     assert "question_rows" not in properties
     assert "revision" not in properties
+    invalid = {"testing": {"level": "unknown"}}
+    assert not _accepts(schema, {**data, "readiness_profile": invalid})
     assert result.questions == ["Keep scraps?"]
     assert result.user_answers == {"Keep scraps?": "yes"}
     assert result.answered_count == 1
@@ -149,6 +180,7 @@ def test_contract_preserves_dependency_lists(developer_api, budget):
     assert dependencies["type"] == "object"
     assert dependencies["additionalProperties"]["type"] == "array"
     assert dependencies["additionalProperties"]["items"]["type"] == "string"
+    assert not _accepts(schema, {**data, "authority": {"domains": [1]}})
     assert result.dependency_contracts == {"bin": ["store"]}
 
 
