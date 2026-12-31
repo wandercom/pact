@@ -520,3 +520,73 @@ def test_manifest_uses_separate_audit_root(tmp_path):
         "contracts/task.md": hashlib.sha256(b"audit").hexdigest(),
     }
     assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_failed_writer_only_removes_own_claim(tmp_path, monkeypatch, replace):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    base = tmp_path / "archive"
+    shared = base / "shared"
+    task = tmp_path / "task.md"
+    task.write_text(SHARED)
+    other = tmp_path / "other"
+    other.mkdir()
+    body = "# Shared\nBody B\n"
+    (other / "task.md").write_text(body)
+    mkdir = os.mkdir
+    claims = []
+    ready = Event()
+    resume = Event()
+
+    def interleave(path, *args, **kwargs):
+        mkdir(path, *args, **kwargs)
+        if _mkdir_target(base, path, kwargs) != shared:
+            return
+        if not claims:
+            claims.append("A")
+            if replace:
+                shared.rmdir()
+                future = pool.submit(archive_artifacts, other, ["task.md"], base)
+                writers.append(future)
+                future.add_done_callback(lambda _: ready.set())
+                ready.wait()
+            task.unlink()
+        else:
+            claims.append("B")
+            ready.set()
+            resume.wait()
+
+    writers = []
+    monkeypatch.setattr(os, "mkdir", interleave)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            with pytest.raises(FileNotFoundError):
+                archive_artifacts(tmp_path, ["task.md"], base)
+            assert _snapshot(base) == ({Path("shared"): None} if replace else {})
+        finally:
+            resume.set()
+        if replace:
+            assert writers[0].result() == (shared, [(other / "task.md", shared / "task.md")])
+            assert (shared / "task.md").read_text() == body
+            assert claims == ["A", "B"]
+        else:
+            assert claims == ["A"]
+
+
+@pytest.mark.parametrize("fifo", [False, True])
+def test_init_with_existing_state_lock(tmp_path, fifo):
+    project = ProjectManager(tmp_path)
+    lock = tmp_path / ".pact" / ".state.lock"
+    lock.parent.mkdir()
+    if fifo:
+        os.mkfifo(lock)
+    else:
+        lock.touch()
+    project.task_path.write_text("# Grid\nBody A\n")
+    project.init()
+    assert _snapshot(project.archive_dir) == {
+        Path("grid"): None,
+        Path("grid/task.md"): b"# Grid\nBody A\n",
+    }

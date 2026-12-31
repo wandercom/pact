@@ -196,27 +196,55 @@ def archive_artifacts(
             try:
                 parent_fd = os.open(archive_base, os.O_RDONLY | os.O_DIRECTORY)
                 stack.callback(os.close, parent_fd)
+                # Signal an in-flight mkdir until its directory is pinned.
+                # Shared locks let writers race for the same name.
+                fcntl.flock(parent_fd, fcntl.LOCK_SH)
                 subdir = _unique_dir(archive_base, slug, parent_fd=parent_fd)
             except FileNotFoundError:
                 continue
-
-            # clear_state holds this same lock while removing the archive.
-            # Take it after mkdir so independent writers can race for a name.
-            if archive_base.parts[-2:] == (".pact", "archive"):
-                from pact.project import ProjectManager
-
-                project = ProjectManager(archive_base.parent.parent)
-                stack.enter_context(project._file_lock("state"))
-
-            # Cleanup may have recycled the name before we acquired the lock.
-            # Serialize validation and moves even for standalone archive roots.
             try:
-                fcntl.flock(parent_fd, fcntl.LOCK_EX)
                 fd = os.open(
                     subdir.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                     dir_fd=parent_fd,
                 )
                 stack.callback(os.close, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                # Once pinned without a competing claim, later mkdir calls
+                # cannot change which inode we would roll back.
+                try:
+                    fcntl.flock(parent_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    contested = False
+                except BlockingIOError:
+                    contested = True
+                finally:
+                    fcntl.flock(parent_fd, fcntl.LOCK_UN)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+
+            def rollback() -> None:
+                # A concurrent mkdir may have recycled our name before open.
+                # Never remove a pending claim or mask the original failure.
+                with suppress(OSError):
+                    if contested:
+                        fcntl.flock(parent_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    current = os.lstat(subdir.name, dir_fd=parent_fd)
+                    if os.path.samestat(os.fstat(fd), current):
+                        os.rmdir(subdir.name, dir_fd=parent_fd)
+
+            # clear_state holds this same lock while removing the archive.
+            if archive_base.parts[-2:] == (".pact", "archive"):
+                from pact.project import ProjectManager
+
+                project = ProjectManager(archive_base.parent.parent)
+                try:
+                    pact_fd = os.open(archive_base.parent, os.O_RDONLY | os.O_DIRECTORY)
+                    stack.callback(os.close, pact_fd)
+                    stack.enter_context(project._file_lock("state", dir_fd=pact_fd))
+                except OSError:
+                    rollback()
+                    raise
+
+            try:
                 if os.listdir(fd) or not os.path.samestat(os.fstat(fd), subdir.lstat()):
                     continue
             except (FileNotFoundError, NotADirectoryError):
@@ -228,11 +256,7 @@ def archive_artifacts(
                     os.rename(path, path.name, dst_dir_fd=fd)
                 except OSError:
                     if not archived:
-                        # Never remove a replacement or hide the move error.
-                        with suppress(OSError):
-                            current = os.lstat(subdir.name, dir_fd=parent_fd)
-                            if os.path.samestat(os.fstat(fd), current):
-                                os.rmdir(subdir.name, dir_fd=parent_fd)
+                        rollback()
                     raise
                 archived.append((path, subdir / path.name))
 
