@@ -15,6 +15,7 @@ Key metrics:
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -337,6 +338,12 @@ _VARIANCE_AND_COST_EXEMPT_PHASES = {
 }
 
 
+def _ratio_can_pause(phase: str) -> bool:
+    # Health runs after phase gates. A cumulative ratio from earlier attempts
+    # must not block a decomposition retry or replace a gate's decision.
+    return not phase or phase in {"implement", "diagnose"}
+
+
 def check_health(
     metrics: HealthMetrics,
     thresholds: dict[str, float] | None = None,
@@ -359,17 +366,26 @@ def check_health(
     they consume the budget.
     """
     t = thresholds or {}
-    findings: list[HealthFinding] = []
-
-    if phase not in _PRE_ARTIFACT_PHASES:
-        findings.append(_check_output_planning_ratio(metrics, t))
-        findings.append(_check_budget_velocity(metrics, t))
-
-    findings.append(_check_rejection_rate(metrics, t))
-    findings.append(_check_phase_balance(metrics, t))
-    findings.append(_check_graceful_degradation(metrics, t))
+    findings = [
+        _check_rejection_rate(metrics, t),
+        _check_phase_balance(metrics, t),
+        _check_graceful_degradation(metrics, t),
+    ]
     if phase not in _PRE_IMPLEMENTATION_PHASES:
         findings.append(_check_register_drift(metrics, t))
+
+    if phase not in _PRE_ARTIFACT_PHASES:
+        artifact_findings = [
+            _check_output_planning_ratio(metrics, t),
+            _check_budget_velocity(metrics, t),
+        ]
+        # The scheduler saves only the first three critical findings. Keep
+        # advisory artifact checks from displacing existing alerts.
+        if _ratio_can_pause(phase):
+            findings = artifact_findings + findings
+        else:
+            findings.extend(artifact_findings)
+
     findings.extend(_check_five_conditions(
         metrics, skip_variance_and_cost=phase in _VARIANCE_AND_COST_EXEMPT_PHASES,
     ))
@@ -385,6 +401,26 @@ def check_health(
     return report
 
 
+def _artifact_threshold(value: object, default: float) -> float:
+    """Project config forwards raw YAML values, including quoted numbers."""
+    if not isinstance(value, str):
+        return value if isinstance(value, (int, float)) else default
+    try:
+        parsed = float(value)
+    except ValueError:
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def _unavailable_metric(condition: HealthCondition) -> HealthFinding:
+    """An untyped snapshot can contain nulls or counts outside float range."""
+    return HealthFinding(
+        condition=condition,
+        status=HealthStatus.healthy,
+        message="Insufficient data to calculate this metric",
+    )
+
+
 def _check_output_planning_ratio(metrics: HealthMetrics, t: dict[str, float] | None = None) -> HealthFinding:
     """Check if we're generating more than we're planning.
 
@@ -392,9 +428,10 @@ def _check_output_planning_ratio(metrics: HealthMetrics, t: dict[str, float] | N
     This catches that pattern early.
     """
     t = t or {}
-    ratio = metrics.output_planning_ratio
-    warn = t.get("output_planning_ratio_warning", OUTPUT_PLANNING_RATIO_WARNING)
-    crit = t.get("output_planning_ratio_critical", OUTPUT_PLANNING_RATIO_CRITICAL)
+    try:
+        ratio = metrics.output_planning_ratio
+    except OverflowError:
+        return _unavailable_metric(HealthCondition.output_planning_ratio)
 
     # Not enough data yet — no generation has started, or insufficient total tokens
     if metrics.total_tokens < 1000 or metrics.generation_tokens == 0:
@@ -405,6 +442,9 @@ def _check_output_planning_ratio(metrics: HealthMetrics, t: dict[str, float] | N
             metric_value=ratio,
         )
 
+    crit = _artifact_threshold(
+        t.get("output_planning_ratio_critical"), OUTPUT_PLANNING_RATIO_CRITICAL,
+    )
     if ratio < crit:
         return HealthFinding(
             condition=HealthCondition.output_planning_ratio,
@@ -417,6 +457,9 @@ def _check_output_planning_ratio(metrics: HealthMetrics, t: dict[str, float] | N
             threshold=crit,
         )
 
+    warn = _artifact_threshold(
+        t.get("output_planning_ratio_warning"), OUTPUT_PLANNING_RATIO_WARNING,
+    )
     if ratio < warn:
         return HealthFinding(
             condition=HealthCondition.output_planning_ratio,
@@ -489,9 +532,10 @@ def _check_budget_velocity(metrics: HealthMetrics, t: dict[str, float] | None = 
     producing value — coordination cost exceeds execution value.
     """
     t = t or {}
-    velocity = metrics.budget_velocity
-    warn = t.get("budget_velocity_warning", BUDGET_VELOCITY_WARNING)
-    crit = t.get("budget_velocity_critical", BUDGET_VELOCITY_CRITICAL)
+    try:
+        velocity = metrics.budget_velocity
+    except (TypeError, OverflowError):
+        return _unavailable_metric(HealthCondition.budget_velocity)
 
     if metrics.total_spend < 0.10:
         return HealthFinding(
@@ -501,17 +545,26 @@ def _check_budget_velocity(metrics: HealthMetrics, t: dict[str, float] | None = 
             metric_value=velocity,
         )
 
+    crit = _artifact_threshold(
+        t.get("budget_velocity_critical"), BUDGET_VELOCITY_CRITICAL,
+    )
     if velocity < crit:
+        # Integer division can succeed even when dollar formatting overflows.
+        try:
+            spend = f"{metrics.total_spend:.2f}"
+        except OverflowError:
+            return _unavailable_metric(HealthCondition.budget_velocity)
         return HealthFinding(
             condition=HealthCondition.budget_velocity,
             status=HealthStatus.critical,
             message=f"Budget velocity {velocity:.2f} artifacts/$ — "
-                    f"spent ${metrics.total_spend:.2f} for {metrics.artifacts_produced} artifacts. "
+                    f"spent ${spend} for {metrics.artifacts_produced} artifacts. "
                     f"Coordination complexity exceeds execution value.",
             metric_value=velocity,
             threshold=crit,
         )
 
+    warn = _artifact_threshold(t.get("budget_velocity_warning"), BUDGET_VELOCITY_WARNING)
     if velocity < warn:
         return HealthFinding(
             condition=HealthCondition.budget_velocity,
@@ -928,14 +981,13 @@ def should_abort(report: HealthReport) -> bool:
     if report.phase in {"retrospective", "complete"}:
         return False
 
-    # Health runs after phase gates. A cumulative ratio from earlier attempts
-    # must not block a decomposition retry or replace a gate's decision.
-    ratio_can_pause = not report.phase or report.phase in {"implement", "diagnose"}
-
     for f in report.critical_findings:
         if f.condition == HealthCondition.gain_outweighs_cost:
             return True
-        if f.condition == HealthCondition.output_planning_ratio and ratio_can_pause:
+        if (
+            f.condition == HealthCondition.output_planning_ratio
+            and _ratio_can_pause(report.phase)
+        ):
             return True
         if f.condition == HealthCondition.variance_reaches_target:
             return True

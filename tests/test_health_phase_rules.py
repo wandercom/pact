@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from pact.config import load_project_config
 from pact.health import (
     HealthCondition,
     HealthMetrics,
@@ -120,6 +121,70 @@ class TestHealthPhaseRules:
         assert critical[0].metric_value == 0.1
         assert decision.action == "continue"
 
+    def test_quoted_thresholds_use_strict_boundaries(self, saved_metrics):
+        thresholds = {
+            "output_planning_ratio_critical": " 1E-1 ",
+            "output_planning_ratio_warning": ".15",
+            "budget_velocity_critical": "0.2",
+            "budget_velocity_warning": "3e-1",
+        }
+        decision = health_policy(
+            saved_metrics.to_dict(), phase="integrate", thresholds=thresholds
+        )
+        assert {f.condition: f.threshold for f in decision.report.warning_findings} == {
+            HealthCondition.output_planning_ratio: 0.15,
+            HealthCondition.budget_velocity: 0.3,
+        }
+        drift, = decision.report.critical_findings
+        assert drift.condition == HealthCondition.register_drift
+        assert drift.metric_value == 0.75
+        assert decision.action == "continue"
+
+    @pytest.mark.parametrize("invalid", [None, "", "invalid", "NaN", "1e999", [], {}])
+    def test_bad_override_uses_its_own_default(self, saved_metrics, invalid):
+        decision = health_policy(
+            saved_metrics.to_dict(),
+            phase="complete",
+            thresholds={
+                "output_planning_ratio_critical": invalid,
+                "budget_velocity_critical": 0,
+                "budget_velocity_warning": invalid,
+            },
+        )
+        assert {f.condition: f.threshold for f in decision.report.critical_findings} == {
+            HealthCondition.output_planning_ratio: 0.25,
+            HealthCondition.register_drift: 0.5,
+        }
+        warning, = decision.report.warning_findings
+        assert warning.condition == HealthCondition.budget_velocity
+        assert warning.threshold == 1.0
+        assert decision.action == "continue"
+
+    @pytest.mark.parametrize(
+        "snapshot, unavailable",
+        [
+            ({"total_spend": None}, HealthCondition.budget_velocity),
+            ({"total_spend": "unknown"}, HealthCondition.budget_velocity),
+            ({"total_spend": 10**400}, HealthCondition.budget_velocity),
+            ({"tests_produced": 10**400}, HealthCondition.budget_velocity),
+            ({"generation_tokens": 10**400}, HealthCondition.output_planning_ratio),
+        ],
+    )
+    def test_unusable_snapshot_value_preserves_other_findings(
+        self, saved_metrics, snapshot, unavailable,
+    ):
+        decision = health_policy(
+            {**saved_metrics.to_dict(), **snapshot}, phase="complete"
+        )
+        findings = {f.condition: f for f in decision.report.findings}
+        assert "Insufficient" in findings[unavailable].message
+        assert {f.condition for f in decision.report.critical_findings} == {
+            HealthCondition.output_planning_ratio,
+            HealthCondition.budget_velocity,
+            HealthCondition.register_drift,
+        } - {unavailable}
+        assert decision.action == "continue"
+
     @pytest.mark.parametrize("phase", ["interview", "shape"])
     def test_planning_phases_ignore_saved_output_and_drift(self, phase, saved_metrics):
         report = check_health(saved_metrics, phase=phase)
@@ -158,6 +223,26 @@ class TestHealthPhaseRules:
             HealthCondition.register_drift,
         }
 
+    @pytest.mark.parametrize(
+        "spend, count, status, value, message",
+        [
+            (-10**400, 1, HealthStatus.healthy, 0.0, "Insufficient spend"),
+            (10**400, 1, HealthStatus.warning, 0.0, "Budget velocity 0.00"),
+            (10**400, 10**400, HealthStatus.healthy, 1.0, "Budget velocity: 1.00"),
+        ],
+        ids=["negative", "below-target", "balanced"],
+    )
+    def test_no_phase_keeps_large_integer_velocity(
+        self, spend, count, status, value, message,
+    ):
+        metrics = HealthMetrics(total_spend=spend, contracts_produced=count)
+        report = check_health(metrics, thresholds={"budget_velocity_critical": 0})
+        findings = {f.condition: f for f in report.findings}
+        velocity = findings[HealthCondition.budget_velocity]
+        assert velocity.status == status
+        assert velocity.metric_value == value
+        assert velocity.message.startswith(message)
+
 
 def _assert_critical_ratio(snapshot):
     assert snapshot["_overall_status"] == "critical"
@@ -168,6 +253,56 @@ def _assert_critical_ratio(snapshot):
 
 
 class TestSchedulerHealthPauses:
+    @pytest.mark.parametrize("critical", ["0.25", '"0.25"'], ids=["numeric", "quoted"])
+    def test_complete_saves_ratio_and_drift_with_configured_threshold(
+        self, tmp_project, critical,
+    ):
+        (tmp_project.project_dir / "pact.yaml").write_text(
+            f"health_thresholds: {{output_planning_ratio_critical: {critical}}}\n"
+        )
+        scheduler = _scheduler(tmp_project)
+        scheduler.project_config = load_project_config(tmp_project.project_dir)
+        state = tmp_project.create_run()
+        state.phase = "complete"
+        state.health_snapshot = {
+            "planning_tokens": 2000,
+            "generation_tokens": 200,
+            "register_checks": 4,
+            "register_drift_events": 3,
+        }
+        tmp_project.save_state(state)
+
+        asyncio.run(scheduler.run_once())
+
+        saved = tmp_project.load_state()
+        assert saved.status == "completed"
+        assert not saved.pause_reason
+        _assert_critical_ratio(saved.health_snapshot)
+        assert any(
+            finding.startswith("[register_drift] Register drift rate 75%")
+            for finding in saved.health_snapshot["_critical_findings"]
+        )
+
+    def test_complete_summary_keeps_cascade_and_drift(self, tmp_project, saved_metrics):
+        scheduler = _scheduler(tmp_project)
+        scheduler.budget.input_cost_per_million = 5.0
+        scheduler.budget.record_tokens(1_000_000, 0)
+        state = tmp_project.create_run()
+        state.phase = "complete"
+        saved_metrics.cascade_events = 5
+        state.health_snapshot = saved_metrics.to_dict()
+        tmp_project.save_state(state)
+
+        asyncio.run(scheduler.run_once())
+
+        saved = tmp_project.load_state()
+        assert saved.status == "completed"
+        assert saved.health_snapshot["total_spend"] == 5.0
+        _assert_critical_ratio(saved.health_snapshot)
+        critical = saved.health_snapshot["_critical_findings"]
+        assert any(f.startswith("[graceful_degradation]") for f in critical)
+        assert any(f.startswith("[register_drift]") for f in critical)
+
     @pytest.mark.parametrize("passed", [True, False], ids=["retry", "failure"])
     def test_decompose_retry_keeps_gate_outcome(self, tmp_project, passed):
         scheduler = _scheduler(tmp_project)
