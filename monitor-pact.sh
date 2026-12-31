@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# monitor-pact.sh — watch a pact daemon, show NEW log entries each poll,
-#                   auto-handle every pause type (interview, health gate, hang)
+# monitor-pact.sh — watch a pact daemon, show progress and periodic log tails,
+#                   recover from interview pauses, health gates and hangs
 #
 # Usage:
 #   bash monitor-pact.sh <project-dir> [interval-seconds]
@@ -13,8 +13,7 @@
 # Env vars:
 #   STUCK_TIMEOUT   seconds with no new log entries before restart (default 600)
 #
-# NOTE: no set -e / set -o pipefail — grep exits 1 on no-match and would
-# silently kill the script. All errors are handled explicitly instead.
+# Poll failures are handled explicitly so a transient CLI error is retryable.
 
 # ── resolve paths ─────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -55,45 +54,154 @@ fi
 ts()  { date '+%H:%M:%S'; }
 sep() { printf '%0.s─' {1..64}; echo; }
 
-# grep for capturing output — never returns non-zero (avoids silent script death on pipefail)
-sgrep() { grep "$@" || true; }
-# grep for if-condition tests — exit code matters; since there's no set -e, plain grep is safe
-cgrep() { grep "$@"; }
+# Only the leading daemon line and format_run_summary belong to this poll.
+# Questions, the tree and audit details below them can contain arbitrary text.
+read_status() {
+    local out line header running
+    out=$("$PACT" status "$PROJECT") || return 1
+    running='^Daemon: running \(PID (-?[0-9]+)\)$'
+    header='^\[(.+)\][[:space:]]+([a-z_]+)([[:space:]]+(\$[^[:space:]]+))?$'
+    {
+        read -r line || return 1
+        DPID=""
+        if [[ "$line" =~ $running ]]; then
+            DAEMON=running
+            DPID="${BASH_REMATCH[1]}"
+        else
+            case "$line" in
+                "Daemon: running") DAEMON=running ;;
+                "Daemon: not running"|"Daemon: stopped") DAEMON=stopped ;;
+                "Daemon: FIFO exists but process not found (stale?)") DAEMON=stale ;;
+                *) return 1 ;;
+            esac
+        fi
 
-print_status() {
-    local s="$1"
-    local phase cost daemon state health
-    phase=$(  echo "$s" | sgrep -oE 'Phase: [a-z_]+'  | head -1 | awk '{print $2}')
-    cost=$(   echo "$s" | sgrep -oE '\$[0-9]+\.[0-9]+' | head -1)
-    daemon=$( echo "$s" | sgrep -oE 'Daemon: [a-z]+'  | head -1 | awk '{print $2}')
-    state=$(  echo "$s" | sgrep -oE '\] [a-z]+'       | head -1 | tr -d '[] ')
-    health=$( echo "$s" | sgrep -oE 'Health: [A-Z]+'  | head -1 | awk '{print $2}')
-    printf '[%s]  daemon=%-8s  state=%-8s  phase=%-12s  cost=%-8s  %s\n' \
-        "$(ts)" \
-        "${daemon:-?}" "${state:-?}" "${phase:-?}" "${cost:-\$?.??}" "${health:-}"
+        read -r line && [[ "$line" =~ $header ]] || return 1
+        RUN_ID="${BASH_REMATCH[1]}"
+        STATE="${BASH_REMATCH[2]}"
+        COST="${BASH_REMATCH[4]}"
+        [[ "$RUN_ID" == *[![:space:]]* ]] || return 1
+        case "$STATE" in
+            active|paused|budget_exceeded|complete|completed|certified|failed) ;;
+            *) return 1 ;;
+        esac
+
+        read -r line && [[ "$line" == "Phase: "* ]] || return 1
+        PHASE="${line#Phase: }"
+        [[ "$PHASE" =~ ^[a-z_]+$ ]] || return 1
+        REASON=""
+        HEALTH=""
+        while read -r line; do
+            case "$line" in
+                Project:*|Components:*) ;;
+                "Reason: "*)
+                    [[ -z "$REASON" ]] || break
+                    REASON="${line#Reason: }" ;;
+                "Health: "*)
+                    HEALTH="${line#Health: }"
+                    if [[ "$HEALTH" == *[[:lower:]]* ]]; then
+                        HEALTH=$(printf '%s' "$HEALTH" | tr '[:lower:]' '[:upper:]')
+                    fi
+                    break ;;
+                *) break ;;
+            esac
+        done
+    } <<< "$out"
+    # A verification read can also see a recovered daemon or a new phase.
+    if [[ "$RUN_ID" == "$TRACKED_RUN" ]]; then
+        [[ "$DAEMON" != running ]] || RESTARTED=0
+        if [[ "$PHASE" != "$LAST_PHASE" && ( "$STATE" == active || "$STATE" == paused ) ]]; then
+            LAST_PHASE="$PHASE"
+            TAIL_DUE=1
+        fi
+    fi
 }
 
-# Print only log entries we haven't seen yet.
-# Tracks count across calls via SEEN_LOG_LINES variable.
-SEEN_LOG_LINES=0
-print_new_log_entries() {
-    local all_log new_count new_lines delta
-    all_log=$("$PACT" log "$PROJECT" 2>&1) || true
+print_status() {
+    printf '[%s]  daemon=%-8s  state=%-8s  phase=%-12s  cost=%-8s  %s\n' \
+        "$(ts)" "$DAEMON" "$STATE" "$PHASE" "${COST:-\$?.??}" "$HEALTH"
+}
 
-    # strip the trailing "N entries total" summary line
-    new_count=$(echo "$all_log" | sgrep -c '[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}T')
-    new_count="${new_count:-0}"
+reset_tracking() {
+    TRACKED_RUN="$RUN_ID"
+    LAST_PHASE="$PHASE"
+    POLLS=0
+    TAIL_DUE=0
+    SEEN=-1
+    HISTORY=""
+    LAST_PROGRESS=""
+    RESTARTED=0
+}
 
-    delta=$(( new_count - SEEN_LOG_LINES ))
-    if (( delta > 0 )); then
-        new_lines=$(echo "$all_log" \
-            | sgrep '[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}T' \
-            | tail -"$delta")
-        echo "  ┌─ pact log — $delta new $([ "$delta" -eq 1 ] && echo entry || echo entries) ──────────────────────────"
-        echo "$new_lines" | sed 's/^/  │ /'
-        echo "  └──────────────────────────────────────────────────────"
-        SEEN_LOG_LINES="$new_count"
+# JSON keeps timestamp-looking continuation lines inside their parent entry.
+# The CLI prints "No audit entries." before checking --json on an empty run.
+select_entries() {
+    python3 -c '
+import json
+import re
+import sys
+
+raw = sys.stdin.read().rstrip("\n")
+stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d"
+cache = ""
+if raw == "No audit entries.":
+    entries = []
+elif raw.lstrip().startswith("["):
+    try:
+        rows = json.loads(raw)
+    except ValueError:
+        sys.exit(1)
+    # Only the failure tail needs to survive this poll.
+    cache = json.dumps(rows[-20:])
+    entries = []
+    for row in rows:
+        if not isinstance(row, dict):
+            sys.exit(1)
+        ts = str(row.get("timestamp") or "")[:19]
+        action = str(row.get("action", ""))
+        detail = row.get("detail", "")
+        entries.append(f"{ts}  {action:<20s}  {detail}")
+else:
+    # Also accept plain log output, excluding just the trailing count.
+    footer = re.search(r"(?:^|\n\n?)(\d+) entr(?:y|ies) total$", raw)
+    body = raw[:footer.start()] if footer else raw
+    if body and not re.match(stamp, body):
+        sys.exit(1)
+    entries = re.split(r"\n(?=" + stamp + ")", body) if body else []
+    if footer and footer[1] != str(len(entries)):
+        sys.exit(1)
+
+last = entries[-1][:19] if entries else ""
+print(len(entries), last if re.fullmatch(stamp, last) else "-", cache)
+start = int(sys.argv[1])
+if start != -1:
+    for entry in entries[start:]:
+        print("  │ " + entry.replace("\0", "\\0").replace("\n", "\n  │ "))
+' "$1"
+}
+
+# The first line is metadata for the monitor. Only commit a complete read.
+save_history() {
+    local start="$SEEN" selected cache
+    if [[ "$STATE" == failed ]]; then
+        start=-20
+    elif (( TAIL_DUE )); then
+        start=-6
     fi
+    selected=$(select_entries "$start" <<< "$1") || return 1
+    read -r COUNT AUDIT_TS cache <<< "$selected"
+    [[ "$AUDIT_TS" != "-" ]] || AUDIT_TS=""
+    HISTORY="${cache:-$1}"
+    if [[ "$selected" == *$'\n'* ]]; then
+        LOG_BODY="${selected#*$'\n'}"
+    fi
+}
+
+print_log() {
+    [[ -n "$LOG_BODY" ]] || return
+    echo "  ┌─ pact log $1 ─────────────────────────"
+    printf '%s\n' "$LOG_BODY"
+    echo "  └──────────────────────────────────────────────────────"
 }
 
 print_components() {
@@ -101,22 +209,170 @@ print_components() {
     out=$("$PACT" components "$PROJECT" 2>&1) || true
     if [[ -n "$out" ]]; then
         echo "  ┌─ components ────────────────────────────────────────"
-        echo "$out" | sed 's/^/  │ /'
+        printf '%s\n' "$out" | sed 's/^/  │ /'
         echo "  └────────────────────────────────────────────────────"
     fi
 }
 
-# returns ISO timestamp of last audit entry, or ""
-last_audit_ts() {
-    local out
-    out=$("$PACT" log "$PROJECT" 2>/dev/null) || true
-    echo "$out" | sgrep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}' | tail -1
+report_failure() {
+    sep
+    echo "[$(ts)] ❌  BUILD FAILED"
+    sep
+    if [[ -n "$LOG_BODY" ]]; then
+        print_log "(last 20 entries)"
+    else
+        echo "  Audit history unavailable for run [$TRACKED_RUN]."
+    fi
+    exit 1
 }
 
-iso_to_epoch() {
-    date -j -f '%Y-%m-%dT%H:%M:%S' "$1" '+%s' 2>/dev/null \
-        || date -d "$1" '+%s' 2>/dev/null \
-        || echo 0
+approve_interview() {
+    local result code
+    echo "[$(ts)] → INTERVIEW PAUSE — running: pact approve"
+    result=$("$PACT" approve "$PROJECT")
+    code=$?
+    printf '%s\n' "$result"
+    if (( code != 0 )); then
+        echo "[$(ts)] pact approve failed (exit $code) — retrying next poll" >&2
+        return 1
+    fi
+    case "${result%%$'\n'*}" in
+        "Interview approved."|"Interview approved. Answer summary:"|"Already approved.") return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Approval, component display and daemon startup can all outlive this run
+# or pause. Never resume a different pause or a now-failed build.
+still_current() {
+    local state="$STATE" phase="$PHASE" reason="$REASON"
+    read_status && [[ "$RUN_ID" == "$TRACKED_RUN" && "$STATE" == "$state" &&
+        "$PHASE" == "$phase" && "$REASON" == "$reason" ]]
+}
+
+restart_daemon() {
+    local pid="$DPID"
+    (( RESTARTED )) && return
+    still_current || return
+    [[ "$DAEMON" != running || ( -n "$pid" && "$DPID" == "$pid" ) ]] || return
+    RESTARTED=1
+    echo "[$(ts)] ⚠  restarting daemon..."
+    "$PACT" daemon "$PROJECT" &
+    sleep 4
+    still_current || return
+    "$PACT" resume "$PROJECT" || return 1
+}
+
+check_hang() {
+    local last now silent limit pid="$DPID" previous="$LAST_PROGRESS"
+    [[ "$DPID" =~ ^[1-9][0-9]{0,9}$ ]] || return
+    (( DPID <= 2147483647 )) || return
+    LAST_PROGRESS="$DPID:$COUNT:$AUDIT_TS"
+    if (( SEEN >= 0 )) && [[ "$LAST_PROGRESS" != "$previous" ]]; then
+        return
+    fi
+    [[ "$STUCK_TIMEOUT" =~ ^[+]?0*([0-9]{1,18})$ ]] || return
+    limit=$(( 10#${BASH_REMATCH[1]} ))
+    last=$(date -j -f '%Y-%m-%dT%H:%M:%S' "$AUDIT_TS" '+%s' 2>/dev/null \
+        || date -d "$AUDIT_TS" '+%s' 2>/dev/null) || return
+    now=$(date '+%s') || return
+    [[ "$last" =~ ^-?[0-9]+$ && "$now" =~ ^[0-9]+$ ]] || return
+    silent=$(( now - last ))
+    if (( silent >= limit )); then
+        still_current && [[ "$DPID" == "$pid" ]] || return
+        echo "[$(ts)] ⚠  SILENT HANG — no new entries for ${silent}s — restarting"
+        kill "$DPID" || return
+        sleep 2
+        restart_daemon
+        LAST_PROGRESS=""
+    else
+        echo "[$(ts)] ℹ  no new log entries for ${silent}s (restart at ${STUCK_TIMEOUT}s)"
+    fi
+}
+
+recover() {
+    if [[ "$STATE" == paused && "$PHASE" == interview &&
+          "$REASON" == "Interview questions pending"* ]]; then
+        approve_interview || return
+        [[ "$DAEMON" != running ]] || return
+    elif [[ "$STATE" == paused ]]; then
+        case "$REASON" in
+            [Hh]ealth\ [Cc]heck:*|[Hh]ealth\ [Gg]ate*|[Dd]ysmemic\ [Pp]ressure*) ;;
+            "") [[ "$HEALTH" == CRITICAL || "$HEALTH" == DEGRADED ]] || return ;;
+            *) return ;;
+        esac
+    elif [[ "$STATE" != active ]]; then
+        return
+    fi
+
+    if [[ "$DAEMON" != running ]]; then
+        restart_daemon
+    elif [[ "$STATE" == paused || "$HEALTH" == CRITICAL || "$HEALTH" == DEGRADED ]]; then
+        still_current || return
+        echo "[$(ts)] → HEALTH GATE — running: pact resume"
+        "$PACT" resume "$PROJECT"
+    elif [[ -n "$AUDIT_TS" ]]; then
+        check_hang
+    fi
+}
+
+poll() {
+    local log LOG_BODY="" AUDIT_TS="" COUNT=""
+    if ! read_status; then
+        echo "[$(ts)] pact status unavailable or incomplete — retrying" >&2
+        return
+    fi
+    [[ "$RUN_ID" == "$TRACKED_RUN" ]] || reset_tracking
+    POLLS=$(( POLLS + 1 ))
+    (( POLLS % 5 == 0 )) && TAIL_DUE=1
+
+    # A forced restart clears the audit. Bracket the read with status calls
+    # and never let a replacement run change a reported terminal outcome.
+    log=$("$PACT" log "$PROJECT" --json) || log=""
+    case "$STATE" in
+        complete|completed|certified|failed)
+            (read_status && [[ "$RUN_ID" == "$TRACKED_RUN" ]]) || log="" ;;
+        *)
+            if ! read_status || [[ "$RUN_ID" != "$TRACKED_RUN" ]]; then
+                echo "[$(ts)] could not verify run — retrying" >&2
+                return
+            fi ;;
+    esac
+    print_status
+
+    if [[ -z "$log" ]] || ! save_history "$log"; then
+        if [[ "$STATE" == failed && -n "$HISTORY" ]]; then
+            save_history "$HISTORY"
+        fi
+    elif [[ "$STATE" != failed ]]; then
+        if (( TAIL_DUE )); then
+            print_log "(last 6 entries)"
+        elif (( SEEN >= 0 && COUNT == SEEN + 1 )); then
+            print_log "— 1 new entry"
+        elif (( SEEN >= 0 && COUNT > SEEN )); then
+            print_log "— $(( COUNT - SEEN )) new entries"
+        fi
+        TAIL_DUE=0
+    fi
+
+    case "$STATE" in
+        complete|completed|certified)
+            sep
+            echo "[$(ts)] ✅  BUILD COMPLETE"
+            sep
+            print_components
+            exit 0 ;;
+    esac
+    if [[ "$PHASE" == implement || "$PHASE" == integrate ]]; then
+        print_components
+    fi
+    [[ "$STATE" != failed ]] || report_failure
+
+    if [[ "$STATE" != active || "$DAEMON" != running ]]; then
+        LAST_PROGRESS=""
+    fi
+    recover
+    [[ -z "$COUNT" ]] || SEEN="$COUNT"
 }
 
 # ── main loop ─────────────────────────────────────────────────────────────────
@@ -127,102 +383,8 @@ printf "  pact:     %s\n" "$PACT"
 printf "  interval: %ss   hang-timeout: %ss   (Ctrl+C to stop)\n" "$INTERVAL" "$STUCK_TIMEOUT"
 sep
 
-# seed seen count so first poll only prints entries added AFTER we started
-SEEN_LOG_LINES=$(
-    "$PACT" log "$PROJECT" 2>&1 \
-        | sgrep -c '[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}T' \
-        || echo 0
-)
-echo "[$(ts)] starting — $SEEN_LOG_LINES existing log entries already recorded (will show only new ones)"
-sep
-
-LAST_AUDIT_TS=$(last_audit_ts)
-
+TRACKED_RUN=""
 while true; do
-    STATUS=$("$PACT" status "$PROJECT" 2>&1) || STATUS="ERROR: pact status failed"
-    PHASE=$(echo "$STATUS" | sgrep -oE 'Phase: [a-z_]+' | head -1 | awk '{print $2}')
-
-    print_status "$STATUS"
-
-    # ── show NEW log entries (incremental, not repeated) ──────
-    print_new_log_entries
-
-    # ── show component tree during build phases ───────────────
-    if [[ "$PHASE" == "implement" || "$PHASE" == "integrate" ]]; then
-        print_components
-    fi
-
-    # ── auto-handle pauses ────────────────────────────────────
-    if echo "$STATUS" | cgrep -q "Interview questions pending"; then
-        echo "[$(ts)] → INTERVIEW PAUSE — running: pact approve"
-        "$PACT" approve "$PROJECT" 2>&1 | sgrep -E 'Q:|Daemon|approved' | head -6 || true
-        LAST_AUDIT_TS=""
-    fi
-
-    if echo "$STATUS" | cgrep -qiE 'Health: (CRITICAL|DEGRADED)'; then
-        echo "[$(ts)] → HEALTH GATE — running: pact resume"
-        "$PACT" resume "$PROJECT" 2>&1 || true
-        LAST_AUDIT_TS=""
-    fi
-
-    # ── silent-hang detection ─────────────────────────────────
-    if echo "$STATUS" | cgrep -q "Daemon: running" && echo "$STATUS" | cgrep -q "active"; then
-        CURRENT_AUDIT_TS=$(last_audit_ts)
-        if [[ -n "$CURRENT_AUDIT_TS" && -n "$LAST_AUDIT_TS" ]]; then
-            if [[ "$CURRENT_AUDIT_TS" == "$LAST_AUDIT_TS" ]]; then
-                LAST_EPOCH=$(iso_to_epoch "$LAST_AUDIT_TS")
-                NOW_EPOCH=$(date '+%s')
-                SILENT_SECS=$(( NOW_EPOCH - LAST_EPOCH ))
-                if (( SILENT_SECS >= STUCK_TIMEOUT )); then
-                    echo "[$(ts)] ⚠  SILENT HANG — no new entries for ${SILENT_SECS}s — restarting"
-                    DPID=$(echo "$STATUS" | sgrep -oE 'PID [0-9]+' | awk '{print $2}')
-                    if [[ -n "$DPID" ]]; then
-                        kill "$DPID" 2>/dev/null || true
-                        sleep 2
-                    fi
-                    "$PACT" daemon "$PROJECT" &
-                    sleep 4
-                    "$PACT" resume "$PROJECT" 2>/dev/null || true
-                    echo "[$(ts)] daemon restarted after hang"
-                    LAST_AUDIT_TS=""
-                else
-                    echo "[$(ts)] ℹ  no new log entries for ${SILENT_SECS}s (restart at ${STUCK_TIMEOUT}s)"
-                fi
-            else
-                LAST_AUDIT_TS="$CURRENT_AUDIT_TS"
-            fi
-        elif [[ -n "$CURRENT_AUDIT_TS" ]]; then
-            LAST_AUDIT_TS="$CURRENT_AUDIT_TS"
-        fi
-    fi
-
-    # ── restart daemon if dead ────────────────────────────────
-    if echo "$STATUS" | cgrep -qiE "Daemon: (stopped|not running)|no daemon|ERROR: pact status failed"; then
-        echo "[$(ts)] ⚠  daemon dead — restarting..."
-        "$PACT" daemon "$PROJECT" &
-        sleep 4
-        "$PACT" resume "$PROJECT" 2>/dev/null || true
-        echo "[$(ts)] daemon restarted"
-        LAST_AUDIT_TS=""
-    fi
-
-    # ── terminal states ───────────────────────────────────────
-    if echo "$STATUS" | cgrep -qE '^\[[0-9a-f]+\] (complete|certified)'; then
-        sep
-        echo "[$(ts)] ✅  BUILD COMPLETE"
-        sep
-        print_new_log_entries
-        print_components
-        exit 0
-    fi
-
-    if echo "$STATUS" | cgrep -qE '^\[[0-9a-f]+\] failed'; then
-        sep
-        echo "[$(ts)] ❌  BUILD FAILED"
-        sep
-        print_new_log_entries
-        exit 1
-    fi
-
+    poll
     sleep "$INTERVAL"
 done
