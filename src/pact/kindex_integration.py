@@ -208,34 +208,47 @@ def publish_decomposition(tree_json: str, tags: list[str] | None = None) -> int:
                 yield from _walk_nested(child)
 
         saved = "root_id" in data or "nodes" in data
-        if saved and any(key in data for key in ("id", "name", "description", "children")):
-            # Both formats allow extra fields. Prefer the saved table only
-            # when it contains the root and is indexed by component ID.
+        nested_root = any(key in data for key in ("id", "name", "description"))
+        if saved and (nested_root or "children" in data):
+            # Only an ID-indexed table takes precedence over nested components.
+            # An empty child list or a list of links has no nested components.
             from pydantic import ValidationError
 
             from pact.schemas import DecompositionTree
 
             try:
                 tree = DecompositionTree.model_validate(data)
-                saved = tree.root_id in tree.nodes and all(
-                    key == node.component_id for key, node in tree.nodes.items()
+                children = data.get("children")
+                nested_children = isinstance(children, list) and any(
+                    isinstance(child, dict) for child in children
+                )
+                saved = tree.root_id in tree.nodes and (
+                    not (nested_root or nested_children)
+                    or all(key == node.component_id for key, node in tree.nodes.items())
                 )
             except ValidationError:
                 saved = False
 
         if saved:
-            # Saved trees index each component once, even for shared children.
             nodes = data.get("nodes")
             if not isinstance(nodes, dict):
                 return 0
-            components = iter(nodes.items())
+            # Keys resolve child links. Publish the first row for each declared
+            # ID, falling back to the key for partial records without a string ID.
+            by_id: dict[str, dict] = {}
+            for key, node in nodes.items():
+                if not isinstance(node, dict):
+                    continue
+                component_id = node.get("component_id")
+                if not isinstance(component_id, str):
+                    component_id = key
+                by_id.setdefault(component_id, node)
+            components = iter(by_id.items())
         else:
             components = _walk_nested(data)
 
         count = 0
         for component_id, node in components:
-            if not isinstance(node, dict):
-                continue
             node_id = publish_node(
                 title=f"Component: {component_id}",
                 content=node.get("description", ""),

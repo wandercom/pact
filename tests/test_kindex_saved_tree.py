@@ -186,6 +186,78 @@ class TestPublishSavedTree:
         _assert_components(mock_store, {"north": "Shows arrivals", "south": "Shows departures"})
         assert count == 2
 
+    @pytest.mark.parametrize("component_id", ["South", "south", ""])
+    def test_saved_child_uses_declared_id(self, tmp_path, mock_store, component_id):
+        project = ProjectManager(tmp_path / "quay")
+        tree = _make_tree([("north", "", ["South"]), ("South", "north", [])])
+        tree.nodes["north"].name = tree.nodes["South"].name = "Panel"
+        tree.nodes["north"].description = "Shows arrivals"
+        tree.nodes["South"].component_id = component_id
+        tree.nodes["South"].description = "Shows departures"
+
+        count = _publish_saved(project, tree)
+
+        assert count == 2
+        writes = [call.kwargs for call in mock_store.add_node.call_args_list]
+        assert len(writes) == 2
+        assert {write["title"]: (write["content"], write["domains"]) for write in writes} == {
+            "Component: north": ("Shows arrivals", ["pact", "quay", "north"]),
+            f"Component: {component_id}": ("Shows departures", ["pact", "quay", component_id]),
+        }
+
+    @pytest.mark.parametrize(("children", "expected"), [
+        ([{"id": "basket", "description": "Holds fruit"}], {"?": "", "basket": "Holds fruit"}),
+        ([], {"harbor": "Routes parcels"}),
+        (None, {"harbor": "Routes parcels"}),
+        (["Harbor"], {"harbor": "Routes parcels"}),
+    ])
+    def test_saved_alias_with_extra_children(self, mock_store, children, expected):
+        data = {
+            "root_id": "Harbor",
+            "nodes": {
+                "Harbor": {"component_id": "harbor", "name": "Hub", "description": "Routes parcels"},
+            },
+            "children": children,
+        }
+
+        count = ki.publish_decomposition(json.dumps(data), tags=["pact", "test-project"])
+
+        _assert_components(mock_store, expected)
+        assert count == len(expected)
+
+    def test_saved_aliases_publish_each_case_sensitive_id_once(self, tmp_project, mock_store):
+        tree = _make_tree([
+            ("dock", "", ["east", "west"]),
+            ("east", "dock", []),
+            ("west", "dock", []),
+        ])
+        tree.nodes["dock"].component_id = "Port"
+        tree.nodes["dock"].description = "Routes ships"
+        tree.nodes["east"].component_id = tree.nodes["west"].component_id = "port"
+        tree.nodes["east"].description = "Loads cargo"
+        tree.nodes["west"].description = "Unloads cargo"
+
+        count = _publish_saved(tmp_project, tree)
+
+        _assert_components(mock_store, {"Port": "Routes ships", "port": "Loads cargo"})
+        assert count == 2
+
+    def test_nested_components_with_repeated_names_stay_separate(self, mock_store):
+        tree = {
+            "name": "Panel",
+            "description": "Shows arrivals",
+            "children": [{"id": "", "name": "Panel", "description": "Shows departures"}],
+        }
+
+        count = ki.publish_decomposition(json.dumps(tree), tags=["pact", "quay"])
+
+        assert count == 2
+        writes = [call.kwargs for call in mock_store.add_node.call_args_list]
+        assert [write["content"] for write in writes] == ["Shows arrivals", "Shows departures"]
+        for write in writes:
+            assert write["title"] == "Component: Panel"
+            assert write["domains"] == ["pact", "quay", "Panel"]
+
     def test_shared_child_is_published_and_counted_once(self, tmp_project, mock_store):
         tree = _make_tree([
             ("mill", "", ["drive", "grinder"]),
