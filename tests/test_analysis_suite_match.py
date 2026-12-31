@@ -256,6 +256,148 @@ def test_moving_suite_stays_ahead_of_the_contract(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("field, updates", [
+    ("version", ()),
+    ("version", (3,)),
+    ("contract_version", (3,)),
+    ("version", (3, None, 4)),
+    ("contract_version", (3, None, 4)),
+], ids=["stable", "contract-once", "suite-once", "contract-first", "suite-first"])
+def test_matching_version_updates_keep_the_coverage_gap(monkeypatch, field, updates):
+    tree = _tree("fern")
+    contract = _counter("fern", 2, "reset")
+    suite = _cases("fern", 2)
+    artifact = contract if field == "version" else suite
+    read = type(artifact).__getattribute__
+    read_contract = ComponentContract.__getattribute__
+    read_suite = ContractTestSuite.__getattribute__
+    pending = iter(updates)
+    history = [(contract.version, suite.contract_version)]
+
+    def record():
+        history.append((read_contract(contract, "version"), read_suite(suite, "contract_version")))
+
+    def advance(version):
+        if field == "version":
+            contract.version = version
+            record()
+            suite.contract_version = version
+        else:
+            suite.contract_version = version
+            record()
+            contract.version = version
+        record()
+
+    def read_then_advance(self, name):
+        value = read(self, name)
+        if self is artifact and name == field:
+            # Complete both writes before the analyzer can read another field.
+            version = next(pending, None)
+            if version is not None:
+                worker.submit(advance, version).result()
+        return value
+
+    with ThreadPoolExecutor(max_workers=1) as worker, monkeypatch.context() as patch:
+        patch.setattr(type(artifact), "__getattribute__", read_then_advance)
+        report = analyze_project(tree, {"fern": contract}, {"fern": suite})
+
+    if len(updates) == 1:
+        intermediate = (3, 2) if field == "version" else (2, 3)
+        assert history == [(2, 2), intermediate, (3, 3)]
+    elif field == "contract_version":
+        assert history == [(2, 2), (2, 3), (3, 3), (3, 4), (4, 4)]
+    elif updates:
+        assert history == [(2, 2), (3, 2), (3, 3), (4, 3), (4, 4)]
+    _assert_mismatches(report, "fern")
+    _assert_gap(
+        report, "fern", FindingSeverity.warning, "Function 'reset' in 'fern' has no test cases",
+    )
+
+
+@pytest.mark.parametrize("field", ["version", "contract_version"])
+@pytest.mark.parametrize("lag", [0, 1], ids=["together", "suite-behind"])
+@pytest.mark.parametrize("updates", [
+    range(3, 13), (3, None, 4, None, 5, None, 6), (3, None, None, 4, None, None, 5),
+], ids=["every-read", "every-other-read", "every-third-read"])
+def test_versions_advancing_across_retries(monkeypatch, field, lag, updates):
+    tree = _tree("fern")
+    contract = _counter("fern", 2, "reset")
+    suite = _cases("fern", 2 - lag)
+    artifact = contract if field == "version" else suite
+    read = type(artifact).__getattribute__
+    pending = iter(updates)
+
+    def advance(version):
+        contract.version = version
+        suite.contract_version = version - lag
+
+    def read_then_advance(self, name):
+        value = read(self, name)
+        if self is artifact and name == field:
+            version = next(pending, None)
+            if version is not None:
+                worker.submit(advance, version).result()
+        return value
+
+    with ThreadPoolExecutor(max_workers=1) as worker, monkeypatch.context() as patch:
+        patch.setattr(type(artifact), "__getattribute__", read_then_advance)
+        report = analyze_project(tree, {"fern": contract}, {"fern": suite})
+
+    assert contract.version > 2
+    if lag:
+        assert len(report.errors) == 1
+        assert _coverage(report) == []
+    else:
+        _assert_mismatches(report, "fern")
+        _assert_gap(report, "fern", FindingSeverity.warning, "reset")
+    assert report.findings in [
+        analyze_project(
+            tree, {"fern": _counter("fern", version, "reset")},
+            {"fern": _cases("fern", version - lag)},
+        ).findings
+        for version in range(2, contract.version + 1)
+    ]
+
+
+@pytest.mark.parametrize("restore_before_id", [False, True], ids=["after-version", "before-id"])
+def test_suite_swapping_between_id_and_version_reads_never_matches(monkeypatch, restore_before_id):
+    tree = _tree("fern")
+    contract = _counter("fern", 4, "fold")
+    suite = _cases("fern", 3, "fold")
+    read = ContractTestSuite.__getattribute__
+
+    def move():
+        suite.component_id = "moss"
+        suite.contract_version = 4
+
+    def restore():
+        suite.contract_version = 3
+        suite.component_id = "fern"
+
+    def read_then_swap(self, name):
+        value = read(self, name)
+        if self is suite:
+            # A forward scan can see fern and 4 every time, but never together.
+            if name == "component_id" and value == "fern":
+                worker.submit(move).result()
+            elif name == "component_id" and restore_before_id:
+                worker.submit(restore).result()
+                return read(self, name)
+            elif name == "contract_version" and value == 4 and not restore_before_id:
+                worker.submit(restore).result()
+        return value
+
+    with ThreadPoolExecutor(max_workers=1) as worker, monkeypatch.context() as patch:
+        patch.setattr(ContractTestSuite, "__getattribute__", read_then_swap)
+        report = analyze_project(tree, {"fern": contract}, {"fern": suite})
+
+    assert report.errors
+    assert report.findings in [
+        analyze_project(tree, {"fern": contract}, {"fern": _cases(owner, version, "fold")}).findings
+        for owner, version in [("fern", 3), ("moss", 4), ("moss", 3)]
+    ]
+
+
 def test_reassigned_suite_matches_only_when_both_fields_agree():
     tree = _tree("fern")
     contracts = {"fern": _counter("fern", 4, "fold")}

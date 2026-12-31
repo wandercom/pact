@@ -69,29 +69,50 @@ def _check_artifact_consistency(
             check_id(suite_path, suite.component_id)
         return findings
 
-    # Read both declarations twice in the same order. An ID can change
-    # before its version, or even change back while we read the versions.
-    # Retry once if the two reads disagree.
-    for _ in range(2):
-        ids = contract.component_id, suite.component_id
-        actual_version, expected_version = suite.contract_version, contract.version
-        latest_ids = contract.component_id, suite.component_id
-        latest_actual, latest_expected = suite.contract_version, contract.version
-        if ids == latest_ids and (
-            (actual_version, expected_version) == (latest_actual, latest_expected)
-            # A correction must not erase a mismatch already observed.
-            or (actual_version != expected_version and latest_actual == latest_expected)
+    def read_pair() -> tuple[tuple[str, str], int, int]:
+        owners = contract.component_id, suite.component_id
+        return owners, contract.version, suite.contract_version
+
+    # An ID can change away and back between reads in the same order.
+    # Confirm a complete reading in both directions, with one bounded retry.
+    ids, expected_version, actual_version = read_pair()
+    correction = None
+    for attempt in range(2):
+        repeated = read_pair()
+        actual, expected = suite.contract_version, contract.version
+        suite_id, contract_id = suite.component_id, contract.component_id
+        reverse = (contract_id, suite_id), expected, actual
+        if repeated == reverse == (ids, expected_version, actual_version):
+            break
+
+        latest = read_pair()
+        confirmed = repeated == reverse == latest
+        if confirmed and latest == correction:
+            break
+        # A contract can advance before we read its suite. Prefer the
+        # confirmed new revision in that case. Preserve an initial mismatch
+        # if a suite correction or contract rollback holds through the retry.
+        if (
+            attempt == 0 and confirmed and ids == (contract_id, suite_id)
+            and expected_version != actual_version and expected == actual
+            and expected in (expected_version, actual_version)
+            and expected <= expected_version
         ):
+            correction = latest
+            continue
+        ids, expected_version, actual_version = latest
+        if confirmed:
             break
     else:
-        # Prefer a complete mismatched reading under sustained updates.
-        # If both reads looked valid at different versions, the latest
-        # suite still disagrees with the first contract version.
-        planned_ids = node_id, node_id
-        if ids == planned_ids and actual_version == expected_version:
-            ids, actual_version = latest_ids, latest_actual
-            if ids != planned_ids or latest_actual != latest_expected:
-                expected_version = latest_expected
+        # Under sustained writes, keep the whole reverse reading if it was
+        # corroborated or the contract moved before we could confirm the
+        # suite. Never splice versions from different readings.
+        if repeated == reverse or expected_version != expected or (
+            actual_version != actual
+            and contract.version != expected_version
+            and suite.contract_version == actual_version
+        ):
+            ids, expected_version, actual_version = reverse
 
     contract_id, suite_id = ids
     check_id(contract_path, contract_id)
