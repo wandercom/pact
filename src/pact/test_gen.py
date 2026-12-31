@@ -6,7 +6,9 @@ Ties together mechanical analysis (codebase_analyzer) with LLM agents
 
 from __future__ import annotations
 
+import fcntl
 import logging
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -16,6 +18,7 @@ if TYPE_CHECKING:
 from pact.agents.base import AgentBase
 from pact.budget import BudgetTracker
 from pact.codebase_analyzer import analyze_codebase
+from pact.readiness import _atomic_write_text
 from pact.schemas import ComponentContract, ContractTestSuite
 from pact.schemas_testgen import (
     CodebaseAnalysis,
@@ -292,6 +295,33 @@ def render_summary(result: TestGenResult) -> str:
 # ── Output Writing ─────────────────────────────────────────────────
 
 
+def _remove_stale_outputs(output_dir: Path, written: list[Path]) -> None:
+    """Retire only files owned by test-gen, even if a sibling is missing."""
+    if output_dir.parent.is_symlink() or output_dir.is_symlink():
+        return
+
+    # A case-only module rename can reuse the same directory on disk.
+    def key(path: Path) -> tuple[int, int, str]:
+        parent = path.parent.stat()
+        return parent.st_dev, parent.st_ino, path.name
+
+    current = {key(path) for path in written}
+    for directory, filenames in (
+        ("contracts", ("interface.json",)),
+        ("tests", ("test_suite.json", "contract_test.py", "contract_test.ts")),
+    ):
+        root = output_dir / directory
+        if root.is_symlink() or not root.is_dir():
+            continue
+        for module_dir in root.iterdir():
+            if module_dir.is_symlink() or not module_dir.is_dir():
+                continue
+            for filename in filenames:
+                path = module_dir / filename
+                if not path.is_symlink() and path.is_file() and key(path) not in current:
+                    path.unlink(missing_ok=True)
+
+
 def _write_output(
     output_dir: Path,
     analysis: CodebaseAnalysis,
@@ -299,33 +329,47 @@ def _write_output(
     security_report: SecurityAuditReport,
     contracts: dict[str, ComponentContract],
     test_suites: dict[str, ContractTestSuite],
+    *,
+    complete: bool = False,
 ) -> None:
-    """Write all outputs to the .pact/test-gen/ directory."""
+    """Write reports and module files, pruning only after a complete generation."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
 
-    # Analysis JSON
-    (output_dir / "analysis.json").write_text(analysis.model_dump_json(indent=2))
+    def write(path: Path, content: str) -> None:
+        # A link may point at a source fixture or an output about to be retired.
+        if path.is_symlink() or (path.is_file() and path.stat().st_nlink > 1):
+            _atomic_write_text(path, content)
+        else:
+            path.write_text(content)
+        written.append(path)
 
-    # Plan JSON
-    (output_dir / "plan.json").write_text(plan.model_dump_json(indent=2))
+    # Serialize publication so one run cannot prune another run's new files.
+    fd = os.open(output_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        write(output_dir / "analysis.json", analysis.model_dump_json(indent=2))
+        write(output_dir / "plan.json", plan.model_dump_json(indent=2))
+        write(output_dir / "security_audit.md", render_security_audit(security_report))
+        write(output_dir / "security_audit.json", security_report.model_dump_json(indent=2))
 
-    # Security audit
-    (output_dir / "security_audit.md").write_text(render_security_audit(security_report))
-    (output_dir / "security_audit.json").write_text(security_report.model_dump_json(indent=2))
+        for module_name, contract in contracts.items():
+            contract_dir = output_dir / "contracts" / module_name
+            contract_dir.mkdir(parents=True, exist_ok=True)
+            write(contract_dir / "interface.json", contract.model_dump_json(indent=2))
 
-    # Contracts and tests per module
-    for module_name, contract in contracts.items():
-        contract_dir = output_dir / "contracts" / module_name
-        contract_dir.mkdir(parents=True, exist_ok=True)
-        (contract_dir / "interface.json").write_text(contract.model_dump_json(indent=2))
+        for module_name, suite in test_suites.items():
+            test_dir = output_dir / "tests" / module_name
+            test_dir.mkdir(parents=True, exist_ok=True)
+            write(test_dir / "test_suite.json", suite.model_dump_json(indent=2))
+            if suite.generated_code:
+                ext = ".py" if suite.test_language == "python" else ".ts"
+                write(test_dir / f"contract_test{ext}", suite.generated_code)
 
-    for module_name, suite in test_suites.items():
-        test_dir = output_dir / "tests" / module_name
-        test_dir.mkdir(parents=True, exist_ok=True)
-        (test_dir / "test_suite.json").write_text(suite.model_dump_json(indent=2))
-        if suite.generated_code:
-            ext = ".py" if suite.test_language == "python" else ".ts"
-            (test_dir / f"contract_test{ext}").write_text(suite.generated_code)
+        if complete:
+            _remove_stale_outputs(output_dir, written)
+    finally:
+        os.close(fd)
 
 
 # ── Main Pipeline ──────────────────────────────────────────────────
@@ -446,6 +490,9 @@ async def run_test_gen(
         result.total_cost_usd = budget_tracker.project_spend
 
     # Phases 9-10: Write output
-    _write_output(output_dir, analysis, plan, analysis.security, contracts, test_suites)
+    _write_output(
+        output_dir, analysis, plan, analysis.security, contracts, test_suites,
+        complete=modules.keys() == contracts.keys() == test_suites.keys(),
+    )
 
     return result
