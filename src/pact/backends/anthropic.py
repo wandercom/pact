@@ -18,9 +18,12 @@ import json
 import logging
 import os
 import re
-from typing import TypeVar
+from collections.abc import Mapping, Sequence
+from types import UnionType
+from typing import Annotated, Any, Literal, TypeAliasType, TypeVar, Union, get_args, get_origin
 
-from pydantic import BaseModel, ValidationError
+from pydantic import AliasChoices, AliasPath, BaseModel, Json, ValidationError
+from pydantic_core import PydanticUndefined
 
 from pact.budget import BudgetExceeded, BudgetTracker
 
@@ -135,7 +138,7 @@ class AnthropicBackend:
                 )
             missed_tool_call = False
 
-            raw_input = self._coerce_fields(raw_input)
+            raw_input = self._coerce_fields(raw_input, schema)
 
             try:
                 parsed = schema.model_validate(raw_input)
@@ -197,49 +200,182 @@ class AnthropicBackend:
         return "\n".join(lines)
 
     @classmethod
-    def _coerce_fields(cls, data):
-        """Recursively parse string fields that look like JSON.
+    def _input_types(cls, *annotations):
+        """Expand alternatives without running any of the model's validators."""
+        for annotation in annotations:
+            if isinstance(annotation, TypeAliasType):
+                yield from cls._input_types(annotation.__value__)
+            elif getattr(annotation, "__pydantic_root_model__", False):
+                yield from cls._input_types(annotation.model_fields["root"].rebuild_annotation())
+            elif get_origin(annotation) is Annotated:
+                inner, *metadata = get_args(annotation)
+                if any(isinstance(m, Json) for m in metadata):
+                    yield str
+                else:
+                    yield from cls._input_types(inner)
+            elif get_origin(annotation) in (Union, UnionType):
+                yield from cls._input_types(*get_args(annotation))
+            else:
+                yield annotation
 
-        LLMs sometimes return structured fields (lists, dicts) as JSON
-        strings instead of native objects.  This walks the entire tree
-        so nested structures are also fixed.
+    @staticmethod
+    def _model_fields(model, data):
+        """Follow validation aliases while keeping the original input keys."""
+        config = model.model_config
+        by_name = config.get("validate_by_name", config.get("populate_by_name", False))
+        for name, field in model.model_fields.items():
+            alias = field.validation_alias if config.get("validate_by_alias", True) else None
+            if alias is None:
+                keys = (name,)
+            else:
+                keys = alias.choices if isinstance(alias, AliasChoices) else (alias,)
+                if by_name:
+                    keys = (*keys, name)
+            for key in keys:
+                if isinstance(key, str) and key in data:
+                    yield [key], field.rebuild_annotation()
+                    break
+                if isinstance(key, AliasPath) and (
+                    key.search_dict_for_path(data) is not PydanticUndefined
+                ):
+                    yield key.path, field.rebuild_annotation()
+                    break
+
+    @classmethod
+    def _coerce_fields(cls, data, *annotations, paths=()):
+        """Decode only containers required by the tool's declared input types.
+
+        A union or a shared alias can give one input several possible types.
+        Carry all of them down the tree, along with any unfinished alias paths.
         """
-        if isinstance(data, dict):
-            return {k: cls._coerce_fields(v) for k, v in data.items()}
-        if isinstance(data, list):
-            return [cls._coerce_fields(item) for item in data]
+        if not isinstance(data, (str, list, dict)):
+            return data
+
+        arrays = []
+        models = []
+        mappings = []
+        for annotation in cls._input_types(*annotations):
+            origin = get_origin(annotation) or annotation
+            args = get_args(annotation)
+            if origin in (Any, object):
+                return data
+            if isinstance(origin, type) and issubclass(origin, BaseModel):
+                models.append(origin)
+            elif isinstance(origin, type) and issubclass(origin, Mapping):
+                mappings.append(args[1] if len(args) == 2 else Any)
+            elif origin in (list, tuple, set, frozenset, Sequence):
+                arrays.append(args)
+            elif isinstance(data, str) and origin not in (int, float, bool, type(None)):
+                # Text wins over a container alternative, including in unions.
+                if origin is not Literal or data in args:
+                    return data
+
+        if not (arrays or models or mappings or paths):
+            return data
         if isinstance(data, str):
-            stripped = data.strip()
-            if stripped and stripped[0] in ("[", "{"):
-                try:
-                    parsed = json.loads(stripped)
-                    return cls._coerce_fields(parsed)
-                except (json.JSONDecodeError, ValueError):
-                    pass
-                # Common LLM JSON malformations: trailing commas, control chars
-                repaired = cls._repair_json(stripped)
-                if repaired is not None:
-                    return cls._coerce_fields(repaired)
+            text = data.strip()
+            want_list = bool(arrays) and text.startswith("[")
+            want_object = bool(models or mappings) and text.startswith("{")
+            if not (want_list or want_object):
+                return data
+            parsed = cls._repair_json(text)
+            if parsed is None:
+                return data
+            data = parsed
+
+        if isinstance(data, dict) and models:
+            paths = list(paths)
+            for model in models:
+                selected = list(cls._model_fields(model, data))
+                # A literal tag can rule out a branch with different field types.
+                if len(models) > 1 and any(
+                    len(path) == 1 and get_origin(field_type) is Literal
+                    and data[path[0]] not in get_args(field_type)
+                    for path, field_type in selected
+                ):
+                    continue
+                paths.extend(selected)
+
+        # An alias may pass through a mapping or a list before reaching its field.
+        fields = {}
+        nested = {}
+        for path, annotation in paths:
+            key, *rest = path
+            if isinstance(data, list) and isinstance(key, int) and key < 0:
+                key += len(data)
+            if rest:
+                nested.setdefault(key, []).append((rest, annotation))
+            else:
+                fields.setdefault(key, []).append(annotation)
+
+        if isinstance(data, list) and (arrays or paths):
+            def item_type(args, index):
+                if not args:
+                    return Any
+                if len(args) == 1 or args[-1] is Ellipsis:
+                    return args[0]
+                return args[index] if index < len(args) else Any
+
+            return [
+                cls._coerce_fields(
+                    item, *(item_type(args, i) for args in arrays),
+                    *fields.get(i, ()), paths=nested.get(i, ()),
+                )
+                for i, item in enumerate(data)
+            ]
+        if isinstance(data, dict) and (models or mappings or paths):
+            return {
+                key: cls._coerce_fields(
+                    item, *mappings, *fields.get(key, ()), paths=nested.get(key, ()),
+                )
+                for key, item in data.items()
+            }
         return data
 
     @staticmethod
     def _repair_json(s: str):
-        """Attempt common repairs on malformed JSON from LLMs."""
-        # Remove trailing commas before ] or }
-        fixed = re.sub(r",\s*([}\]])", r"\1", s)
-        # Replace unescaped control characters (tabs, newlines inside strings)
-        # by walking through and escaping bare control chars
+        """Repair only delimiters, keeping punctuation inside strings intact."""
         try:
-            parsed = json.loads(fixed)
-            return parsed
-        except (json.JSONDecodeError, ValueError):
+            return json.loads(s)
+        except json.JSONDecodeError:
             pass
-        # Try replacing single quotes with double quotes (only outer-level)
-        try:
-            parsed = json.loads(fixed.replace("'", '"'))
-            return parsed
-        except (json.JSONDecodeError, ValueError):
-            pass
+        except (RecursionError, ValueError):
+            # Syntax repair cannot fix a decoder depth or number limit.
+            return None
+
+        # Match whole tokens, consuming escapes in pairs. A mismatched
+        # quote can end a token at a separator, even across nested arrays.
+        double = r'"(?:\\.|[^"\\])*"'
+        mixed = r"""["'](?:\\.|[^"'\\])*["']"""
+        apostrophes = r"""["'](?:\\.|[^"'\\]|'(?!\s*[:,}\]]))*["']"""
+        separator = r"(?=\s*[:,}\]])"
+        trailing = r",\s*(?=[}\]])"
+
+        def repair(match: re.Match) -> str:
+            token = match[0]
+            if token.startswith(","):
+                return ""
+            if len(token) == 1:
+                # Never skip an unmatched quote and resume within its text.
+                raise ValueError("Unmatched quote")
+            if pattern == double:
+                return token
+            body = token[1:-1]
+            if r"\'" in body:
+                # Escaped delimiters in a stringified container belong to
+                # the next JSON layer. Leave existing escape pairs alone.
+                replacement = r'\"' if body.lstrip().startswith(("[", "{")) else "'"
+                body = re.sub(r"\\.", lambda m: replacement if m[0] == r"\'" else m[0], body)
+            return '"' + body + '"'
+
+        # Try trailing commas alone first. If quotes are mixed, avoid
+        # pairing a delimiter with the matching quote of a later item.
+        for pattern in (double, mixed, f"{double}|{apostrophes}"):
+            tokens = rf"""(?:{pattern}){separator}|{trailing}|["']"""
+            try:
+                return json.loads(re.sub(tokens, repair, s))
+            except (RecursionError, ValueError):
+                pass
         return None
 
     async def _call_llm(
@@ -555,7 +691,7 @@ class AnthropicBackend:
                 )
             missed_tool_call = False
 
-            raw_input = self._coerce_fields(raw_input)
+            raw_input = self._coerce_fields(raw_input, schema)
 
             try:
                 parsed = schema.model_validate(raw_input)
