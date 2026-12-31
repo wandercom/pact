@@ -185,6 +185,7 @@ def test_relative_import_levels_distinguish_same_named_children(sample):
     pytest.param("core: str\n", id="annotation"),
     pytest.param("[core for core in range(2)]\n", id="comprehension"),
     pytest.param("from . import core as core\n", id="direct-reexport"),
+    pytest.param("from . import core\ncore = core or None\n", id="short-circuit-reexport"),
 ])
 def test_short_initializer_leaves_child_as_target(sample, initializer):
     _make_py(sample, "__init__.py", initializer)
@@ -205,6 +206,147 @@ def test_runtime_guard_binds_package_value(sample, package, setup, condition):
     ))
     _compare_readers(
         sample, f"from {package} import core\ncore.upper()\n",
+        ["__init__.py"], {"__init__.py": 6, "core.py": 0},
+    )
+
+
+@pytest.mark.parametrize("mode, call, target, fan_in", [
+    ("runtime", "upper", "__init__.py", {"__init__.py": 6, "core.py": 0}),
+    ("Runtime", "item", "core.py", {"__init__.py": 0, "core.py": 6}),
+])
+def test_boolean_operand_selects_package_value(sample, mode, call, target, fan_in):
+    _make_py(sample, "core.py", "def item(): return 1")
+    _make_py(sample, "__init__.py", (
+        "from typing import TYPE_CHECKING\n"
+        f"mode = TYPE_CHECKING or '{mode}'\n"
+        "if mode == 'runtime':\n"
+        "    core = mode\n"
+    ))
+    _compare_readers(sample, f"from sample import core\ncore.{call}()", [target], fan_in)
+
+
+@pytest.mark.parametrize("expression, condition", [
+    ("not TYPE_CHECKING and 'runtime'", "mode == 'runtime'"),
+    ("'' and (enabled := False)", "enabled and mode == ''"),
+    ("TYPE_CHECKING or 42 or (enabled := False)", "enabled and mode == 42"),
+    ("sys.platform or 'runtime'", "mode == 'darwin'"),
+    ("sys.argv and b''", "mode == b''"),
+])
+def test_short_circuit_keeps_possible_runtime_binding(sample, expression, condition):
+    _make_py(sample, "__init__.py", (
+        "import sys\n"
+        "from typing import TYPE_CHECKING\n"
+        "enabled = True\n"
+        f"mode = {expression}\n"
+        f"if {condition}:\n"
+        "    core = 'runtime'\n"
+    ))
+    _compare_readers(
+        sample, "from sample import core\n",
+        ["__init__.py"], {"__init__.py": 6, "core.py": 0},
+    )
+
+
+@pytest.mark.parametrize("condition", [
+    "sys.platform and TYPE_CHECKING",
+    "not (sys.platform or 'runtime')",
+    "(sys.platform or 'runtime') is False",
+    "(sys.platform or 'runtime') is None",
+    "(sys.platform and TYPE_CHECKING) is True",
+    "(TYPE_CHECKING or {'type': TYPE_CHECKING}).get('type')",
+    "({'type': TYPE_CHECKING} or {}).get('type')",
+    "({} or {'type': TYPE_CHECKING}).get('type')",
+    "(None and 'runtime') is not None",
+    "(TYPE_CHECKING or 0) is False",
+    "(-42 or 'unused') == 'unused'",
+])
+def test_short_circuit_rules_out_package_binding(sample, condition):
+    _make_py(sample, "__init__.py", (
+        "import sys\n"
+        "from typing import TYPE_CHECKING\n"
+        f"if {condition}:\n"
+        "    core = 'unreachable'\n"
+    ))
+    _compare_readers(
+        sample, "from . import core\ncore.item()\n",
+        ["core.py"], {"__init__.py": 0, "core.py": 6},
+    )
+
+
+@pytest.mark.parametrize("setup, use, check", [
+    pytest.param(
+        "def configure():\n    global core\n    core = 'runtime'\n"
+        "run = custom or configure\n",
+        "run()\n", "", id="helper",
+    ),
+    pytest.param(
+        "space = custom or globals()\n",
+        "space['core'] = 'runtime'\n", "", id="namespace",
+    ),
+    pytest.param(
+        "enabled = False\n"
+        "pending = custom or ((enabled := True) for _ in (1,))\n",
+        "next(pending)\n", "if enabled:\n    core = 'runtime'\n", id="generator",
+    ),
+    pytest.param(
+        "enabled = False\n"
+        "pending = custom or ((enabled := True) for _ in (1,))\n",
+        "for _ in pending:\n    pass\n", "if enabled:\n    core = 'runtime'\n", id="iteration",
+    ),
+    pytest.param(
+        "flags = {}\noptions = custom or flags\n",
+        "options['run'] = True\n", "if flags:\n    core = 'runtime'\n", id="empty-mapping",
+    ),
+    pytest.param(
+        "flags = {'run': False}\noptions = custom or flags\n",
+        "options['run'] = True\n", "if flags['run']:\n    core = 'runtime'\n", id="mapping",
+    ),
+    pytest.param(
+        "flags = {'run': False}\noptions = custom or flags\n",
+        "options.update(run=True)\n", "if flags['run']:\n    core = 'runtime'\n", id="update",
+    ),
+    pytest.param(
+        "flags = {'run': False}\noptions = custom or flags\n",
+        "options.clear()\n", "if not flags:\n    core = 'runtime'\n", id="clear",
+    ),
+    pytest.param(
+        "flags = {'run': False}\noptions = custom or flags\n",
+        "options.pop('run')\n", "if not flags:\n    core = 'runtime'\n", id="pop",
+    ),
+    pytest.param(
+        "flags = {'run': False}\noptions = custom or flags\n",
+        "del options['run']\n", "if not flags:\n    core = 'runtime'\n", id="delete",
+    ),
+])
+def test_short_circuit_fallback_has_effects_only_when_used(sample, setup, use, check):
+    source = "import sys\ncustom = getattr(sys, 'custom', None)\n" + setup
+    _make_py(sample, "__init__.py", source + check)
+    _compare_readers(
+        sample, "from sample import core\n",
+        ["core.py"], {"__init__.py": 0, "core.py": 6},
+    )
+    _make_py(sample, "__init__.py", source + use + check)
+    _compare_readers(
+        sample, "from sample import core\n",
+        ["__init__.py"], {"__init__.py": 6, "core.py": 0},
+    )
+
+
+@pytest.mark.parametrize("fallback, mutation", [
+    ("['value']", "clear()"),
+    ("['value'] or []", "pop()"),
+    ("{1}", "clear()"),
+])
+def test_short_circuit_container_can_change_before_guard(sample, fallback, mutation):
+    _make_py(sample, "__init__.py", (
+        "import sys\n"
+        f"options = getattr(sys, 'custom', None) or {fallback}\n"
+        f"options.{mutation}\n"
+        "if not options:\n"
+        "    core = 'runtime'\n"
+    ))
+    _compare_readers(
+        sample, "from sample import core\ncore.upper()\n",
         ["__init__.py"], {"__init__.py": 6, "core.py": 0},
     )
 
@@ -457,6 +599,50 @@ def test_initializer_reads_its_current_value_before_deleting_it(sample, package)
         id="called-helper",
     ),
     pytest.param(
+        "def configure():\n"
+        "    global core\n"
+        "    core = 'runtime'\n"
+        "run = configure or None\n"
+        "run()\n",
+        id="short-circuit-helper",
+    ),
+    pytest.param(
+        "namespace = globals() or {}\n"
+        "namespace['core'] = 'runtime'\n",
+        id="short-circuit-namespace",
+    ),
+    pytest.param(
+        "namespace = [] or globals()\n"
+        "namespace['core'] = 'runtime'\n",
+        id="short-circuit-empty-list",
+    ),
+    pytest.param(
+        "def configure():\n"
+        "    global core\n"
+        "    core = 'runtime'\n"
+        "run = () or ([1] and configure)\n"
+        "run()\n",
+        id="short-circuit-nested-containers",
+    ),
+    pytest.param(
+        "enabled = False\n"
+        "pending = ((enabled := True) for _ in (0,)) or None\n"
+        "next(pending)\n"
+        "if enabled:\n"
+        "    core = 'runtime'\n",
+        id="short-circuit-generator",
+    ),
+    pytest.param(
+        "from typing import TYPE_CHECKING\n"
+        "enabled = True\n"
+        "mode = TYPE_CHECKING or 'runtime'\n"
+        "if mode == 'other' == (enabled := False):\n"
+        "    pass\n"
+        "if enabled:\n"
+        "    core = mode\n",
+        id="short-circuit-comparison",
+    ),
+    pytest.param(
         "enabled = True\n"
         "pending = ((enabled := False) for _ in (1,))\n"
         "if enabled:\n"
@@ -498,6 +684,13 @@ def test_reachable_initializer_value_keeps_readers(sample, initializer):
 
 
 @pytest.mark.parametrize("initializer", [
+    pytest.param(
+        "import typing as t\n"
+        "flags = t or None\n"
+        "if flags.TYPE_CHECKING:\n"
+        "    core = 'type only'\n",
+        id="short-circuit-typing-alias",
+    ),
     pytest.param(
         "def configure():\n"
         "    global core\n"

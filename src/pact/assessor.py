@@ -15,7 +15,7 @@ from __future__ import annotations
 import ast
 import builtins
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from importlib.util import resolve_name
 from pathlib import Path
@@ -197,6 +197,14 @@ class _Child:
     conditional: bool = False
 
 
+@dataclass(frozen=True, eq=False)
+class _Choice:
+    """Short-circuit paths may agree on truth but select different objects."""
+
+    truth: bool | None
+    options: tuple[object, ...]
+
+
 @dataclass
 class _BindingState:
     """One possible point in an initializer, including its import cache."""
@@ -328,10 +336,36 @@ class _PackageBindings(ast.NodeVisitor):
         for branch in branches:
             self.flow.include(self._block(branch, before.copy()))
 
-    @staticmethod
-    def _truth(value: object) -> bool | None:
+    def _apply_effect(self, value: object, effect: Callable[[object], None]) -> None:
+        """A call, iteration or write can act on any selected operand."""
+        if not isinstance(value, _Choice):
+            effect(value)
+            return
+        outer = self.flow
+        before = outer.pop("normal")
+        try:
+            for option in value.options:
+                self.flow = _Flow(normal=before.copy())
+                effect(option)
+                outer.include(self.flow)
+        finally:
+            self.flow = outer
+
+    def _truth(self, value: object) -> bool | None:
         if isinstance(value, ast.Constant):
             return bool(value.value)
+        if isinstance(value, _Choice):
+            return value.truth
+        if isinstance(value, dict):
+            return bool(value)
+        if value is self._typing or value is self._namespace:
+            return True
+        if isinstance(value, _Child) and not value.conditional:
+            return True
+        if isinstance(value, ast.GeneratorExp):
+            return True
+        if isinstance(value, ast.FunctionDef) and not value.decorator_list:
+            return True
         return value if isinstance(value, bool) else None
 
     def visit_If(self, node: ast.If) -> None:
@@ -402,8 +436,7 @@ class _PackageBindings(ast.NodeVisitor):
 
     def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
         iterable = self.visit(node.iter)
-        if isinstance(iterable, ast.GeneratorExp):
-            self._consume_generator(iterable)
+        self._apply_effect(iterable, self._consume_generator)
         self._loop(node, self._nonempty(node.iter))
 
     visit_AsyncFor = visit_For
@@ -570,23 +603,31 @@ class _PackageBindings(ast.NodeVisitor):
     def _assign_item(self, target: ast.Subscript, value: object) -> None:
         mapping = self.visit(target.value)
         key = self.visit(target.slice)
-        if mapping is self._namespace:
-            if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                self.state.names[key.value] = value
-            else:
-                self.state.names = {"*": None}
-        elif isinstance(mapping, dict):
-            updated = {**mapping, key.value: value} if isinstance(key, ast.Constant) else None
-            self._replace_mapping(mapping, updated)
+
+        def assign(item: object) -> None:
+            if item is self._namespace:
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    self.state.names[key.value] = value
+                else:
+                    self.state.names = {"*": None}
+            elif isinstance(item, dict):
+                updated = {**item, key.value: value} if isinstance(key, ast.Constant) else None
+                self._replace_mapping(item, updated)
+
+        self._apply_effect(mapping, assign)
 
     def _replace_mapping(
-        self, mapping: dict[object, object], updated: dict[object, object] | None,
+        self, mapping: object, updated: dict[object, object] | None = None,
     ) -> None:
+        if not isinstance(mapping, dict):
+            return
         # A mutation affects every alias in this branch, but no other branch.
         for scope in (self.state.names, self.state.local):
             for name, current in scope.items():
                 if current is mapping:
                     scope[name] = updated
+                elif isinstance(current, _Choice) and any(v is mapping for v in current.options):
+                    scope[name] = None
 
     def visit_FunctionDef(
         self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
@@ -612,7 +653,9 @@ class _PackageBindings(ast.NodeVisitor):
         self.visit(node.generators[0].iter)
         return node
 
-    def _consume_generator(self, node: ast.GeneratorExp) -> None:
+    def _consume_generator(self, node: object) -> None:
+        if not isinstance(node, ast.GeneratorExp):
+            return
         before = self.state.copy()
         can_skip = False
         for index, clause in enumerate(node.generators):
@@ -643,49 +686,90 @@ class _PackageBindings(ast.NodeVisitor):
         value = self.visit(node.value)
         if value is self._typing and node.attr == "TYPE_CHECKING":
             return False
-        if isinstance(value, dict) and node.attr in (
+        if node.attr in (
             "clear", "pop", "popitem", "setdefault", "update", "__setitem__", "__delitem__",
         ):
-            self._replace_mapping(value, None)
+            self._apply_effect(value, self._replace_mapping)
         return None
 
-    def visit_UnaryOp(self, node: ast.UnaryOp) -> bool | None:
-        value = self._truth(self.visit(node.operand))
-        if isinstance(node.op, ast.Not) and value is not None:
-            return not value
+    def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.Constant | bool | None:
+        value = self.visit(node.operand)
+        if isinstance(node.op, ast.Not):
+            truth = self._truth(value)
+            return not truth if truth is not None else None
+        # A signed number is a unary expression, even for a literal like -1.
+        number = value.value if isinstance(value, ast.Constant) else value
+        if isinstance(number, (int, float, complex)):
+            if isinstance(node.op, ast.USub):
+                return ast.Constant(value=-number)
+            if isinstance(node.op, ast.UAdd):
+                return ast.Constant(value=+number)
         return None
 
-    def visit_BoolOp(self, node: ast.BoolOp) -> bool | None:
-        stop = isinstance(node.op, ast.Or)
-        result: bool | None = not stop
+    def visit_BoolOp(self, node: ast.BoolOp | ast.Compare) -> object:
+        # Chained comparisons short-circuit like "and", reusing the middle operand.
+        if isinstance(node, ast.Compare):
+            left = self.visit(node.left)
+            operands = node.comparators
+            stop = False
+        else:
+            left = None
+            operands = node.values
+            stop = isinstance(node.op, ast.Or)
         skipped = None
-        for operand in node.values:
-            value = self._truth(self.visit(operand))
-            if value is stop:
-                result = stop
+        choices: list[object] = []
+        value = None
+        for index, operand in enumerate(operands):
+            value = self.visit(operand)
+            if isinstance(node, ast.Compare):
+                value, left = self._compare(left, node.ops[index], value), value
+            if index == len(operands) - 1:
                 break
-            if value is None:
+            truth = self._truth(value)
+            if truth is None and isinstance(node, ast.BoolOp):
+                # Literal size decides this step only. The container can change.
+                truth = self._nonempty(operand)
+            if truth is stop:
+                break
+            if truth is None:
                 # A later assignment expression may be short-circuited.
+                choices.append(value)
                 if skipped is None:
                     skipped = self.state.copy()
                 else:
                     skipped = skipped.merge(self.state)
-                result = None
-        if skipped is not None:
-            self.flow["normal"] = skipped.merge(self.state)
-        return result
 
-    def visit_Compare(self, node: ast.Compare) -> bool | None:
-        values = [self.visit(node.left), *(self.visit(expr) for expr in node.comparators)]
-        if len(values) != 2 or not all(isinstance(v, (ast.Constant, bool)) for v in values):
+        # and/or return an operand. Its truth alone cannot stand in for its value.
+        if skipped is None:
+            return value
+        self.flow["normal"] = skipped.merge(self.state)
+        # Flatten repeated choices by identity so distinct mutable aliases survive.
+        options = {
+            id(item): item for choice in [*choices, value]
+            for item in (choice.options if isinstance(choice, _Choice) else (choice,))
+        }
+        return _Choice(stop if self._truth(value) is stop else None, tuple(options.values()))
+
+    visit_Compare = visit_BoolOp
+
+    def _compare(self, left: object, op: ast.cmpop, right: object) -> bool | None:
+        if isinstance(op, (ast.Is, ast.IsNot)):
+            # Even an unknown operand cannot be identical to one of opposite truth.
+            a, b = self._truth(left), self._truth(right)
+            if a is not None and b is not None and a != b:
+                return isinstance(op, ast.IsNot)
+        if not all(isinstance(v, (ast.Constant, bool)) for v in (left, right)):
             return None
-        left, right = (v.value if isinstance(v, ast.Constant) else v for v in values)
-        op = node.ops[0]
-        if isinstance(op, (ast.Is, ast.IsNot)) and not all(isinstance(v, bool) for v in values):
-            return None
-        if isinstance(op, (ast.Eq, ast.Is)):
+        left, right = (v.value if isinstance(v, ast.Constant) else v for v in (left, right))
+        if isinstance(op, (ast.Is, ast.IsNot)):
+            # Only infer identity against singletons. For example, 0 == False
+            # but the two are distinct objects.
+            if not any(v is None or v is ... or isinstance(v, bool) for v in (left, right)):
+                return None
+            return left is right if isinstance(op, ast.Is) else left is not right
+        if isinstance(op, ast.Eq):
             return left == right
-        if isinstance(op, (ast.NotEq, ast.IsNot)):
+        if isinstance(op, ast.NotEq):
             return left != right
         return None
 
@@ -704,11 +788,10 @@ class _PackageBindings(ast.NodeVisitor):
     def visit_Subscript(self, node: ast.Subscript) -> object:
         mapping = self.visit(node.value)
         key = self.visit(node.slice)
-        if isinstance(mapping, dict):
-            if not isinstance(node.ctx, ast.Load):
-                self._replace_mapping(mapping, None)
-            elif isinstance(key, ast.Constant):
-                return mapping.get(key.value)
+        if not isinstance(node.ctx, ast.Load):
+            self._apply_effect(mapping, self._replace_mapping)
+        elif isinstance(mapping, dict) and isinstance(key, ast.Constant):
+            return mapping.get(key.value)
         return None
 
     def visit_Return(self, node: ast.Return) -> None:
@@ -779,12 +862,16 @@ class _PackageBindings(ast.NodeVisitor):
             value = self.visit(keyword.value)
             if keyword.arg is not None:
                 keywords[keyword.arg] = value
-        if isinstance(function, ast.FunctionDef):
-            self._call_helper(function, args, keywords)
-        else:
-            if name in self._consumers and args and isinstance(args[0], ast.GeneratorExp):
-                self._consume_generator(args[0])
-            self._possible_failure("raise")
+
+        def call(target: object) -> None:
+            if isinstance(target, ast.FunctionDef):
+                self._call_helper(target, args, keywords)
+            else:
+                if name in self._consumers and args:
+                    self._apply_effect(args[0], self._consume_generator)
+                self._possible_failure("raise")
+
+        self._apply_effect(function, call)
         return None
 
 
