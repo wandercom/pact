@@ -126,6 +126,11 @@ class BoundaryRegister(BaseModel):
 # ── Matching helpers ──────────────────────────────────────────────────
 
 
+def _file_lines(text: str) -> list[str]:
+    """Match Constrain's LF and CRLF numbering. A lone CR stays on the same line."""
+    return text.split("\n")
+
+
 def contains_token(haystack: str, value: str) -> bool:
     """True if ``value`` occurs in ``haystack`` as a whole token.
 
@@ -389,7 +394,7 @@ def _verify_record(
     if kind == "file":
         if line_no is None:
             return errors
-        lines = text.split("\n")
+        lines = _file_lines(text)
         if line_no > len(lines):
             errors.append(
                 f"{where}: line {_field_text(line_no)} is beyond the end of '{path}' ({len(lines)} lines)"
@@ -645,7 +650,7 @@ def cite_record(
     text = data.decode("utf-8", errors="replace")
 
     if kind == "file":
-        lines = text.split("\n")
+        lines = _file_lines(text)
         if line is None:
             for number, content in enumerate(lines, start=1):
                 if contains_token(content.rstrip("\r"), value):
