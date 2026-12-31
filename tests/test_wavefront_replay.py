@@ -1,15 +1,17 @@
 """Contract revisions and completion replay in the wavefront scheduler."""
 import random
+from datetime import date
 
 import pytest
 
-from pact.boundary_register import verify_entries
+from pact.boundary_register import load_register_entries, verify_entries
 from pact.contracts import validate_contract_incremental
 from pact.decomposer import _enforce_type_registry
 from pact.project import ProjectManager
 from pact.schemas import ComponentContract, FieldSpec, FunctionContract, TypeRegistry, TypeSpec
 from pact.wavefront import ComponentPhase, WavefrontScheduler
-from tests.test_boundary_register import _equal_entry
+from tests.test_boundary_register import _contract as _api_contract
+from tests.test_boundary_register import _equal_entry, _write_register
 from tests.test_wavefront import _make_tree
 
 
@@ -227,6 +229,57 @@ def test_retry_interrupted_contract_replacement(monkeypatch):
             _record(ws, log, "times", "contract")
     _record(ws, log, "times", "contract")
     _check_reloads(ws, log, "contract", "complete", [("times", "test")])
+
+
+@pytest.mark.parametrize(("metadata", "replacement"), [
+    ({429: "retry", "default": "stop"}, {"default": "stop", 429: "retry"}),
+    ({"default": "stop"}, {"default": "stop"}),
+    ({429: "retry"}, {"429": "retry"}),
+    ({"day": date(2026, 1, 2)}, {"day": "2026-01-02"}),
+])
+def test_yaml_metadata_replay(tmp_path, metadata, replacement):
+    entry = _equal_entry(tmp_path)
+
+    def load(value):
+        _write_register(tmp_path, [{**entry, "metadata": value}])
+        contract = _api_contract(boundary_identifiers=load_register_entries(tmp_path))
+        assert len(contract.boundary_identifiers) == 1
+        assert validate_contract_incremental(contract, {}) == []
+        assert verify_entries(contract.boundary_identifiers, tmp_path) == []
+        return contract
+
+    ws = WavefrontScheduler(_make_tree([("api", "", [])]))
+    node = ws.tree.nodes["api"]
+    node.contract = load(metadata)
+    ws.advance("api", "contract")
+    assert ws.compute_ready_set() == [("api", "test")]
+    ws.advance("api", "test")
+    revised = load(replacement)
+    assert (revised == node.contract) == (metadata == replacement)
+    node.contract = revised
+    ws.advance("api", "contract")
+    expected = "implement" if metadata == replacement else "test"
+    assert ws.compute_ready_set() == [("api", expected)]
+
+
+def test_overlapping_contract_replay(monkeypatch):
+    ws = WavefrontScheduler(_make_tree([("api", "", [])]))
+    node = ws.tree.nodes["api"]
+    node.contract = _api_contract(version=1)
+    ws.advance("api", "contract")
+    node.contract = _api_contract(version=2)
+    original = ComponentContract.model_dump
+
+    def finish_during_snapshot(self, *args, **kwargs):
+        monkeypatch.setattr(ComponentContract, "model_dump", original)
+        ws.advance("api", "contract")
+        ws.advance("api", "test")
+        assert ws.compute_ready_set() == [("api", "implement")]
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ComponentContract, "model_dump", finish_during_snapshot)
+    ws.advance("api", "contract")
+    assert ws.compute_ready_set() == [("api", "implement")]
 
 
 def test_equivalent_numbers_in_boundary_metadata_preserve_progress():
