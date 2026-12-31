@@ -19,6 +19,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+import warnings
+from bisect import bisect_right
 from codecs import getincrementaldecoder
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
@@ -402,14 +404,19 @@ class _PythonScopes:
     """Python bindings for one source file, independent of tree-sitter's physical lines."""
 
     def __init__(self, source: bytes) -> None:
-        self._classes: dict[str, dict[int, set[str]]] = {}
-        self._rows: dict[int, int] = {}
+        self._classes: dict[int, set[str]] = {}
+        self._methods: dict[int, str] = {}
+        self._line_ends: list[int] | None = None
         self.encoding = "utf-8"
         try:
-            # Python handles the encoding cookie and end of input on the original bytes.
-            self._visit(ast.parse(source), None)
+            # Let Python handle the cookie and EOF without reporting the indexed
+            # file's invalid string escapes as warnings from <unknown>.
+            with warnings.catch_warnings(action="ignore", category=SyntaxWarning):
+                tree = ast.parse(source)
+            self._visit(tree, None)
         except (SyntaxError, ValueError, OverflowError, RecursionError):
             self._classes.clear()
+            self._methods.clear()
             return
 
         # Read the ASCII cookie even if the rest of the comment uses that encoding.
@@ -419,42 +426,50 @@ class _PythonScopes:
         except SyntaxError:
             return
 
-        if self.encoding not in ("utf-8", "utf-8-sig"):
-            self._map_class_lines(source)
+        # Ordinary UTF-8 files with LF or CRLF already use the same rows.
+        if self._classes and (
+            self.encoding not in ("utf-8", "utf-8-sig")
+            or source.count(b"\r") != source.count(b"\r\n")
+        ):
+            self._map_lines(source)
 
-    def _map_class_lines(self, source: bytes) -> None:
-        """Decoding can join lines, even hiding a class inside a comment."""
-        # Only repeated names need positions. Stop at the last such class so a
-        # trailing partial character never determines how a declaration binds.
-        pending = {line for scopes in self._classes.values() if len(scopes) > 1 for line in scopes}
-        if not pending:
-            return
-
-        lines = BytesIO(source.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
-        logical = 1
+    def _map_lines(self, source: bytes) -> None:
+        """Map decoded newlines to original byte offsets for scope lookup only."""
+        # Tree-sitter counts LF. Python normalizes CRLF and lone CR before
+        # decoding, and a stateful codec such as HZ can consume a newline.
+        ends: list[int] = []
+        offset = 0
         try:
             decoder = getincrementaldecoder(self.encoding)()
-            for physical, raw in enumerate(lines, 1):
-                if logical in pending:
-                    self._rows[physical] = logical
-                    pending.remove(logical)
-                    if not pending:
-                        break
-                logical += decoder.decode(raw).count("\n")
+            for raw in source.splitlines(keepends=True):
+                offset += len(raw)
+                if not raw.endswith((b"\r", b"\n")):
+                    break
+                decoded = decoder.decode(raw.rstrip(b"\r\n") + b"\n")
+                ends.extend([offset] * decoded.count("\n"))
         except (LookupError, UnicodeError):
-            self._rows.clear()
+            return
+        self._line_ends = ends
 
-    def declarations(self, name: str, line: int) -> set[str] | None:
-        scopes = self._classes.get(normalize("NFKC", name), {})
-        if len(scopes) == 1:
-            return next(iter(scopes.values()))
-        return scopes.get(self._rows.get(line, line))
+    def _line(self, node) -> int:
+        if self._line_ends is None:
+            return node.start_point[0] + 1
+        return bisect_right(self._line_ends, node.start_byte) + 1
+
+    def declarations(self, node) -> set[str] | None:
+        return self._classes.get(self._line(node))
+
+    def method_name(self, node, fallback: str) -> str:
+        # A raw tree-sitter identifier can stop at a non-UTF-8 byte.
+        return self._methods.get(self._line(node), fallback)
 
     def _visit(self, node: ast.AST, names: set[str] | None) -> None:
         if isinstance(node, ast.ClassDef):
             names = set()
-            self._classes.setdefault(node.name, {})[node.lineno] = names
+            self._classes[node.lineno] = names
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if names is not None:
+                self._methods[node.lineno] = node.name
             names = None
         elif names is not None and isinstance(node, (ast.Global, ast.Nonlocal)):
             names.update(node.names)
@@ -532,8 +547,9 @@ def _walk_tree_sitter(
                         parent_name = _decode_identifier(child.text, encoding)
                         parent_kind = "class"
                         break
+                binding = python_scopes.method_name(node, name) if python_scopes else name
                 if node.type in ("function_definition", "method_definition") and (
-                    not parent_name or (declarations and _python_binding(name, parent_name) in declarations)
+                    not parent_name or (declarations and _python_binding(binding, parent_name) in declarations)
                 ):
                     parent_name = parent_kind = ""
             elif p and p.type in _IMPL_TYPES:
@@ -562,7 +578,7 @@ def _walk_tree_sitter(
                 break
 
         if node.type == "class_definition":
-            names = python_scopes.declarations(name, node.start_point[0] + 1) if python_scopes else None
+            names = python_scopes.declarations(node) if python_scopes else None
             if names is None:
                 names = _tree_sitter_declarations(node, encoding)
             declarations = {_python_binding(n, name) for n in names}
