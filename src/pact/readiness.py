@@ -13,13 +13,15 @@ authoring consume the resolved profile.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import tempfile
+from dataclasses import is_dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args, get_origin, get_type_hints
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -268,6 +270,53 @@ def default_build_spec() -> BuildSpec:
     return BuildSpec()
 
 
+class _Exponent(str):
+    """A bare exponent whose spelling may be significant in a text field."""
+
+
+class _SpecLoader(yaml.SafeLoader):
+    """Keep ambiguous YAML scalars distinguishable from quoted strings."""
+
+    def construct_scalar(self, node: yaml.ScalarNode) -> str:
+        value = super().construct_scalar(node)
+        if node.style == '"' and re.search(r"[\ud800-\udfff]", value):
+            # YAML decodes each JSON surrogate escape separately.
+            return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+        if node.style is None and re.fullmatch(r"-?\d+(?:\.\d+)?[eE][+-]?\d+", value):
+            return _Exponent(value)
+        return value
+
+
+def _resolve_exponents(value: Any, annotation: Any, *, is_json: bool) -> Any:
+    """Resolve each bare exponent using its field, including nested config."""
+    if type(None) in get_args(annotation):
+        annotation = get_args(annotation)[0]
+    if isinstance(value, _Exponent):
+        if annotation in (float, int) or (annotation is Any and is_json):
+            return float(value)
+        return str(value)
+    if isinstance(value, dict):
+        fields: dict[str, Any] = {}
+        if annotation is BuildSpec:
+            from pact.config import ProjectConfig
+
+            fields = {**get_type_hints(BuildSpec), "config": ProjectConfig}
+        elif is_dataclass(annotation) or (isinstance(annotation, type) and issubclass(annotation, BaseModel)):
+            fields = get_type_hints(annotation)
+        args = get_args(annotation)
+        item_type = args[1] if get_origin(annotation) is dict else Any
+        return {
+            (str(key) if isinstance(key, _Exponent) else key): _resolve_exponents(
+                item, fields.get(key, item_type), is_json=is_json,
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        item_type = get_args(annotation)[0] if get_origin(annotation) is list else Any
+        return [_resolve_exponents(item, item_type, is_json=is_json) for item in value]
+    return value
+
+
 def load_build_spec(path: str | Path) -> BuildSpec:
     """Load an AI-authored build spec from JSON or YAML."""
 
@@ -283,18 +332,26 @@ def load_build_spec(path: str | Path) -> BuildSpec:
             f"Unsupported build spec format {suffix or '<none>'}; expected .json, .yaml, or .yml."
         )
 
+    # JSON sources are tracked verbatim under a YAML filename. Keep the
+    # original exponent tokens until we know which fields require text.
     try:
-        if suffix == ".json":
-            data = json.loads(text)
-        else:
-            data = yaml.safe_load(text) or {}
+        data = json.loads(
+            text,
+            parse_float=lambda token: _Exponent(token) if "e" in token.lower() else float(token),
+            parse_constant=str,
+        )
+        is_json = True
     except json.JSONDecodeError as exc:
-        raise BuildSpecError(f"Unable to parse JSON build spec {path}: {exc}") from exc
-    except yaml.YAMLError as exc:
-        raise BuildSpecError(f"Unable to parse YAML build spec {path}: {exc}") from exc
+        if suffix == ".json":
+            raise BuildSpecError(f"Unable to parse JSON build spec {path}: {exc}") from exc
+        try:
+            data = yaml.load(text, Loader=_SpecLoader) or {}
+            is_json = False
+        except (yaml.YAMLError, UnicodeError) as yaml_exc:
+            raise BuildSpecError(f"Unable to parse YAML build spec {path}: {yaml_exc}") from yaml_exc
 
     try:
-        return BuildSpec.model_validate(data)
+        return BuildSpec.model_validate(_resolve_exponents(data, BuildSpec, is_json=is_json))
     except ValidationError as exc:
         raise BuildSpecError(f"Invalid build spec {path}: {exc}") from exc
 
@@ -305,24 +362,23 @@ def dump_build_spec(spec: BuildSpec) -> str:
     return yaml.safe_dump(spec.model_dump(mode="json"), sort_keys=False)
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
-    """Write text through a same-directory temp file, then atomically replace."""
+def _atomic_write_text(path: Path, content: str | bytes) -> None:
+    """Write UTF-8 text or original bytes through a same-directory temp file, then atomically replace."""
 
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
+            mode="wb",
             dir=path.parent,
             prefix=f".{path.name}.",
             suffix=".tmp",
             delete=False,
         ) as temp_file:
-            temp_file.write(content)
+            temp_path = Path(temp_file.name)
+            temp_file.write(content.encode("utf-8") if isinstance(content, str) else content)
             temp_file.flush()
             os.fsync(temp_file.fileno())
-            temp_path = Path(temp_file.name)
         temp_path.replace(path)
     finally:
         if temp_path is not None and temp_path.exists():
@@ -338,23 +394,45 @@ def apply_build_spec(
     """Apply a build spec to task, SOPs, config, and tracked spec file."""
 
     project_dir = Path(project_dir)
+    # The directory inode stays stable while all four files are replaced.
+    # Hold its lock from the first snapshot through any rollback.
+    try:
+        fd = os.open(project_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            _apply_build_spec_locked(project_dir, spec, source_path)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise BuildSpecError(f"Unable to apply build spec to {project_dir}: {exc}") from exc
+
+
+def _apply_build_spec_locked(
+    project_dir: Path,
+    spec: BuildSpec,
+    source_path: str | Path | None,
+) -> None:
     config_path = project_dir / "pact.yaml"
     destination = project_dir / "build_spec.yaml"
     try:
+        # Another application may have replaced the tracked input since
+        # the CLI loaded it. Reapply the revision we actually hold the lock on.
+        if source_path and Path(source_path).resolve() == destination.resolve():
+            spec = load_build_spec(source_path)
         raw_config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
         if not isinstance(raw_config, dict):
             raise BuildSpecError(f"Unable to prepare build spec application for {project_dir}: pact.yaml must be a mapping.")
         raw_config.update(spec.config)
         raw_config["readiness"] = spec.readiness.model_dump(mode="json")
         destination_content = (
-            Path(source_path).read_text(encoding="utf-8")
+            Path(source_path).read_bytes()
             if source_path
             else dump_build_spec(spec)
         )
     except (OSError, yaml.YAMLError) as exc:
         raise BuildSpecError(f"Unable to prepare build spec application for {project_dir}: {exc}") from exc
 
-    updates: dict[Path, str] = {
+    updates: dict[Path, str | bytes] = {
         config_path: yaml.safe_dump(raw_config, sort_keys=False),
         destination: destination_content,
     }
@@ -363,11 +441,11 @@ def apply_build_spec(
     if spec.sops:
         updates[project_dir / "sops.md"] = spec.sops
 
-    previous_contents: dict[Path, str | None] = {}
+    previous_contents: dict[Path, bytes | None] = {}
     written: list[Path] = []
     try:
         for path in updates:
-            previous_contents[path] = path.read_text(encoding="utf-8") if path.exists() else None
+            previous_contents[path] = path.read_bytes() if path.exists() else None
         for path, content in updates.items():
             _atomic_write_text(path, content)
             written.append(path)
