@@ -7,6 +7,7 @@ import asyncio
 import inspect
 import re
 import string
+from configparser import RawConfigParser
 from copy import deepcopy
 from unittest.mock import patch
 
@@ -24,6 +25,7 @@ from pact.schemas import (
     TestResults,
     TraceDiagnosis,
 )
+from pact.test_harness import parse_vitest_output
 from tests.test_agent_fence_order import recording_agent as recording_agent
 from tests.test_project import tmp_project as tmp_project
 from tests.test_standards import _make_contract
@@ -51,15 +53,24 @@ def bag(tmp_project):
 def diagnose(bag, recording_agent):
     agent, assess = recording_agent
 
-    def run(mapping=None, *, test_ids=("bag_total",), revise=False):
-        failures = [
-            TestFailure(test_id=tid, test_description=f"Run {tid}", error_message="Mismatch")
-            for tid in test_ids
-        ]
-        count = len(failures) or 1
-        results = TestResults(total=count, failed=count, failure_details=failures)
+    def run(mapping=None, *, test_ids=("bag_total",), revise=False, results=None):
+        if results is None:
+            failures = [
+                TestFailure(
+                    test_id=tid, test_description=f"Run {tid}", error_message="Mismatch",
+                )
+                for tid in test_ids
+            ]
+            count = len(failures) or 1
+            results = TestResults(total=count, failed=count, failure_details=failures)
+        else:
+            test_ids = [failure.test_id for failure in results.failure_details]
         selected = test_ids[0] if test_ids else "aggregate"
-        expected = deepcopy((mapping or {}).get(selected, []))
+        # Derive the expectation from literal keys, independent of lookup aliases.
+        observed = {} if mapping is None else {
+            str(key): calls for key, calls in mapping.items()
+        }
+        expected = deepcopy(observed.get(selected, []))
         research = ResearchReport(task_summary="Bag", recommended_approach="Compare calls")
         plans = [PlanEvaluation(plan_summary="Weigh", decision="proceed")]
         if revise:
@@ -131,6 +142,52 @@ def test_only_selected_calls_reach_analyst_and_prompts(diagnose, bag, test_ids, 
     assert record.resolution == "Use the measured weight"
     assert bag.load_learnings()[-1]["category"] == "failure_mode"
     assert bag.load_audit()[-1]["action"] == "diagnosis"
+
+
+@pytest.mark.parametrize("stdout, selected, expected", [
+    pytest.param(
+        "× bag_total\n× BAG_TOTAL\n", "bag_total",
+        "  - scale.weigh: inputs={'count': '0'} -> output=0", id="exact",
+    ),
+    pytest.param(
+        "× BAG_TOTAL\n× bag_total\n", "BAG_TOTAL",
+        "  No observed trace is available.", id="case-alias",
+    ),
+])
+def test_case_insensitive_mapping_requires_exact_test_id(
+    diagnose, stdout, selected, expected,
+):
+    results = parse_vitest_output(stdout, "")
+    config = RawConfigParser()
+    config.add_section("traces")
+    config.set("traces", "bag_total", [_weigh("0", "0")])
+    mapping = config["traces"]
+    assert list(mapping) == ["bag_total"]
+    assert mapping.get("BAG_TOTAL") == [_weigh("0", "0")]
+
+    prompts = diagnose(mapping, results=results, revise=True)
+    assert f"ID: {selected}\n" in prompts[-1]
+    assert "Current plan (attempt 2)" in prompts[2]
+    for prompt in prompts:
+        assert _trace_section(prompt) == expected
+
+
+@pytest.mark.parametrize("selected, expected", [
+    ("bag_total", "  No observed trace is available."),
+    ("BAG_TOTAL", "  - scale.weigh: inputs={'count': '0'} -> output=0"),
+])
+def test_case_insensitive_string_key_uses_stored_spelling(diagnose, selected, expected):
+    class FoldedId(str):
+        def __eq__(self, other):
+            return self.casefold() == other.casefold()
+
+        def __hash__(self):
+            return hash(self.casefold())
+
+    mapping = {FoldedId("BAG_TOTAL"): [_weigh("0", "0")]}
+    assert mapping.get("bag_total") == [_weigh("0", "0")]
+    for prompt in diagnose(mapping, test_ids=(selected,)):
+        assert _trace_section(prompt) == expected
 
 
 def test_recorded_error_on_tested_child_follows_successful_call(diagnose):

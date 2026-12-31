@@ -106,10 +106,14 @@ async def diagnose_failure(
             if cid in contracts
         }
 
-        io_traces = (
-            traces_by_test_id.get(failing_test.test_id, [])
-            if traces_by_test_id is not None else []
-        )
+        io_traces: list[IOTrace] = []
+        if traces_by_test_id is not None:
+            # Both mappings and str subclasses can match aliases. Compare the
+            # stored spelling before reading any calls.
+            for test_id in traces_by_test_id:
+                if str.__eq__(failing_test.test_id, test_id) is True:
+                    io_traces = traces_by_test_id[test_id]
+                    break
 
         diagnosis, _, _ = await analyze_trace(
             agent, contract, child_contracts,
