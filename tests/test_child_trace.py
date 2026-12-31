@@ -7,7 +7,7 @@ import inspect
 import warnings
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
-from decimal import Decimal
+from decimal import Decimal, FloatOperation, getcontext, localcontext
 from fractions import Fraction
 from functools import cache, partial, update_wrapper, wraps
 from pathlib import Path
@@ -339,6 +339,10 @@ def test_exception_formatter_cannot_replace_the_child_error():
 
 @pytest.mark.parametrize("error", [
     KeyError("blue"),
+    KeyError(LookupError("blue")),
+    ValueError(KeyError("blue")),
+    ValueError("empty", LookupError("blue")),
+    ValueError([LookupError("blue")]),
     FileNotFoundError(2, "missing swatch", "blue"),
     BlockingIOError(11, "try again", 3),
     OSError(None, "oops"),
@@ -545,6 +549,94 @@ def test_frozen_child_error_is_reraised_unchanged(asynchronous):
     _assert_trace(trace, "bins", child.__name__, {"bin": "blue"}, "", error)
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+def test_child_error_keeps_the_message_of_an_exception_argument(asynchronous, nested):
+    error = ValueError(LookupError("empty blue") if nested else "empty blue")
+
+    def take(bin):
+        raise error
+
+    async def take_async(bin):
+        raise error
+
+    recorder = _recorder()
+    child = take_async if asynchronous else take
+    wrapped = recorder.wrap("bins", child)
+    with pytest.raises(ValueError, match="^empty blue$") as exc:
+        if asynchronous:
+            asyncio.run(wrapped("blue"))
+        else:
+            wrapped("blue")
+
+    assert exc.value is error
+    trace, = recorder.traces
+    _assert_trace(trace, "bins", child.__name__, {"bin": "blue"}, "", error)
+    assert trace.error == "ValueError: empty blue"
+
+
+def test_nested_error_does_not_run_user_formatting_hooks():
+    calls = []
+
+    class EmptyBin(LookupError):
+        def __str__(self):
+            calls.append("str")
+            return "changed"
+
+        __repr__ = __str__
+
+    error = ValueError(EmptyBin("empty blue"))
+
+    def take():
+        raise error
+
+    recorder = _recorder()
+    with pytest.raises(ValueError) as exc:
+        recorder.wrap("bins", take)()
+    assert exc.value is error
+    assert not calls
+    trace, = recorder.traces
+    assert trace.error == "ValueError: empty blue"
+
+
+def test_recording_exception_names_does_not_call_descriptors_or_format_hooks():
+    calls = []
+
+    class Meta(type):
+        @property
+        def __name__(cls):
+            calls.append("name")
+            return "changed"
+
+    class Detail(LookupError, metaclass=Meta):
+        pass
+
+    class Name(str):
+        def __format__(self, spec):
+            calls.append("format")
+            return "changed"
+
+    class EmptyBin(ValueError):
+        pass
+
+    EmptyBin.__name__ = Name("EmptyBin")
+    detail = Detail("empty blue")
+    error = EmptyBin(detail)
+
+    def take(reason):
+        assert not calls
+        raise error
+
+    recorder = _recorder()
+    with pytest.raises(EmptyBin) as exc:
+        recorder.wrap("bins", take)(detail)
+    assert exc.value is error
+    assert not calls
+    trace, = recorder.traces
+    assert trace.inputs == {"reason": "empty blue"}
+    assert trace.error == "EmptyBin: empty blue"
+
+
 def test_decorator_keyword_keeps_fixed_and_positional_inputs():
     def add(width, margin):
         return width + margin
@@ -645,6 +737,293 @@ def test_decorator_flag_does_not_fill_an_omitted_child_parameter():
     _assert_trace(second, "tiles", "add", {**inputs, "margin": "4"}, "12")
 
 
+@pytest.mark.parametrize("by_keyword", [False, True])
+def test_decorator_before_a_cached_partial_with_a_fixed_keyword(by_keyword):
+    def add(width, margin):
+        return width + margin
+
+    fixed = partial(add, margin=3)
+    update_wrapper(fixed, add)
+    cached = cache(fixed)
+
+    @wraps(cached)
+    def scale(double, width):
+        return cached(width) * (2 if double else 1)
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", scale)
+    if by_keyword:
+        assert wrapped(double=True, width=2) == 10
+    else:
+        assert wrapped(True, 2) == 10
+    trace, = recorder.traces
+    inputs = {"double": "True", "width": "2", "margin": "3"}
+    _assert_trace(trace, "tiles", "add", inputs, "10")
+
+
+@pytest.mark.parametrize("stacked", [False, True])
+def test_decorators_with_the_same_parameters_count_each_position_once(stacked):
+    def add(width, margin):
+        return width + margin
+
+    fixed = partial(add, 2)
+    update_wrapper(fixed, add)
+
+    @wraps(fixed)
+    def scale(double, margin):
+        return fixed(margin) * (2 if double else 1)
+
+    @wraps(scale)
+    def decorated(double, margin):
+        return scale(double, margin)
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", decorated if stacked else scale)
+    assert wrapped(True, 3) == 10
+    trace, = recorder.traces
+    inputs = {"double": "True", "width": "2", "margin": "3"}
+    _assert_trace(trace, "tiles", "add", inputs, "10")
+
+
+def test_decorator_can_override_a_fixed_keyword_with_a_positional_input():
+    def add(width, margin):
+        return width + margin
+
+    fixed = partial(add, width=2)
+    update_wrapper(fixed, add)
+
+    @wraps(fixed)
+    def scale(double, margin, width=None):
+        options = {} if width is None else {"width": width}
+        return fixed(margin=margin, **options) * (2 if double else 1)
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", scale)
+    assert wrapped(True, 3) == 10
+    assert wrapped(False, 3, 0) == 3
+    first, second = recorder.traces
+    inputs = {"double": "True", "width": "2", "margin": "3"}
+    _assert_trace(first, "tiles", "add", inputs, "10")
+    overridden = {"double": "False", "width": "0", "margin": "3"}
+    _assert_trace(second, "tiles", "add", overridden, "3")
+
+
+def test_removing_a_fixed_keyword_does_not_turn_a_flag_into_the_child_default():
+    def add(width, margin=3):
+        return width + margin
+
+    fixed = partial(add, margin=0)
+    update_wrapper(fixed, add)
+
+    @wraps(fixed)
+    def scale(double, width):
+        return fixed(width) * (2 if double else 1)
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", scale)
+    assert wrapped(True, 2) == 4
+    del fixed.keywords["margin"]
+    assert wrapped(True, 2) == 10
+    first, second = recorder.traces
+    inputs = {"double": "True", "width": "2"}
+    _assert_trace(first, "tiles", "add", {**inputs, "margin": "0"}, "4")
+    _assert_trace(second, "tiles", "add", inputs, "10")
+
+
+def test_stacked_decorators_can_reorder_and_extend_the_same_parameters():
+    def add(width, margin):
+        return width + margin
+
+    fixed = partial(add, margin=3)
+    update_wrapper(fixed, add)
+
+    @wraps(fixed)
+    def scale(double, width):
+        return fixed(width) * (2 if double else 1)
+
+    @wraps(scale)
+    def adjust(offset, width, double):
+        return scale(double, width) + offset
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", adjust)
+    assert wrapped(-1, 2, True) == 9
+    trace, = recorder.traces
+    inputs = {"double": "True", "offset": "-1", "width": "2", "margin": "3"}
+    _assert_trace(trace, "tiles", "add", inputs, "9")
+
+
+def test_variadic_decorator_names_do_not_hide_positional_child_parameters():
+    def label(args, kwargs, /, *values, **options):
+        return args, kwargs, values, options
+
+    @wraps(label)
+    def decorated(*args, **kwargs):
+        return label(*args, **kwargs)
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("paint", decorated)
+    result = wrapped("blue", 0, -1, args=None, kwargs=False)
+    assert result == ("blue", 0, (-1,), {"args": None, "kwargs": False})
+    trace, = recorder.traces
+    inputs = {"args": "blue", "kwargs": "0", "values": "(-1,)", "options": str(result[3])}
+    _assert_trace(trace, "paint", "label", inputs, str(result))
+
+
+def test_stacked_method_decorators_do_not_record_the_bound_receiver():
+    def decorate(method):
+        @wraps(method)
+        def forward(self, *args, **kwargs):
+            return method(self, *args, **kwargs)
+
+        return forward
+
+    class Tiles:
+        @decorate
+        @decorate
+        def add(self, width, margin):
+            return width + margin
+
+    recorder = _recorder()
+    assert recorder.wrap("tiles", Tiles().add)(2, 3) == 5
+    trace, = recorder.traces
+    _assert_trace(trace, "tiles", "add", {"width": "2", "margin": "3"}, "5")
+
+
+def test_partial_of_a_cached_bound_method_keeps_the_cache_and_child_names():
+    class Tiles:
+        @cache
+        def add(self, width, margin):
+            return width + margin
+
+    tiles = Tiles()
+    fixed = partial(tiles.add, 2)
+    update_wrapper(fixed, tiles.add)
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", fixed)
+    assert wrapped(3) == 5
+    assert wrapped(3) == 5
+    assert tiles.add.cache_info().hits == 1
+    first, second = recorder.traces
+    for trace in (first, second):
+        _assert_trace(trace, "tiles", "add", {"width": "2", "margin": "3"}, "5")
+
+
+def test_recording_sparse_partial_keywords_does_not_add_key_comparisons():
+    comparisons = []
+
+    class Name(str):
+        def __hash__(self):
+            return 1234
+
+        def __eq__(self, other):
+            comparisons.append(other)
+            return super().__eq__(other)
+
+    def count(**options):
+        return len(comparisons)
+
+    fixed = partial(count)
+    # A sparse dictionary may reinsert and compare keys when copied.
+    fixed.keywords.update({str(i): i for i in range(20)})
+    fixed.keywords[Name("A")] = 1
+    fixed.keywords[Name("a")] = 2
+    for i in range(20):
+        del fixed.keywords[str(i)]
+    comparisons.clear()
+    direct = fixed()
+    comparisons.clear()
+    recorder = _recorder()
+    assert recorder.wrap("paint", fixed)() == direct
+    trace, = recorder.traces
+    inputs = {"options": "{'A': 1, 'a': 2}"}
+    _assert_trace(trace, "paint", "count", inputs, str(direct))
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_recording_a_partial_does_not_invoke_attribute_overrides(asynchronous):
+    reads = []
+
+    class Fixed(partial):
+        def __getattribute__(self, name):
+            if name in ("func", "args", "keywords"):
+                reads.append(name)
+            return super().__getattribute__(name)
+
+    def add(width, margin):
+        return width + margin, len(reads)
+
+    async def add_async(width, margin):
+        return add(width, margin)
+
+    child = add_async if asynchronous else add
+    fixed = Fixed(child, 2, margin=3)
+    direct = asyncio.run(fixed()) if asynchronous else fixed()
+    assert direct == (5, 0)
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", fixed)
+    assert inspect.iscoroutinefunction(wrapped) is asynchronous
+    result = asyncio.run(wrapped()) if asynchronous else wrapped()
+    assert result == direct
+    assert not reads
+    trace, = recorder.traces
+    inputs = {"width": "2", "margin": "3"}
+    _assert_trace(trace, "tiles", child.__name__, inputs, str(direct))
+
+
+def test_binding_signature_names_does_not_invoke_string_subclass_hooks():
+    calls = []
+
+    class Name(str):
+        def __hash__(self):
+            calls.append("hash")
+            return super().__hash__()
+
+        def __eq__(self, other):
+            calls.append("eq")
+            return super().__eq__(other)
+
+    def add(width, margin):
+        return width + margin, len(calls)
+
+    signature = inspect.signature(add)
+    add.__signature__ = signature.replace(parameters=[
+        p.replace(name=Name(p.name)) for p in signature.parameters.values()
+    ])
+    fixed = partial(add, width=2)
+    calls.clear()
+    assert fixed(margin=3) == (5, 0)
+    recorder = _recorder()
+    assert recorder.wrap("tiles", fixed)(margin=3) == (5, 0)
+    assert not calls
+    trace, = recorder.traces
+    _assert_trace(trace, "tiles", "add", {"width": "2", "margin": "3"}, "(5, 0)")
+
+    def calculate(*args, **kwargs):
+        return add(*args, **kwargs)
+
+    calculate.__signature__ = add.__signature__
+    assert recorder.wrap("tiles", calculate)(2, 3) == (5, 0)
+    assert not calls
+    inputs = {"width": "2", "margin": "3"}
+    _assert_trace(recorder.traces[1], "tiles", "calculate", inputs, "(5, 0)")
+
+
+def test_variadic_child_with_a_public_signature_keeps_its_input_names():
+    def add(width, *, margin):
+        return width + margin
+
+    def calculate(*args, **kwargs):
+        return add(*args, **kwargs)
+
+    calculate.__signature__ = inspect.signature(add)
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", partial(calculate, 2))
+    assert wrapped(margin=3) == 5
+    trace, = recorder.traces
+    _assert_trace(trace, "tiles", "calculate", {"width": "2", "margin": "3"}, "5")
+
+
 def test_rejected_partial_calls_keep_named_inputs_and_the_original_error():
     async def add(width, margin):
         return width + margin
@@ -681,6 +1060,9 @@ def test_rejected_partial_calls_keep_named_inputs_and_the_original_error():
     Decimal("0.50"),
     Fraction(7, 3),
     UUID(int=0),
+    [object()],
+    {object(): "blue"},
+    {object()},
 ])
 def test_standard_values_are_recorded_as_text(value):
     def echo(value):
@@ -732,6 +1114,69 @@ def test_recursive_containers_are_recorded_before_and_after_mutation():
     assert recorder.wrap("tiles", paint)(colors) is colors
     trace, = recorder.traces
     _assert_trace(trace, "tiles", "paint", {"colors": before}, str(colors))
+
+
+@pytest.mark.parametrize("green", [-2.0, -3.0], ids=["colliding", "distinct"])
+def test_recording_dict_keys_preserves_the_childs_decimal_flags(green):
+    def flagged(levels: dict[Decimal | float, str]):
+        return getcontext().flags[FloatOperation]
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("paint", flagged)
+    with localcontext() as context:
+        levels = {Decimal("-1"): "amber", green: "green"}
+        context.clear_flags()
+        assert flagged(levels) is False
+        assert wrapped(levels) is False
+        assert context.flags[FloatOperation] is False
+
+    trace, = recorder.traces
+    _assert_trace(trace, "paint", "flagged", {"levels": str(levels)}, "False")
+
+
+@pytest.mark.parametrize("container", [dict, set, frozenset])
+def test_recording_returned_containers_does_not_compare_members(container):
+    class Label(str):
+        pass
+
+    def palette():
+        return levels
+
+    recorder = _recorder()
+    with localcontext() as context:
+        levels = container({Decimal("-1"): "amber", -2.0: "green", Label("blue"): "sky"})
+        context.clear_flags()
+        assert recorder.wrap("paint", palette)() is levels
+        assert context.flags[FloatOperation] is False
+
+    trace, = recorder.traces
+    _assert_trace(trace, "paint", "palette", {}, str(levels))
+
+
+def test_distinct_keys_with_identical_text_keep_both_entries():
+    class Label(str):
+        __hash__ = object.__hash__
+
+        def __eq__(self, other):
+            return self is other
+
+    def echo(levels):
+        return levels
+
+    levels = {Label("blue"): "sky", Label("blue"): "sea"}
+    recorder = _recorder()
+    assert recorder.wrap("paint", echo)(levels) is levels
+    trace, = recorder.traces
+    _assert_trace(trace, "paint", "echo", {"levels": str(levels)}, str(levels))
+
+    def palette(**options):
+        return options
+
+    assert recorder.wrap("paint", palette)(**levels) == levels
+    assert recorder.wrap("paint", partial(palette, **levels))() == levels
+    direct, fixed = recorder.traces[1:]
+    for trace in (direct, fixed):
+        _assert_trace(trace, "paint", "palette", {"options": str(levels)}, str(levels))
 
 
 def test_datetime_snapshot_does_not_invoke_custom_timezone_hooks():
