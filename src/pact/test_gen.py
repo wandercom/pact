@@ -6,11 +6,17 @@ Ties together mechanical analysis (codebase_analyzer) with LLM agents
 
 from __future__ import annotations
 
+import ast
 import fcntl
+import hashlib
+import json
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 if TYPE_CHECKING:
     from pact.schemas_testgen import ToolIndex
@@ -295,31 +301,109 @@ def render_summary(result: TestGenResult) -> str:
 # ── Output Writing ─────────────────────────────────────────────────
 
 
-def _remove_stale_outputs(output_dir: Path, written: list[Path]) -> None:
-    """Retire only files owned by test-gen, even if a sibling is missing."""
+@contextmanager
+def _output_lock(output_dir: Path) -> Iterator[None]:
+    """Serialize run registration and publication, never the agent calls."""
     if output_dir.parent.is_symlink() or output_dir.is_symlink():
-        return
+        raise OSError(f"Refusing to write through a linked output directory: {output_dir}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(output_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
-    # A case-only module rename can reuse the same directory on disk.
-    def key(path: Path) -> tuple[int, int, str]:
-        parent = path.parent.stat()
-        return parent.st_dev, parent.st_ino, path.name
 
-    current = {key(path) for path in written}
-    for directory, filenames in (
-        ("contracts", ("interface.json",)),
-        ("tests", ("test_suite.json", "contract_test.py", "contract_test.ts")),
+def _test_filename(suite: ContractTestSuite) -> str:
+    return "contract_test.py" if suite.test_language == "python" else "contract_test.ts"
+
+
+def _regular_output(path: Path) -> bool:
+    """Check the category, module and file without following links to fixtures."""
+    if path.parent.parent.is_symlink() or path.parent.is_symlink() or path.is_symlink():
+        return False
+    return path.is_file()
+
+
+def _previous_outputs(output_dir: Path) -> dict[str, str]:
+    """Load per-file fingerprints independently of the last (possibly dry) plan."""
+    manifest = output_dir / ".generated.json"
+    if manifest.is_symlink():
+        raise OSError(f"Refusing to use a linked output manifest: {manifest}")
+    if manifest.is_file():
+        saved = json.loads(manifest.read_bytes())
+        if not isinstance(saved, dict):
+            raise ValueError(f"Invalid output manifest: {manifest}")
+        return saved
+
+    # Before manifests, the writer saved the exact executable in the suite.
+    # A standard Pact audit also writes interface.json, so require test-gen's
+    # own test_suite.json for that module before claiming a legacy contract.
+    previous: dict[str, str] = {}
+    if not (output_dir / "plan.json").is_file():
+        return previous
+    for directory, filename, model in (
+        ("tests", "test_suite.json", ContractTestSuite),
+        ("contracts", "interface.json", ComponentContract),
     ):
         root = output_dir / directory
         if root.is_symlink() or not root.is_dir():
             continue
         for module_dir in root.iterdir():
-            if module_dir.is_symlink() or not module_dir.is_dir():
+            suite_name = f"tests/{module_dir.name}/test_suite.json"
+            if model is ComponentContract and suite_name not in previous:
                 continue
-            for filename in filenames:
-                path = module_dir / filename
-                if not path.is_symlink() and path.is_file() and key(path) not in current:
-                    path.unlink(missing_ok=True)
+            path = module_dir / filename
+            if not _regular_output(path):
+                continue
+            data = path.read_bytes()
+            try:
+                record = model.model_validate_json(data)
+            except ValueError:
+                continue
+            if (
+                record.component_id != module_dir.name.replace(".", "_")
+                or record.model_dump_json(indent=2).encode() != data
+            ):
+                continue
+            previous[str(path.relative_to(output_dir))] = hashlib.sha256(data).hexdigest()
+            if isinstance(record, ContractTestSuite) and record.generated_code:
+                code = module_dir / _test_filename(record)
+                previous[str(code.relative_to(output_dir))] = hashlib.sha256(
+                    record.generated_code.encode(),
+                ).hexdigest()
+    return previous
+
+
+def _output_key(path: Path) -> tuple[int, int, str]:
+    # A case-only module rename can reuse the same directory on disk.
+    parent = path.parent.stat()
+    return parent.st_dev, parent.st_ino, path.name
+
+
+def _matches_output(path: Path, digest: str) -> bool:
+    return _regular_output(path) and hashlib.sha256(path.read_bytes()).hexdigest() == digest
+
+
+def _tracked_outputs(
+    output_dir: Path, previous: dict[str, str],
+) -> dict[tuple[int, int, str], tuple[Path, str]]:
+    """Locate tracked files independently of missing siblings and case aliases."""
+    tracked: dict[tuple[int, int, str], tuple[Path, str]] = {}
+    filenames = {
+        "contracts": ("interface.json",),
+        "tests": ("test_suite.json", "contract_test.py", "contract_test.ts"),
+    }
+    for name, digest in previous.items():
+        # Never follow arbitrary paths from a saved manifest.
+        parts = Path(name).parts
+        if len(parts) != 3 or parts[1] == ".." or parts[2] not in filenames.get(parts[0], ()):
+            continue
+        path = output_dir / name
+        if _regular_output(path):
+            tracked[_output_key(path)] = (path, digest)
+    return tracked
 
 
 def _write_output(
@@ -330,49 +414,86 @@ def _write_output(
     contracts: dict[str, ComponentContract],
     test_suites: dict[str, ContractTestSuite],
     *,
+    run_id: str,
     complete: bool = False,
 ) -> None:
     """Write reports and module files, pruning only after a complete generation."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    written: list[Path] = []
+    files: dict[Path, str] = {}
+    for module_name, contract in contracts.items():
+        path = output_dir / "contracts" / module_name / "interface.json"
+        files[path] = contract.model_dump_json(indent=2)
+    for module_name, suite in test_suites.items():
+        test_dir = output_dir / "tests" / module_name
+        files[test_dir / "test_suite.json"] = suite.model_dump_json(indent=2)
+        files[test_dir / _test_filename(suite)] = suite.generated_code
 
-    def write(path: Path, content: str) -> None:
-        # A link may point at a source fixture or an output about to be retired.
-        if path.is_symlink() or (path.is_file() and path.stat().st_nlink > 1):
-            _atomic_write_text(path, content)
-        else:
-            path.write_text(content)
-        written.append(path)
+    with _output_lock(output_dir):
+        if (output_dir / ".run-id").read_text() != run_id:
+            raise RuntimeError("Test generation superseded by a newer run")
 
-    # Serialize publication so one run cannot prune another run's new files.
-    fd = os.open(output_dir, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        write(output_dir / "analysis.json", analysis.model_dump_json(indent=2))
-        write(output_dir / "plan.json", plan.model_dump_json(indent=2))
-        write(output_dir / "security_audit.md", render_security_audit(security_report))
-        write(output_dir / "security_audit.json", security_report.model_dump_json(indent=2))
+        previous = _previous_outputs(output_dir) if complete or files else {}
+        tracked = _tracked_outputs(output_dir, previous)
+        for path in files:
+            if path.parent.parent.is_symlink() or path.parent.is_symlink():
+                raise OSError(f"Refusing to write through a linked directory: {path.parent}")
+            if path.is_symlink() or path.exists():
+                prior = tracked.pop(_output_key(path), None)
+                if prior is None or not _matches_output(*prior):
+                    raise FileExistsError(f"Refusing to overwrite an unowned file: {path}")
 
-        for module_name, contract in contracts.items():
-            contract_dir = output_dir / "contracts" / module_name
-            contract_dir.mkdir(parents=True, exist_ok=True)
-            write(contract_dir / "interface.json", contract.model_dump_json(indent=2))
+        _atomic_write_text(output_dir / "analysis.json", analysis.model_dump_json(indent=2))
+        _atomic_write_text(output_dir / "plan.json", plan.model_dump_json(indent=2))
+        _atomic_write_text(
+            output_dir / "security_audit.md", render_security_audit(security_report),
+        )
+        _atomic_write_text(
+            output_dir / "security_audit.json", security_report.model_dump_json(indent=2),
+        )
 
-        for module_name, suite in test_suites.items():
-            test_dir = output_dir / "tests" / module_name
-            test_dir.mkdir(parents=True, exist_ok=True)
-            write(test_dir / "test_suite.json", suite.model_dump_json(indent=2))
-            if suite.generated_code:
-                ext = ".py" if suite.test_language == "python" else ".ts"
-                write(test_dir / f"contract_test{ext}", suite.generated_code)
+        manifest = output_dir / ".generated.json"
+        written: dict[str, str] = {}
+        try:
+            for path, content in files.items():
+                _atomic_write_text(path, content)
+                name = str(path.relative_to(output_dir))
+                written[name] = hashlib.sha256(content.encode()).hexdigest()
+        finally:
+            # Record even partial writes for retries before retiring any prior files.
+            if complete or written:
+                _atomic_write_text(manifest, json.dumps(previous | written, indent=2))
 
-        if complete:
-            _remove_stale_outputs(output_dir, written)
-    finally:
-        os.close(fd)
+        if complete and previous.keys() - written.keys():
+            for path, digest in tracked.values():
+                if _matches_output(path, digest):
+                    path.unlink(missing_ok=True)
+            _atomic_write_text(manifest, json.dumps(written, indent=2))
 
 
 # ── Main Pipeline ──────────────────────────────────────────────────
+
+
+def _analysis_complete(analysis: CodebaseAnalysis) -> bool:
+    """The analyzer represents a Python parse failure as an empty source file."""
+    if analysis.language != "python":
+        return True
+    for source in analysis.source_files:
+        if source.functions or source.classes or source.imports:
+            continue
+        path = Path(analysis.root_path) / source.path
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(text, filename=str(path))
+        except (OSError, SyntaxError) as exc:
+            logger.warning("Incomplete analysis of %s, keeping prior outputs: %s", path, exc)
+            return False
+        # A repair during indexing can make the file parseable again, but its
+        # functions were still absent when the analyzer built coverage.
+        if any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) for node in ast.walk(tree)
+        ):
+            logger.warning("Source changed during analysis of %s, keeping prior outputs", path)
+            return False
+    return True
 
 
 async def run_test_gen(
@@ -406,6 +527,9 @@ async def run_test_gen(
     """
     project_path = Path(project_path).resolve()
     output_dir = project_path / ".pact" / "test-gen"
+    run_id = uuid4().hex
+    with _output_lock(output_dir):
+        _atomic_write_text(output_dir / ".run-id", run_id)
 
     # Phases 1-5: Mechanical analysis
     logger.info("Analyzing codebase at %s...", project_path)
@@ -431,8 +555,10 @@ async def run_test_gen(
 
     if dry_run:
         # Write analysis and plan only
-        _write_output(output_dir, analysis, plan, analysis.security, {}, {})
+        _write_output(output_dir, analysis, plan, analysis.security, {}, {}, run_id=run_id)
         return result
+
+    analysis_complete = _analysis_complete(analysis)
 
     # Phases 7-8: LLM-powered contract + test generation
     budget_tracker = BudgetTracker(per_project_cap=budget)
@@ -482,6 +608,10 @@ async def run_test_gen(
             suite = await generate_tests_for_contract(
                 agent, contract, source_code, module_name, language,
             )
+            if not suite.generated_code.strip():
+                logger.warning("No executable tests generated for %s", module_name)
+                del contracts[module_name]
+                continue
             test_suites[module_name] = suite
             result.tests_generated += 1
 
@@ -492,7 +622,8 @@ async def run_test_gen(
     # Phases 9-10: Write output
     _write_output(
         output_dir, analysis, plan, analysis.security, contracts, test_suites,
-        complete=modules.keys() == contracts.keys() == test_suites.keys(),
+        run_id=run_id,
+        complete=analysis_complete and modules.keys() == contracts.keys() == test_suites.keys(),
     )
 
     return result

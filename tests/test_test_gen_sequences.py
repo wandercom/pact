@@ -196,8 +196,9 @@ def test_split_with_matching_play_name_empties_plan(project):
 def test_split_with_uncovered_start_replaces_whole_import(project):
     _whole(project)
     _layout(project, "start")
-    _generate(project, {"new.start": {"cue"}})
-    _check_original(project)
+    for _ in range(2):
+        _generate(project, {"new.start": {"cue"}})
+        _check_original(project)
 
 
 @pytest.fixture
@@ -224,6 +225,165 @@ def test_dry_run_preserves_bell_until_full_generation(project, bell_outputs):
     _generate(project, {})
     for path in unrelated:
         assert path.read_bytes() == b"Handwritten notes\r\n"
+
+
+def test_cleanup_preserves_handwritten_files_with_generated_names(project, bell_outputs):
+    contract, suite, code = _outputs(project, "manual")
+    handwritten = {
+        contract: b'{"name": "notes"}\n',
+        suite: b'{"tests": []}\n',
+        code: b"def test_manual(): assert True\n",
+        code.with_suffix(".ts"): b"// Handwritten test\n",
+    }
+    for path, content in handwritten.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    (project / "bell.py").unlink()
+    result = asyncio.run(run_test_gen(project))
+    assert _plan(project) == {}
+    assert result.contracts_generated == result.tests_generated == 0
+    assert not any(path.exists() for path in bell_outputs)
+    _check_unchanged(handwritten)
+
+
+def test_cleanup_checks_each_file_even_in_a_generated_directory(project, bell_outputs):
+    contract, suite, code = _outputs(project, "bell")
+    handwritten = b"def test_handwritten(): assert True\n"
+    code.write_bytes(handwritten)
+    (project / "bell.py").unlink()
+    asyncio.run(run_test_gen(project))
+    assert not contract.exists()
+    assert not suite.exists()
+    assert code.read_bytes() == handwritten
+
+
+def test_cleanup_recognizes_legacy_outputs_after_a_dry_run(project, bell_outputs):
+    # Recreate the old writer's plan and three artifacts, without any new metadata.
+    legacy = project / "legacy"
+    for path in [project / OUTPUT / "plan.json", *bell_outputs]:
+        destination = legacy / path.relative_to(project)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(path.read_bytes())
+
+    # A regular Pact contract can also live in this audit directory.
+    contract, _, code = _outputs(legacy, "manual")
+    manual = ComponentContract(component_id="manual", name="Manual", description="Notes")
+    contract.parent.mkdir()
+    contract.write_text(manual.model_dump_json(indent=2))
+    code.parent.mkdir()
+    code.write_text("def test_manual(): assert True\n")
+    before = {path: path.read_bytes() for path in (contract, code)}
+
+    asyncio.run(run_test_gen(legacy, dry_run=True))
+    assert _plan(legacy) == {}
+    asyncio.run(run_test_gen(legacy))
+    assert not any(path.exists() for path in _outputs(legacy, "bell"))
+    _check_unchanged(before)
+
+
+def test_current_module_does_not_overwrite_a_handwritten_test(project):
+    (project / "bell.py").write_text("def ring(): return 1\n")
+    _, _, code = _outputs(project, "bell")
+    code.parent.mkdir(parents=True)
+    handwritten = b"def test_handwritten(): assert True\n"
+    code.write_bytes(handwritten)
+    with pytest.raises(FileExistsError, match="contract_test.py"):
+        asyncio.run(run_test_gen(project))
+    assert code.read_bytes() == handwritten
+
+
+def test_handwritten_edit_during_publication_survives_cleanup(project, bell_outputs):
+    (project / "bell.py").unlink()
+    contract, suite, code = _outputs(project, "bell")
+    handwritten = b"def test_edited(): assert True\n"
+
+    def edit_during_report(report):
+        code.write_bytes(handwritten)
+        return "# Audit\n"
+
+    with patch("pact.test_gen.render_security_audit", edit_during_report):
+        asyncio.run(run_test_gen(project))
+    assert not contract.exists()
+    assert not suite.exists()
+    assert code.read_bytes() == handwritten
+
+
+def test_retry_after_partial_write_removes_only_generated_files(project, bell_outputs):
+    (project / "bell.py").rename(project / "chime.py")
+    contract, suite, _ = _outputs(project, "chime")
+    replace = Path.replace
+
+    def interrupt(path, target):
+        if target == suite:
+            raise OSError("interrupted write")
+        return replace(path, target)
+
+    with patch.object(Path, "replace", interrupt):
+        with pytest.raises(OSError, match="interrupted write"):
+            asyncio.run(run_test_gen(project))
+    _check_unchanged(bell_outputs)
+    assert contract.is_file()
+    (project / "chime.py").unlink()
+    _generate(project, {})
+
+
+def test_syntax_error_preserves_outputs_until_valid_empty_module(project, bell_outputs):
+    source = project / "bell.py"
+    source.write_text("def ring(\n")
+    result = asyncio.run(run_test_gen(project))
+    assert result.contracts_generated == result.tests_generated == 0
+    _check_unchanged(bell_outputs)
+
+    source.write_text("SILENT = True\n")
+    _generate(project, {})
+
+
+def test_source_repaired_during_indexing_preserves_outputs(project, bell_outputs):
+    source = project / "bell.py"
+    source.write_text("def ring(\n")
+
+    def finish_edit(*args, **kwargs):
+        source.write_text("def ring(): return 2\n")
+        return ToolIndex()
+
+    with patch("pact.tool_index.build_tool_index", finish_edit):
+        asyncio.run(run_test_gen(project))
+    _check_unchanged(bell_outputs)
+    _generate(project, {"bell": {"ring"}})
+
+
+@pytest.mark.parametrize("code", ["", "  \n"])
+def test_missing_generated_code_preserves_previous_outputs(project, bell_outputs, code):
+    (project / "bell.py").write_text("def chime(): return 2\n")
+    suite = ContractTestSuite(component_id="bell", contract_version=1, generated_code=code)
+    with patch("pact.test_gen.generate_tests_for_contract", return_value=suite):
+        result = asyncio.run(run_test_gen(project))
+    assert result.tests_generated == 0
+    _check_unchanged(bell_outputs)
+    _generate(project, {"bell": {"chime"}})
+
+
+def test_slower_generation_cannot_publish_over_newer_run(project):
+    (project / "bell.py").write_text("def ring(): return 1\n")
+    saved = {}
+
+    async def author_with_overlap(agent, contract, language="python"):
+        if contract.name == "bell":
+            (project / "bell.py").rename(project / "chime.py")
+            newer = await run_test_gen(project)
+            _check_saved(project, newer, {"chime": {"ring"}})
+            for path in (project / OUTPUT).rglob("*"):
+                if path.is_file():
+                    saved[path] = path.read_bytes()
+        return await _author_tests(agent, contract, language)
+
+    with patch("pact.agents.test_author.author_tests", author_with_overlap):
+        with pytest.raises(RuntimeError, match="superseded"):
+            asyncio.run(run_test_gen(project))
+    assert saved
+    _check_unchanged(saved)
+    assert not any(path.exists() for path in _outputs(project, "bell"))
 
 
 @pytest.mark.parametrize("phase", ["reverse_engineer_contract", "generate_tests_for_contract"])
