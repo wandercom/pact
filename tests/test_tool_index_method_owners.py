@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 
 from pact.schemas_testgen import ToolIndex, TreeSitterSymbol
-from pact.tool_index import _walk_tree_sitter, render_tool_index_context
+from pact.tool_index import _walk_tree_sitter, render_tool_index_context, run_tree_sitter
 
 
 class _Node:
@@ -13,7 +15,7 @@ class _Node:
 
     def __init__(self, kind, *children, text="", line=1):
         self.type = kind
-        self.text = text.encode("utf-8")
+        self.text = text if isinstance(text, bytes) else text.encode("utf-8")
         self.children = list(children)
         self.parent = None
         self.start_point = children[0].start_point if children else (line - 1, 0)
@@ -72,6 +74,20 @@ def _method(name, line):
 def _symbols(path, root):
     symbols: list[TreeSitterSymbol] = []
     _walk_tree_sitter(root, path, symbols)
+    return symbols
+
+
+def _parse_python(tmp_path, source, expected_bytes, module):
+    (tmp_path / "grid.py").write_bytes(source)
+    with (
+        patch("pact.tool_index._HAS_TREE_SITTER", True),
+        patch("pact.tool_index._get_tree_sitter_language", return_value=object()),
+        patch("pact.tool_index.Parser", create=True) as parser,
+    ):
+        parser.return_value.parse.return_value.root_node = module
+        symbols = run_tree_sitter(tmp_path)
+
+    parser.return_value.parse.assert_called_once_with(expected_bytes)
     return symbols
 
 
@@ -209,6 +225,79 @@ def test_distinct_python_bindings_keep_their_owner(class_name, declared, defined
     symbols = _symbols("shelf.py", _Node("module", shelf))
 
     assert _function_owners(symbols) == [(defined, class_name, "class")]
+
+
+@pytest.mark.parametrize("header, owner, rendered", [
+    (b"# coding: utf-8", ("ij", "", ""), "- ij [grid.py:L4-5]"),
+    (b"# coding: gbk", ("ij", "Grid", "class"), "- ij (in Grid) [grid.py:L4-5]"),
+    ("# coding=GBK  示例".encode("gbk"), ("ij", "Grid", "class"), "- ij (in Grid) [grid.py:L4-5]"),
+])
+def test_python_global_uses_source_encoding(header, owner, rendered):
+    # The same bytes spell ĳ (normalized to ij) in UTF-8 and 某 in GBK.
+    source = header + b"\nclass Grid:\n    global \xc4\xb3\n    def ij(self):\n        return 7\n"
+    identifier = _Node("identifier", text=source.splitlines()[2].split()[1], line=3)
+    grid = _python_class(
+        "Grid", 2,
+        _Node("global_statement", identifier),
+        _function("ij", 4, _Node("return_statement", text="return 7", line=5)),
+    )
+    module = _Node("module", _Node("comment", text=header), grid, text=source)
+
+    symbols = _symbols("grid.py", module)
+    text = render_tool_index_context(ToolIndex(tree_sitter_symbols=symbols))
+
+    assert _function_owners(symbols) == [owner]
+    assert [line for line in text.splitlines() if line.startswith("- ij ")] == [rendered]
+
+
+@pytest.mark.parametrize("codec", ["unknown-codec", "hex", "UTF16", "utf-16-be", "punycode"])
+def test_unusable_python_encoding_keeps_readable_names(codec):
+    source = f"# coding: {codec}\nclass Grid:\n    global other\n    def ij():\n        pass\n"
+    grid = _python_class("Grid", 2, _declaration("global", 3, "other"), _function("ij", 4))
+
+    symbols = _symbols("grid.py", _Node("module", grid, text=source))
+
+    assert _function_owners(symbols) == [("ij", "Grid", "class")]
+
+
+def test_python_parser_receives_utf8_without_changing_line_breaks(tmp_path):
+    source = (
+        "#!/usr/bin/python\r\n"
+        "# -*- coding: Cp936 -*-\r\n"
+        "class 某:\r\n"
+        "    global Ｋ\r\n"
+        "    def K():\r\n"
+        "        pass\r\n"
+        "    def 某():\r\n"
+        "        pass\r\n"
+    )
+    grid = _python_class(
+        "某", 3,
+        _declaration("global", 4, "Ｋ"),
+        _function("K", 5),
+        _function("某", 7),
+    )
+    module = _Node("module", grid, text=source)
+
+    symbols = _parse_python(tmp_path, source.encode("cp936"), source.encode("utf-8"), module)
+
+    assert _function_owners(symbols) == [("K", "", ""), ("某", "某", "class")]
+    assert [(s.start_line, s.end_line) for s in symbols] == [(3, 8), (5, 6), (7, 8)]
+
+
+def test_escaped_newlines_do_not_shift_method_spans(tmp_path):
+    # Decoding adds a newline before the method and removes one after it.
+    source = (
+        b"# coding: unicode_escape\n# \\n\n"
+        b"class Grid:\n    def ij():\n        pass\n"
+        b"# \\\n# end\n"
+    )
+    module = _Node("module", _python_class("Grid", 3, _function("ij", 4)), text=source)
+
+    symbols = _parse_python(tmp_path, source, source, module)
+
+    assert _function_owners(symbols) == [("ij", "Grid", "class")]
+    assert [(s.start_line, s.end_line) for s in symbols] == [(3, 5), (4, 5)]
 
 
 def test_ordinary_method_in_exception_handler_belongs_to_class():

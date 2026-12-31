@@ -12,12 +12,15 @@ kindex:      Persistent knowledge graph. Pulls existing project context.
 
 from __future__ import annotations
 
+import codecs
+import io
 import json
 import logging
 import os
 import shutil
 import subprocess
 import tempfile
+import tokenize
 import unicodedata
 from pathlib import Path
 
@@ -394,6 +397,47 @@ _CLASS_DEF_TYPES = {
 _IMPL_TYPES = {"impl_item"}
 
 
+def _python_source_encoding(source: bytes) -> str:
+    """Read the ASCII cookie even if its surrounding comment isn't UTF-8."""
+    try:
+        with io.TextIOWrapper(io.BytesIO(source), encoding="utf-8", errors="replace") as lines:
+            encoding, _ = tokenize.detect_encoding(lambda: lines.readline().encode("utf-8"))
+        # A Python source codec must preserve the ASCII comment syntax.
+        if b"#\n".decode(encoding) == "#\n":
+            return encoding
+    except (SyntaxError, LookupError, UnicodeError):
+        pass
+    return "utf-8"
+
+
+def _python_tree_source(source: bytes) -> tuple[bytes, str]:
+    """Give tree-sitter UTF-8 and tell the walker how to read the resulting nodes."""
+    encoding = _python_source_encoding(source)
+    if encoding in ("utf-8", "utf-8-sig"):
+        return source, "utf-8"
+    try:
+        decoder = codecs.getincrementaldecoder(encoding)()
+        converted = bytearray()
+        lines = io.BytesIO(source)
+        for line in lines:
+            text = decoder.decode(line, final=lines.tell() == len(source))
+            # Escape codecs can insert or consume newlines and shift definition spans.
+            if text.count("\n") != line.count(b"\n"):
+                return source, encoding
+            converted.extend(text.encode("utf-8"))
+    except (LookupError, UnicodeError):
+        # Incomplete files can still have individually decodable identifiers.
+        return source, encoding
+    return bytes(converted), "utf-8"
+
+
+def _identifier_text(node, encoding: str) -> str:
+    try:
+        return node.text.decode(encoding)
+    except (LookupError, UnicodeError):
+        return node.text.decode("utf-8", errors="replace")
+
+
 def _python_binding_name(name: str, class_name: str) -> str:
     """Normalize and mangle Python identifiers without changing symbol spelling."""
     name = unicodedata.normalize("NFKC", name)
@@ -403,7 +447,7 @@ def _python_binding_name(name: str, class_name: str) -> str:
     return f"_{prefix}{name}" if prefix else name
 
 
-def _python_external_names(class_node, class_name: str) -> set[str]:
+def _python_external_names(class_node, class_name: str, encoding: str) -> set[str]:
     """Collect global and nonlocal names across branches in this class scope."""
     names: set[str] = set()
     pending = list(class_node.children)
@@ -412,7 +456,7 @@ def _python_external_names(class_node, class_name: str) -> set[str]:
         if node.type in ("global_statement", "nonlocal_statement"):
             for child in node.children:
                 if child.type == "identifier" and child.text:
-                    name = child.text.decode("utf-8", errors="replace")
+                    name = _identifier_text(child, encoding)
                     names.add(_python_binding_name(name, class_name))
         elif node.type not in _FUNC_DEF_TYPES and node.type not in _CLASS_DEF_TYPES:
             pending.extend(node.children)
@@ -435,13 +479,18 @@ def _js_method_owner(node) -> str:
 def _walk_tree_sitter(
     node, rel_path: str, symbols: list[TreeSitterSymbol],
     python_scope: tuple[str, set[str]] | None = None,
+    encoding: str | None = None,
 ) -> None:
     """Recursively walk a tree-sitter AST and extract definitions."""
+    if encoding is None:
+        # A caller with an existing Python tree may have parsed the original bytes.
+        encoding = _python_source_encoding(node.text or b"") if node.type == "module" else "utf-8"
+
     if node.type in _FUNC_DEF_TYPES:
         name = ""
         for child in node.children:
             if child.type == "identifier":
-                name = child.text.decode("utf-8", errors="replace")
+                name = _identifier_text(child, encoding)
                 break
             # TypeScript/JS: property_identifier for methods
             if child.type == "property_identifier":
@@ -497,11 +546,11 @@ def _walk_tree_sitter(
         name = ""
         for child in node.children:
             if child.type in ("identifier", "type_identifier"):
-                name = child.text.decode("utf-8", errors="replace")
+                name = _identifier_text(child, encoding)
                 break
 
         if node.type == "class_definition":
-            python_scope = (name, _python_external_names(node, name))
+            python_scope = (name, _python_external_names(node, name, encoding))
 
         if name:
             symbols.append(TreeSitterSymbol(
@@ -530,7 +579,7 @@ def _walk_tree_sitter(
 
     # Recurse into children
     for child in node.children:
-        _walk_tree_sitter(child, rel_path, symbols, python_scope)
+        _walk_tree_sitter(child, rel_path, symbols, python_scope, encoding)
 
 
 def run_tree_sitter(root: Path, language: str = "python") -> list[TreeSitterSymbol]:
@@ -573,6 +622,10 @@ def run_tree_sitter(root: Path, language: str = "python") -> list[TreeSitterSymb
             except OSError:
                 continue
 
+            encoding = "utf-8"
+            if language == "python":
+                source, encoding = _python_tree_source(source)
+
             try:
                 tree = parser.parse(source)
             except Exception:
@@ -583,7 +636,7 @@ def run_tree_sitter(root: Path, language: str = "python") -> list[TreeSitterSymb
             except ValueError:
                 rel_path = str(fpath)
 
-            _walk_tree_sitter(tree.root_node, rel_path, symbols)
+            _walk_tree_sitter(tree.root_node, rel_path, symbols, encoding=encoding)
 
     logger.info("tree-sitter: %d symbols from %s", len(symbols), root)
     return symbols
