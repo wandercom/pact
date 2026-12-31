@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from pact.schemas_testgen import ToolIndex, TreeSitterSymbol
+from pact.schemas_testgen import CtagsSymbol, ToolIndex, TreeSitterSymbol
 from pact.tool_index import _walk_tree_sitter, render_tool_index_context
 
 
@@ -142,8 +142,65 @@ def test_abstract_class_and_named_class_expressions_own_methods(kind, identifier
 
     flash, = [s for s in symbols if s.name == "flash"]
     assert (flash.parent, flash.parent_kind) == ("Beacon", "class")
-    text = render_tool_index_context(ToolIndex(tree_sitter_symbols=symbols))
+    index = ToolIndex(tree_sitter_symbols=symbols)
+    text = render_tool_index_context(index)
     assert f"- flash (in Beacon) [{path}:L2]" in text.splitlines()
+    limited = render_tool_index_context(index, max_symbols=1)
+    assert f"- flash (in Beacon) [{path}:L2]" in limited.splitlines()
+
+
+@pytest.mark.parametrize("flag_path", [None, "flag.ts", "port.ts"])
+def test_typescript_interface_keeps_ctags_with_an_abstract_class(flag_path):
+    port = _Node(
+        "interface_declaration",
+        _Node("type_identifier", text=b"Port"),
+        _Node("interface_body", _Node("method_signature", text=b"open(): void")),
+        text=b"interface Port { open(): void; }",
+    )
+    tags = [
+        CtagsSymbol(name="Port", file_path="port.ts", line_number=1, kind="interface"),
+    ]
+    symbols = _symbols(port, "port.ts")
+    if flag_path:
+        flag = _Node(
+            "abstract_class_declaration",
+            _Node("abstract", text=b"abstract"),
+            _Node("class", text=b"class"),
+            _Node("type_identifier", text=b"Flag"),
+            _Node("class_body", text=b"{}"),
+            text=b"abstract class Flag {}",
+        )
+        tags.append(CtagsSymbol(
+            name="Flag", file_path=flag_path, line_number=1, kind="class",
+        ))
+        symbols.extend(_symbols(flag, flag_path))
+
+    index = ToolIndex(symbols=tags, tree_sitter_symbols=symbols)
+    text = render_tool_index_context(index, file_path="port.ts")
+
+    if flag_path == "port.ts":
+        assert "- Flag [port.ts:1]" in text.splitlines()
+        assert "- Port [port.ts:1]" in text.splitlines()
+    else:
+        assert text == "## Symbol Index (ctags)\n\n### interfaces\n- Port [port.ts:1]"
+    assert "- Port [port.ts:1]" in render_tool_index_context(index).splitlines()
+
+
+def test_file_scope_prefers_tree_sitter_only_for_matching_files():
+    root = _script_class(b"Lantern", b"dim", "type_identifier")
+    tags = [
+        CtagsSymbol(name="Lantern", file_path="lantern.ts", kind="class"),
+        CtagsSymbol(name="Port", file_path="port.ts", line_number=1, kind="interface"),
+    ]
+    index = ToolIndex(symbols=tags, tree_sitter_symbols=_symbols(root, "lantern.ts"))
+
+    lantern = render_tool_index_context(index, file_path="lantern.ts")
+    port = render_tool_index_context(index, file_path="port.ts", max_symbols=1)
+
+    assert "- Lantern [lantern.ts:L1-3]" in lantern.splitlines()
+    assert "- dim (in Lantern) [lantern.ts:L2]" in lantern.splitlines()
+    assert "ctags" not in lantern
+    assert port == "## Symbol Index (ctags)\n\n### interfaces\n- Port [port.ts:1]"
 
 
 @pytest.mark.parametrize("decorator", [None, b"@cache"])

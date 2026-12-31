@@ -386,10 +386,12 @@ _FUNC_DEF_TYPES = {
     "function_item",  # Rust
 }
 _CLASS_DEF_TYPES = {
-    "class_definition", "class_declaration", "abstract_class_declaration",
-    "class",  # JavaScript/TypeScript class expressions
+    "class_definition", "class_declaration",
     "struct_item", "enum_item", "trait_item",  # Rust
 }
+# JS/TS class expressions and abstract classes can own methods without
+# adding standalone symbols that displace existing definitions.
+_CLASS_OWNER_TYPES = _CLASS_DEF_TYPES | {"class", "abstract_class_declaration"}
 # Rust impl blocks — extract as scope containers
 _IMPL_TYPES = {"impl_item"}
 
@@ -417,7 +419,7 @@ def _walk_tree_sitter(node, rel_path: str, symbols: list[TreeSitterSymbol]) -> N
                 p = p.parent
             if p and p.type in ("block", "declaration_list", "class_body"):
                 p = p.parent
-            if p and p.type in _CLASS_DEF_TYPES:
+            if p and p.type in _CLASS_OWNER_TYPES:
                 for child in p.children:
                     if child.type in ("identifier", "type_identifier"):
                         parent_name = child.text.decode("utf-8", errors="replace")
@@ -723,31 +725,29 @@ def render_tool_index_context(
 
     sections: list[str] = []
 
-    # tree-sitter symbols (preferred — richer data)
-    if tool_index.tree_sitter_symbols:
-        ts_syms = tool_index.tree_sitter_symbols
-        if file_path:
-            ts_syms = tool_index.tree_sitter_for_file(file_path)
+    # Prefer tree-sitter only when it has symbols in the requested scope.
+    ts_syms = tool_index.tree_sitter_symbols
+    if file_path:
+        ts_syms = tool_index.tree_sitter_for_file(file_path)
 
-        if ts_syms:
-            lines = ["## Codebase Structure (tree-sitter)"]
-            by_kind: dict[str, list[TreeSitterSymbol]] = {}
-            for s in ts_syms[:max_symbols]:
-                by_kind.setdefault(s.kind, []).append(s)
+    if ts_syms:
+        lines = ["## Codebase Structure (tree-sitter)"]
+        by_kind: dict[str, list[TreeSitterSymbol]] = {}
+        for s in ts_syms[:max_symbols]:
+            by_kind.setdefault(s.kind, []).append(s)
 
-            for kind, syms in sorted(by_kind.items()):
-                label = kind.replace("_", " ") if kind else "other"
-                lines.append(f"\n### {label}")
-                for s in syms:
-                    parent_info = f" (in {s.parent})" if s.parent else ""
-                    span = f"L{s.start_line}-{s.end_line}" if s.end_line > s.start_line else f"L{s.start_line}"
-                    lines.append(f"- {s.name}{parent_info} [{s.file_path}:{span}]")
+        for kind, syms in sorted(by_kind.items()):
+            label = kind.replace("_", " ") if kind else "other"
+            lines.append(f"\n### {label}")
+            for s in syms:
+                parent_info = f" (in {s.parent})" if s.parent else ""
+                span = f"L{s.start_line}-{s.end_line}" if s.end_line > s.start_line else f"L{s.start_line}"
+                lines.append(f"- {s.name}{parent_info} [{s.file_path}:{span}]")
 
-            if len(tool_index.tree_sitter_symbols) > max_symbols and not file_path:
-                lines.append(f"\n... and {len(tool_index.tree_sitter_symbols) - max_symbols} more")
-            sections.append("\n".join(lines))
+        if len(tool_index.tree_sitter_symbols) > max_symbols and not file_path:
+            lines.append(f"\n... and {len(tool_index.tree_sitter_symbols) - max_symbols} more")
+        sections.append("\n".join(lines))
 
-    # ctags symbols (fallback if no tree-sitter, or supplemental)
     elif tool_index.symbols:
         symbols = tool_index.symbols
         if file_path:
