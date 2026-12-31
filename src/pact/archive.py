@@ -19,14 +19,18 @@ suffixes handle collisions.
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import fcntl
 import os
 import re
 import stat
+import sys
 from contextlib import ExitStack, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import TypedDict
+from uuid import uuid4
 
 
 def slugify(text: str, max_length: int = 40) -> str:
@@ -127,23 +131,63 @@ def _ensure_parent(parent: Path) -> None:
             continue
 
 
-def _unique_dir(parent: Path, slug: str, *, parent_fd: int | None = None) -> Path:
-    """Reserve a fresh subdirectory: parent/slug, parent/slug-2, ..."""
+def _unique_dir(parent: Path, slug: str) -> Path:
+    """Skip occupied names cheaply. Only the exclusive rename claims one."""
     suffix = 1
     while True:
         candidate = parent / (slug if suffix == 1 else f"{slug}-{suffix}")
         try:
-            if parent_fd is None:
-                candidate.mkdir()
-            else:
-                os.mkdir(candidate.name, dir_fd=parent_fd)
-            return candidate
-        except FileExistsError:
-            suffix += 1
+            candidate.lstat()
         except FileNotFoundError:
-            if parent_fd is not None:
-                raise  # The caller must reopen the parent.
-            _ensure_parent(parent)
+            return candidate
+        suffix += 1
+
+
+def _rename_exclusive(parent_fd: int, source: str, dest: str) -> None:
+    """Publish a directory without replacing even an empty reservation."""
+    # Python's os.rename can replace an empty directory on POSIX.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin" and hasattr(libc, "renameatx_np"):
+        rename, flag = libc.renameatx_np, 0x04  # RENAME_EXCL
+    elif hasattr(libc, "renameat2"):
+        rename, flag = libc.renameat2, 0x01  # RENAME_NOREPLACE
+    else:
+        raise OSError(errno.ENOTSUP, "Archiving requires exclusive directory rename", dest)
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    if rename(parent_fd, os.fsencode(source), parent_fd, os.fsencode(dest), flag):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), dest)
+
+
+def _rollback(parent_fd: int, name: str, identity: os.stat_result) -> None:
+    """Remove only our empty directory, preserving the original exception."""
+    with suppress(OSError):
+        # The caller closes parent_fd on leaving the failed attempt.
+        fcntl.flock(parent_fd, fcntl.LOCK_EX)
+        if os.path.samestat(identity, os.lstat(name, dir_fd=parent_fd)):
+            os.rmdir(name, dir_fd=parent_fd)
+
+
+def _claim_dir(name: str, *, dir_fd: int, stack: ExitStack) -> int:
+    """Pin our directory before exposing it under a reusable session name."""
+    pending = f".pending-{uuid4().hex}"
+    os.mkdir(pending, dir_fd=dir_fd)
+    identity = os.lstat(pending, dir_fd=dir_fd)
+    try:
+        fd = os.open(pending, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        stack.callback(os.close, fd)
+        # Serialize publication with the identity check and rmdir in rollback.
+        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        try:
+            if not os.path.samestat(identity, os.fstat(fd)):
+                raise FileNotFoundError(pending)
+            _rename_exclusive(dir_fd, pending, name)
+        finally:
+            fcntl.flock(dir_fd, fcntl.LOCK_UN)
+        return fd
+    except BaseException:
+        _rollback(dir_fd, pending, identity)
+        raise
 
 
 def archive_artifacts(
@@ -191,46 +235,17 @@ def archive_artifacts(
     while True:
         _ensure_parent(archive_base)
         with ExitStack() as stack:
-            # Pin the parent before mkdir. A replacement tree at the same
+            # Pin the parent before claiming. A replacement tree at the same
             # path must never redirect our claim, moves, or rollback.
             try:
                 parent_fd = os.open(archive_base, os.O_RDONLY | os.O_DIRECTORY)
                 stack.callback(os.close, parent_fd)
-                # Signal an in-flight mkdir until its directory is pinned.
-                # Shared locks let writers race for the same name.
-                fcntl.flock(parent_fd, fcntl.LOCK_SH)
-                subdir = _unique_dir(archive_base, slug, parent_fd=parent_fd)
-            except FileNotFoundError:
-                continue
-            try:
-                fd = os.open(
-                    subdir.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                    dir_fd=parent_fd,
-                )
-                stack.callback(os.close, fd)
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                # Once pinned without a competing claim, later mkdir calls
-                # cannot change which inode we would roll back.
-                try:
-                    fcntl.flock(parent_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    contested = False
-                except BlockingIOError:
-                    contested = True
-                finally:
-                    fcntl.flock(parent_fd, fcntl.LOCK_UN)
-            except (FileNotFoundError, NotADirectoryError):
+                subdir = _unique_dir(archive_base, slug)
+                fd = _claim_dir(subdir.name, dir_fd=parent_fd, stack=stack)
+            except (FileNotFoundError, FileExistsError):
                 continue
 
-            def rollback() -> None:
-                # A concurrent mkdir may have recycled our name before open.
-                # Never remove a pending claim or mask the original failure.
-                with suppress(OSError):
-                    if contested:
-                        fcntl.flock(parent_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    current = os.lstat(subdir.name, dir_fd=parent_fd)
-                    if os.path.samestat(os.fstat(fd), current):
-                        os.rmdir(subdir.name, dir_fd=parent_fd)
-
+            identity = os.fstat(fd)
             # clear_state holds this same lock while removing the archive.
             if archive_base.parts[-2:] == (".pact", "archive"):
                 from pact.project import ProjectManager
@@ -240,14 +255,20 @@ def archive_artifacts(
                     pact_fd = os.open(archive_base.parent, os.O_RDONLY | os.O_DIRECTORY)
                     stack.callback(os.close, pact_fd)
                     stack.enter_context(project._file_lock("state", dir_fd=pact_fd))
+                except FileNotFoundError:
+                    # Cleanup or concurrent lock creation raced the open.
+                    _rollback(parent_fd, subdir.name, identity)
+                    continue
                 except OSError:
-                    rollback()
+                    _rollback(parent_fd, subdir.name, identity)
                     raise
 
             try:
-                if os.listdir(fd) or not os.path.samestat(os.fstat(fd), subdir.lstat()):
+                if not os.path.samestat(identity, subdir.lstat()) or os.listdir(fd):
+                    _rollback(parent_fd, subdir.name, identity)
                     continue
             except (FileNotFoundError, NotADirectoryError):
+                _rollback(parent_fd, subdir.name, identity)
                 continue
 
             archived: list[tuple[Path, Path]] = []
@@ -256,7 +277,7 @@ def archive_artifacts(
                     os.rename(path, path.name, dst_dir_fd=fd)
                 except OSError:
                     if not archived:
-                        rollback()
+                        _rollback(parent_fd, subdir.name, identity)
                     raise
                 archived.append((path, subdir / path.name))
 
