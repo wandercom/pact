@@ -423,6 +423,7 @@ def _issue_plan(tree_path: Path, team_id: str) -> tuple[Path, dict]:
     nodes = tree["nodes"]
     root = tree["root_id"]
     listed_by = {}
+    empty_id_children = set()
     connected = deque([root])
     visited = set()
     while connected:
@@ -431,12 +432,14 @@ def _issue_plan(tree_path: Path, team_id: str) -> tuple[Path, dict]:
             continue
         visited.add(node_id)
         node = nodes.get(node_id, {})
+        if node_id == "":
+            empty_id_children = set(node.get("children", []))
         for child in node.get("children", []):
             listed_by.setdefault(child, node_id)
             connected.append(child)
         # Required ancestors may themselves list children outside the root walk.
         parent = node.get("parent_id")
-        if node_id != root and parent in nodes:
+        if node_id != root and parent and parent in nodes:
             connected.append(parent)
 
     plan = {}
@@ -452,7 +455,9 @@ def _issue_plan(tree_path: Path, team_id: str) -> tuple[Path, dict]:
         parent = None
         if key != root:
             parent = node.get("parent_id")
-            if parent is None or (parent == "" and "" not in nodes):
+            # save_tree writes "" for an omitted parent. Only treat it as an
+            # ID when a reachable node with that ID actually lists this child.
+            if parent is None or (parent == "" and key not in empty_id_children):
                 parent = listed_by.get(key)
             if parent is None:
                 plan[key] = None
@@ -461,11 +466,14 @@ def _issue_plan(tree_path: Path, team_id: str) -> tuple[Path, dict]:
         plan[key] = (parent, f"[CF] {node.get('name', key)}", node.get("description", ""))
         queue.extend(node.get("children", []))
 
-    project = tree_path.resolve().parent
+    # A linked tree or decomposition directory can be shared by projects.
+    # Resolve the owning project only after removing the tree layout.
+    project = tree_path.parent
     if project.name == "decomposition":
         project = project.parent
     if project.name == ".pact":
         project = project.parent
+    project = project.resolve()
     task_path = project / "task.md"
     task = task_path.read_text() if task_path.exists() else ""
     # Only task and effective issue content participate, never progress or results.

@@ -475,6 +475,28 @@ def test_task_change_with_identical_tree(tmp_path, tracker):
     assert len(tracker.requests) == len(tracker.issues) == 2
 
 
+@pytest.mark.parametrize("link", ["tree", "directory"])
+def test_linked_tree_keeps_project_identity(tmp_path, tracker, link):
+    shared = save(tmp_path / "shared", node("r"))
+    ids = []
+    for name in ("first", "second"):
+        project = ProjectManager(tmp_path / name)
+        project.project_dir.mkdir()
+        if link == "tree":
+            project.tree_path.parent.mkdir()
+            project.tree_path.symlink_to(shared.tree_path)
+        else:
+            project.tree_path.parent.symlink_to(shared.tree_path.parent)
+        for task in ("Parse dates", "Export reports"):
+            project.task_path.write_text(task)
+            mapping = asyncio.run(deliver(bus(project)))
+            ids.append(mapping["r"])
+            assert sync(project) == mapping
+            complete(bus(project), ["r"])
+    assert len(set(ids)) == len(tracker.requests) == 4
+    assert tracker.attempts == [(key, "Done") for key in ids]
+
+
 def test_progress_preserves_identity(tmp_path, tracker):
     root = node("r")
     project = save(tmp_path, root)
@@ -533,6 +555,57 @@ def test_reserved_absence_after_failed_lookup(tmp_path, tracker):
     mapping = sync(project)
     check_mapping(tracker, mapping, nodes)
     assert [req["id"] for req in tracker.child_requests] == [mapping["c"]] * 2
+
+
+@pytest.mark.parametrize("leaf_id", ["", "s"], ids=["empty", "ordinary"])
+def test_saved_default_parents(tmp_path, tracker, leaf_id):
+    root = node("r", [leaf_id, "c"])
+    leaf = DecompositionNode(component_id=leaf_id, name="Leaf", description="Leaf")
+    child = DecompositionNode(component_id="c", name="C", description="Child")
+    project = save(tmp_path, root, leaf, child)
+    mapping = sync(project)
+    assert set(mapping) == {"r", leaf_id, "c"}
+    assert tracker.issues[mapping["r"]]["parent"] is None
+    for key in (leaf_id, "c"):
+        assert tracker.issues[mapping[key]]["parent"] == {"id": mapping["r"]}
+    assert sync(project) == mapping
+    assert tracker.order == ["[CF] R", "[CF] Leaf", "[CF] C"]
+    complete(bus(project), [leaf_id, "c"])
+    assert tracker.attempts == [(mapping[key], "Done") for key in (leaf_id, "c")]
+
+
+@pytest.mark.parametrize("root_id", ["r", ""])
+def test_nested_default_parents(tmp_path, tracker, root_id):
+    middle = "" if root_id else "p"
+    nodes = [node(root_id, [middle]), node(middle, "c"), node("c")]
+    project = ProjectManager(tmp_path)
+    project.save_tree(DecompositionTree(
+        root_id=root_id, nodes={item.component_id: item for item in nodes},
+    ))
+    mapping = sync(project)
+    assert set(mapping) == {root_id, middle, "c"}
+    assert tracker.issues[mapping[middle]]["parent"] == {"id": mapping[root_id]}
+    assert tracker.issues[mapping["c"]]["parent"] == {"id": mapping[middle]}
+    assert sync(project) == mapping
+    assert len(tracker.requests) == 3
+
+
+def test_disconnected_empty_id_is_not_a_default_parent(tmp_path, tracker):
+    project = save(
+        tmp_path, node("r", "a"), node("a", "b"), node("b", "p"),
+        node("p", "c"), node("", "c"), node("c"),
+    )
+    mapping = sync(project)
+    assert set(mapping) == set("rabpc")
+    assert tracker.issues[mapping["c"]]["parent"] == {"id": mapping["p"]}
+
+
+def test_empty_parent_also_lists_child(tmp_path, tracker):
+    project = save(tmp_path, node("r", ["c", ""]), node("", "c", "r"), node("c", parent=""))
+    mapping = sync(project)
+    assert set(mapping) == {"r", "", "c"}
+    assert tracker.issues[mapping[""]]["parent"] == {"id": mapping["r"]}
+    assert tracker.issues[mapping["c"]]["parent"] == {"id": mapping[""]}
 
 
 @pytest.mark.parametrize("disconnected", [False, True])
