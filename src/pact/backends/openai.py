@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from copy import deepcopy
 from typing import TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -82,19 +83,16 @@ class OpenAIBackend:
 
         # Check if schema is compatible with strict mode
         use_strict = _is_strict_compatible(tool_schema)
-        if use_strict:
-            _prepare_strict_schema(tool_schema)
-
-        # For non-strict schemas (free-form dicts), use json_object mode
-        # instead of tool_choice since GPT-4o ignores non-strict tool schemas
-        if use_strict:
-            return await self._assess_tool_choice(
-                schema, tool_name, tool_schema, prompt, system, max_tokens,
-            )
-        else:
+        if not use_strict:
             return await self._assess_json_mode(
                 schema, tool_name, tool_schema, prompt, system, max_tokens,
             )
+
+        strict_schema = deepcopy(tool_schema)
+        _prepare_strict_schema(strict_schema)
+        return await self._assess_tool_choice(
+            schema, tool_name, strict_schema, prompt, system, max_tokens, tool_schema,
+        )
 
     async def _assess_tool_choice(
         self,
@@ -104,6 +102,7 @@ class OpenAIBackend:
         prompt: str,
         system: str,
         max_tokens: int,
+        original: dict,
     ) -> tuple[T, int, int]:
         """Structured output via tool_choice with strict mode."""
         for attempt in range(3):
@@ -151,9 +150,11 @@ class OpenAIBackend:
             tool_call = message.tool_calls[0]
             try:
                 raw = json.loads(tool_call.function.arguments)
-                # Strip null values so Pydantic uses defaults (strict mode
-                # makes fields nullable for OpenAI but Pydantic expects str)
-                _strip_nulls(raw)
+                for path in _default_paths(raw, original, original) or ():
+                    parent = raw
+                    for key in path[:-1]:
+                        parent = parent[key]
+                    del parent[path[-1]]
                 parsed = schema.model_validate(raw)
                 return parsed, in_tok, out_tok
             except (json.JSONDecodeError, ValidationError) as e:
@@ -238,81 +239,168 @@ def _strip_nulls(data: dict) -> None:
             _strip_nulls(v)
 
 
-def _is_strict_compatible(schema: dict) -> bool:
-    """Check if a JSON schema is compatible with OpenAI strict mode.
+def _resolve(root: dict, ref: str) -> dict:
+    """Resolve a local JSON pointer against the document, not the current object."""
+    node = root
+    for part in ref.split("/")[1:]:
+        node = node[part.replace("~1", "/").replace("~0", "~")]
+    return node
 
-    Strict mode can't handle free-form objects (additionalProperties with
-    a type schema, e.g., dict[str, str]). Detect these and fall back.
-    """
-    if isinstance(schema, dict):
-        # Free-form dict: additionalProperties is a type schema, not just true/false
-        ap = schema.get("additionalProperties")
-        if isinstance(ap, dict):
+
+def _schema_nodes(root: dict):
+    """Visit schema positions only, once even for recursive model references."""
+    pending = [root]
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if "$ref" in node:
+            pending.append(_resolve(root, node["$ref"]))
+        for key in ("properties", "$defs", "definitions"):
+            pending.extend(node.get(key, {}).values())
+        for key in ("anyOf", "oneOf", "allOf", "prefixItems"):
+            pending.extend(node.get(key, []))
+        pending.append(node.get("items"))
+        yield node
+
+
+def _is_strict_compatible(schema: dict) -> bool:
+    """Pydantic models declare properties, while mappings allow arbitrary keys."""
+    for node in _schema_nodes(schema):
+        if node.get("additionalProperties", False) is not False or node.get("patternProperties"):
             return False
-        for value in schema.values():
-            if isinstance(value, dict):
-                if not _is_strict_compatible(value):
-                    return False
-            elif isinstance(value, list):
-                for item in value:
-                    if isinstance(item, dict) and not _is_strict_compatible(item):
-                        return False
+        if (node.get("type") == "object" and "properties" not in node
+                and "additionalProperties" not in node):
+            return False
     return True
 
 
 def _prepare_strict_schema(schema: dict) -> None:
-    """Recursively prepare a JSON schema for OpenAI strict mode.
+    """Close objects and encode omitted fields as nullable required properties."""
+    for node in _schema_nodes(schema):
+        if node.get("type") != "object" and "properties" not in node:
+            continue
+        properties = node.get("properties", {})
+        required = node.get("required", properties)
+        for name, prop in properties.items():
+            # Default factories omit the default keyword from Pydantic's schema.
+            if isinstance(prop, dict) and ("default" in prop or name not in required):
+                _make_nullable(prop, schema)
+        node["additionalProperties"] = False
+        node["required"] = list(properties)
 
-    Strict mode requires:
-    - additionalProperties: false on all objects
-    - ALL properties listed in 'required' (not just non-default ones)
-    - Optional fields use anyOf with null type instead of being absent from required
+
+def _accepts_null(node: dict | bool, root: dict) -> bool:
+    """Only untyped assertions and applicators can constrain a null instance."""
+    if isinstance(node, bool):
+        return node
+    types = node.get("type", "null")
+    if "null" not in (types if isinstance(types, list) else [types]):
+        return False
+    if node.get("const") is not None or None not in node.get("enum", [None]):
+        return False
+    if "$ref" in node and not _accepts_null(_resolve(root, node["$ref"]), root):
+        return False
+    if "not" in node and _accepts_null(node["not"], root):
+        return False
+    if "if" in node:
+        branch = "then" if _accepts_null(node["if"], root) else "else"
+        if not _accepts_null(node.get(branch, True), root):
+            return False
+    if "anyOf" in node and not any(_accepts_null(v, root) for v in node["anyOf"]):
+        return False
+    if "oneOf" in node and sum(_accepts_null(v, root) for v in node["oneOf"]) != 1:
+        return False
+    return all(_accepts_null(v, root) for v in node.get("allOf", []))
+
+
+def _make_nullable(prop: dict, root: dict) -> None:
+    """Keep all sibling constraints together on the non-null branch."""
+    if _accepts_null(prop, root):
+        # Overlapping anyOf branches can already match null more than once.
+        matches = [
+            i for i, variant in enumerate(prop.get("anyOf", []))
+            if _accepts_null(variant, root)
+        ]
+        for index in matches[1:]:
+            variant = prop["anyOf"][index]
+            prop["anyOf"][index] = {"allOf": [variant, {"not": {"type": "null"}}]}
+        return
+    if "anyOf" in prop and set(prop) <= {"anyOf", "default", "title", "description"}:
+        prop["anyOf"].append({"type": "null"})
+        return
+    original = prop.copy()
+    original.pop("default", None)
+    prop.clear()
+    prop["anyOf"] = [original, {"type": "null"}]
+
+
+def _default_paths(value: object, node: dict | bool, root: dict) -> set[tuple] | None:
+    """Find nulls to omit before validation, or None for an incompatible variant.
+
+    Inspect the untouched response. Only omit a path if every plausible union
+    variant agrees it has a default. Leave final validation to Pydantic.
     """
-    if schema.get("type") == "object" and "properties" in schema:
-        schema["additionalProperties"] = False
-        # Strict mode: ALL properties must be in required
-        schema["required"] = list(schema["properties"].keys())
+    if isinstance(node, bool):
+        return set() if node else None
+    paths: set[tuple] = set()
+    if "const" in node and value != node["const"]:
+        return None
+    if "enum" in node and value not in node["enum"]:
+        return None
+    if "type" in node:
+        types = node["type"]
+        kinds = types if isinstance(types, list) else [types]
+        kind = {
+            dict: "object", list: "array", str: "string", bool: "boolean",
+            int: "integer", float: "number", type(None): "null",
+        }[type(value)]
+        if kind not in kinds and not (kind == "integer" and "number" in kinds):
+            return None
 
-        # Convert optional fields (those with defaults) to accept null
-        for prop_name, prop_schema in schema["properties"].items():
-            if isinstance(prop_schema, dict) and "default" in prop_schema:
-                _make_nullable(prop_schema)
+    constraints = list(node.get("allOf", []))
+    if "$ref" in node:
+        constraints.append(_resolve(root, node["$ref"]))
+    for constraint in constraints:
+        found = _default_paths(value, constraint, root)
+        if found is None:
+            return None
+        paths.update(found)
+    for key in ("anyOf", "oneOf"):
+        if key in node:
+            matches = [_default_paths(value, variant, root) for variant in node[key]]
+            candidates = [match for match in matches if match is not None]
+            if not candidates:
+                return None
+            paths.update(set.intersection(*candidates))
 
-    # Handle $defs
-    for defn in schema.get("$defs", {}).values():
-        _prepare_strict_schema(defn)
-
-    # Recurse into properties
-    for prop in schema.get("properties", {}).values():
-        if isinstance(prop, dict):
-            _prepare_strict_schema(prop)
-            # Handle array items
-            if "items" in prop and isinstance(prop["items"], dict):
-                _prepare_strict_schema(prop["items"])
-            # Handle anyOf/oneOf variants
-            for variant_key in ("anyOf", "oneOf"):
-                for variant in prop.get(variant_key, []):
-                    if isinstance(variant, dict):
-                        _prepare_strict_schema(variant)
-
-
-def _make_nullable(prop: dict) -> None:
-    """Make a property schema accept null values for strict mode compatibility."""
-    if "anyOf" in prop:
-        # Already has anyOf — add null type if not present
-        null_types = [v for v in prop["anyOf"] if v == {"type": "null"}]
-        if not null_types:
-            prop["anyOf"].append({"type": "null"})
-    elif "type" in prop:
-        current_type = prop["type"]
-        if isinstance(current_type, list):
-            if "null" not in current_type:
-                current_type.append("null")
-        elif current_type != "null":
-            # Convert type to anyOf with null
-            prop_copy = {k: v for k, v in prop.items() if k != "default"}
-            prop.clear()
-            prop["anyOf"] = [prop_copy, {"type": "null"}]
-            # Restore default
-            if "default" in prop_copy:
-                prop["default"] = prop_copy.pop("default")
+    if isinstance(value, dict) and "properties" in node:
+        properties = node["properties"]
+        required = node.get("required", properties)
+        if node.get("additionalProperties") is False and value.keys() - properties.keys():
+            return None
+        if not all(name in value for name in required):
+            return None
+        for name, child in properties.items():
+            if name not in value:
+                continue
+            if value[name] is None and isinstance(child, dict) and (
+                "default" in child or name not in required
+            ):
+                paths.add((name,))
+                continue
+            found = _default_paths(value[name], child, root)
+            if found is None:
+                return None
+            paths.update((name, *path) for path in found)
+    elif isinstance(value, list):
+        prefix = node.get("prefixItems", [])
+        for index, item in enumerate(value):
+            child = prefix[index] if index < len(prefix) else node.get("items", {})
+            found = _default_paths(item, child, root)
+            if found is None:
+                return None
+            paths.update((index, *path) for path in found)
+    return paths
