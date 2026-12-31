@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pact.events import EventBus
+from pact.lifecycle import resume_run
 from pact.project import ProjectManager
 from pact.scheduler import Scheduler
 from pact.schemas import RunState
@@ -110,6 +111,7 @@ class Daemon:
         self.phase_timeout = phase_timeout  # hard wall-clock cap (0=disabled)
         self.stall_timeout = stall_timeout  # max idle seconds within a phase
         self._shutdown_requested = False
+        self._shutdown_path = self.project._pact_dir / "shutdown"
         self.event_bus = event_bus
         self.poll_integrations = poll_integrations
         self.poll_interval = poll_interval
@@ -139,7 +141,6 @@ class Daemon:
         the FIFO reader. `pact stop` creates the sentinel; the dispatch loop
         checks for it between phases.
         """
-        self._shutdown_path = self.project._pact_dir / "shutdown"
         # Clean up any stale sentinel from a previous run
         if self._shutdown_path.exists():
             self._shutdown_path.unlink()
@@ -162,19 +163,19 @@ class Daemon:
     async def _dispatch_loop(self) -> RunState:
         """Core loop: fire phases immediately, block on FIFO when paused."""
         while True:
-            state = self.project.load_state()
+            # A wake-up is a hint. Only dispatch a committed checkpoint, and
+            # release the lock before waiting on either the FIFO or an agent.
+            with self.project.locked_state() as state:
+                if self._check_shutdown():
+                    logger.info("Shutdown requested — exiting cleanly between phases")
+                    state.pause("Shutdown requested")
+                    self.project.save_state(state)
+                    self.project.append_audit("daemon_shutdown", "Clean shutdown between phases")
+                    return state
 
-            # Check for shutdown between phases
-            if self._check_shutdown():
-                logger.info("Shutdown requested — exiting cleanly between phases")
-                state.pause("Shutdown requested")
-                self.project.save_state(state)
-                self.project.append_audit("daemon_shutdown", "Clean shutdown between phases")
-                return state
-
-            if state.status in ("completed", "failed", "budget_exceeded"):
-                logger.info("Run terminal: %s", state.status)
-                return state
+                if state.status in ("completed", "failed", "budget_exceeded"):
+                    logger.info("Run terminal: %s", state.status)
+                    return state
 
             if state.status == "paused":
                 logger.info("Paused: %s — waiting for signal on FIFO", state.pause_reason)
@@ -186,9 +187,11 @@ class Daemon:
                         "Timed out after %ds waiting for input. Exiting.",
                         self.max_idle,
                     )
-                    state.pause_reason += " [DAEMON TIMED OUT — manual resume required]"
-                    self.project.save_state(state)
-                    return state
+                    with self.project.locked_state() as latest:
+                        if latest == state:
+                            latest.pause_reason += " [DAEMON TIMED OUT — manual resume required]"
+                            self.project.save_state(latest)
+                        return latest
 
                 logger.info("Received signal: %s", signal_msg.strip())
                 self.activity.record_activity("fifo_signal")
@@ -197,8 +200,9 @@ class Daemon:
 
                 if directive.type == "shutdown":
                     logger.info("Shutdown signal received — exiting cleanly")
-                    state.pause_reason = "Shutdown requested"
-                    self.project.save_state(state)
+                    state = self.project.update_state(
+                        lambda latest: latest.pause("Shutdown requested"),
+                    )
                     self.project.append_audit("daemon_shutdown", "Clean shutdown via FIFO signal")
                     return state
 
@@ -229,11 +233,18 @@ class Daemon:
                         else:
                             logger.info("Remedy '%s' — no change needed", remedy_kind)
 
-                # Unpause
-                state.status = "active"
-                state.pause_reason = ""
-                self.project.save_state(state)
-                self.project.append_audit("daemon_resume", f"Signal: {directive.type}")
+                # "resumed" acknowledges an already committed CLI/MCP activation.
+                # Never apply the old pause or its phase to a newer checkpoint.
+                if directive.type != "resumed":
+                    try:
+                        resume_run(
+                            self.project, directive.payload.get("from_phase"), notify=False,
+                        )
+                    except (ValueError, OSError) as exc:
+                        latest = self.project.load_state()
+                        if latest.status != "active":
+                            logger.warning("Cannot resume: %s", exc)
+                            return latest
                 continue
 
             # Fire next phase immediately — no sleep
@@ -258,9 +269,14 @@ class Daemon:
                 logger.error(
                     "Phase %s timed out after %ds", state.phase, self.phase_timeout,
                 )
-                state.fail(f"Phase {state.phase} timed out after {self.phase_timeout}s")
-                self.project.save_state(state)
-                return state
+                with self.project.locked_state() as latest:
+                    if (
+                        latest.id == state.id and latest.phase == state.phase
+                        and latest.status == "active"
+                    ):
+                        latest.fail(f"Phase {state.phase} timed out after {self.phase_timeout}s")
+                        self.project.save_state(latest)
+                    return latest
 
             logger.info(
                 "Phase complete: %s -> %s (%s)",

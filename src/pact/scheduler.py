@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pact.health import HealthMetrics
-    from pact.schemas import ContractTestSuite
+    from pact.schemas import ComponentContract, ContractTestSuite
 
 from pact.agents.base import AgentBase
 from pact.budget import BudgetExceeded, BudgetTracker
@@ -285,7 +285,7 @@ class Scheduler:
         event_bus: EventBus | None = None,
         workers_override: int | str | None = None,
     ) -> None:
-        self.project = project
+        self.project = project.with_audit_config(project_config)
         self.global_config = global_config
         self.project_config = project_config
         self.budget = budget
@@ -297,6 +297,7 @@ class Scheduler:
             or global_config.check_interval
         )
         self._standards_brief: str = ""
+        self.last_build_result: TestResults | None = None
         # CLI-level worker override; None defers entirely to config.
         # Accepts the same vocabulary as `pact adopt --workers`:
         # "off" or 1 → sequential; integer N → N workers; "auto" →
@@ -351,11 +352,14 @@ class Scheduler:
 
     async def run_once(self) -> RunState:
         """Run a single burst of work. Returns updated state."""
-        state = self.project.load_state()
+        with self.project.locked_state() as state:
+            if state.status in ("completed", "failed", "budget_exceeded"):
+                return state
+            # Interview approval and the plan-only handoff can revisit these phases.
+            if state.status == "paused" and state.phase not in ("interview", "decompose"):
+                return state
 
-        if state.status in ("completed", "failed", "budget_exceeded"):
-            return state
-
+        phase = state.phase
         try:
             state = await self._do_burst(state)
         except BudgetExceeded:
@@ -366,6 +370,10 @@ class Scheduler:
         except Exception as e:
             state.fail(f"Unexpected error: {e}")
             logger.exception("Scheduler error for %s", state.id)
+
+        if phase in GENERATION_PHASES and state.status in ("failed", "budget_exceeded"):
+            # A sibling can fail before _do_burst reaches the normal task sync.
+            state.component_tasks = self.project.load_state().component_tasks
 
         # Sync budget tracker totals to persistent state
         in_tok, out_tok = self.budget.project_tokens
@@ -808,11 +816,13 @@ class Scheduler:
         This keeps the summary-level component_tasks in sync so that
         format_run_summary() reports accurate counts.
         """
-        if not state.component_tasks:
-            return
         tree = self.project.load_tree()
         if not tree:
             return
+        known = {task.component_id for task in state.component_tasks}
+        for cid, node in tree.nodes.items():
+            if cid not in known and node.implementation_status in ("tested", "failed"):
+                state.component_tasks.append(ComponentTask(component_id=cid))
         for task in state.component_tasks:
             node = tree.nodes.get(task.component_id)
             if node:
@@ -1048,7 +1058,7 @@ class Scheduler:
         learnings: str = "",
     ) -> RunState:
         """Implement all leaf components."""
-        tree = self.project.load_tree()
+        tree = self.project.checkpoint_tree()
         if not tree:
             state.fail("No decomposition tree found")
             return state
@@ -1064,9 +1074,16 @@ class Scheduler:
 
         # Count implementable leaves so the "auto" worker policy has a real
         # input. target_components, when set, narrows the leaf set.
-        leaf_ids = [n.component_id for n in tree.leaves()]
-        if target_components:
-            leaf_ids = [cid for cid in leaf_ids if cid in target_components]
+        leaf_ids = [
+            node.component_id for node in tree.leaves()
+            if node.implementation_status != "tested"
+            and (not target_components or node.component_id in target_components)
+        ]
+        if not leaf_ids:
+            # Verify the saved claims before advancing without creating an agent.
+            self.project.reusable_components(tree)
+            advance_phase(state)
+            return state
         pcfg = self._resolved_pcfg(implementable=len(leaf_ids))
 
         # Detect if code_author backend supports iterative implementation
@@ -1224,7 +1241,7 @@ class Scheduler:
         learnings: str = "",
     ) -> RunState:
         """Integrate all non-leaf components."""
-        tree = self.project.load_tree()
+        tree = self.project.checkpoint_tree()
         if not tree:
             state.fail("No decomposition tree found")
             return state
@@ -1234,10 +1251,13 @@ class Scheduler:
             external_context = self._standards_brief + "\n\n" + external_context if external_context else self._standards_brief
 
         # Check if there are any non-leaf components
-        non_leaves = [n for n in tree.nodes.values() if n.children]
+        non_leaves = [
+            node for node in tree.nodes.values()
+            if node.children and node.implementation_status != "tested"
+        ]
         if not non_leaves:
-            # No integration needed — single component or all leaves
-            advance_phase(state)  # -> polish
+            self.project.reusable_components(tree)
+            advance_phase(state)
             return state
 
         pcfg = self._resolved_pcfg(implementable=len(non_leaves))
@@ -1778,11 +1798,12 @@ class Scheduler:
         Archives any existing implementation as informational context,
         then implements the component against its contract.
         """
+        self.last_build_result = None
         state = self.project.load_state()
         # Snapshot tokens before build for delta measurement
         pre_in, pre_out = self.budget.project_tokens
 
-        tree = self.project.load_tree()
+        tree = self.project.checkpoint_tree()
         if not tree:
             state.fail("No decomposition tree found")
             self.project.save_state(state)
@@ -1807,88 +1828,30 @@ class Scheduler:
             self.project.save_state(state)
             return state
 
-        # Archive current implementation as context for new agent
-        archive_id = self.project.archive_current_impl(
-            component_id, reason="Rebuilt via cf build",
-        )
-        if archive_id:
-            self.project.append_audit(
-                "archive",
-                f"Archived {component_id} as {archive_id} for rebuild",
-            )
-            logger.info("Archived existing impl as %s", archive_id)
-
-        max_attempts = (
-            self.project_config.max_implementation_attempts
-            or self.global_config.max_implementation_attempts
-        )
-
         contract = contracts[component_id]
-        dep_contracts = {
-            dep_id: contracts[dep_id]
-            for dep_id in contract.dependencies
-            if dep_id in contracts
-        }
+        suite = test_suites[component_id]
+        try:
+            self.project.check_component_inputs(component_id, contract, suite)
+        except ValueError as exc:
+            state.fail(str(exc))
+            self.project.save_state(state)
+            return state
 
-        # Detect backend for routing
-        code_author_backend = resolve_backend(
-            "code_author", self.project_config, self.global_config,
-        )
-        code_author_model = resolve_model(
-            "code_author", self.project_config, self.global_config,
-        )
-
-        if is_iterative_backend(code_author_backend) and not competitive:
-            # Iterative path: Claude Code writes, tests, fixes in a loop
-            logger.info(
-                "Building %s iteratively via coding shell (%s)",
-                component_id, code_author_model,
-            )
-            test_results = await implement_component_iterative(
-                project=self.project,
-                component_id=component_id,
-                contract=contract,
-                test_suite=test_suites[component_id],
-                budget=self.budget,
-                model=code_author_model,
-                dependency_contracts=dep_contracts or None,
-                sops=sops,
-                backend_name=code_author_backend,
-            )
-        elif competitive:
-            from pact.implementer import implement_component_competitive
-            agent_factory = self._make_agent_factory("code_author")
-            test_results = await implement_component_competitive(
-                agent_factory,
-                self.project, component_id, contract,
-                test_suites[component_id],
-                dependency_contracts=dep_contracts or None,
-                max_attempts=max_attempts,
-                num_agents=num_agents,
-                sops=sops,
-                max_plan_revisions=self.global_config.max_plan_revisions,
-            )
-        else:
-            from pact.implementer import implement_component
-            agent = self._make_agent("code_author")
-            try:
-                test_results = await implement_component(
-                    agent, self.project, component_id, contract,
-                    test_suites[component_id],
-                    dependency_contracts=dep_contracts or None,
-                    max_attempts=max_attempts,
-                    sops=sops,
-                    max_plan_revisions=self.global_config.max_plan_revisions,
+        with self.project.rebuilding(node) as archive_id:
+            if archive_id:
+                self.project.append_audit(
+                    "archive",
+                    f"Archived {component_id} as {archive_id} for rebuild",
                 )
-            finally:
-                await agent.close()
-
-        # Update tree status
-        node.implementation_status = (
-            "tested" if test_results.all_passed else "failed"
-        )
-        node.test_results = test_results
-        self.project.save_tree(tree)
+                logger.info("Archived existing impl as %s", archive_id)
+            test_results = await self._build_replacement(
+                component_id, contracts, suite, sops, competitive, num_agents,
+            )
+            # Leave the recovery marker in place on an unsuccessful attempt
+            # to replace a passing component. Exiting the guard restores it.
+            if test_results.all_passed or not archive_id or node.implementation_status != "tested":
+                self.project.checkpoint_component(tree, contract, test_results, rebuild=True)
+        self.last_build_result = test_results
 
         # Update task list statuses
         try:
@@ -1942,9 +1905,87 @@ class Scheduler:
         state.total_tokens = in_tok + out_tok
         state.total_cost_usd = self.budget.project_spend
 
-        state.last_check_in = datetime.now().isoformat()
-        self.project.save_state(state)
-        return state
+        def record_build(latest: RunState) -> None:
+            # A caller may have resumed since the replacement was published.
+            if latest.id != state.id:
+                raise ValueError("Run changed while rebuilding component")
+            latest.last_check_in = datetime.now().isoformat()
+            latest.total_tokens = state.total_tokens
+            latest.total_cost_usd = state.total_cost_usd
+            latest.health_snapshot = state.health_snapshot
+
+        return self.project.update_state(record_build)
+
+    async def _build_replacement(
+        self, component_id: str, contracts: dict[str, ComponentContract],
+        suite: ContractTestSuite, sops: str, competitive: bool, num_agents: int,
+    ) -> TestResults:
+        max_attempts = (
+            self.project_config.max_implementation_attempts
+            or self.global_config.max_implementation_attempts
+        )
+
+        contract = contracts[component_id]
+        dep_contracts = {
+            dep_id: contracts[dep_id]
+            for dep_id in contract.dependencies
+            if dep_id in contracts
+        }
+
+        # Detect backend for routing
+        code_author_backend = resolve_backend(
+            "code_author", self.project_config, self.global_config,
+        )
+        code_author_model = resolve_model(
+            "code_author", self.project_config, self.global_config,
+        )
+
+        if is_iterative_backend(code_author_backend) and not competitive:
+            # Iterative path: Claude Code writes, tests, fixes in a loop
+            logger.info(
+                "Building %s iteratively via coding shell (%s)",
+                component_id, code_author_model,
+            )
+            test_results = await implement_component_iterative(
+                project=self.project,
+                component_id=component_id,
+                contract=contract,
+                test_suite=suite,
+                budget=self.budget,
+                model=code_author_model,
+                dependency_contracts=dep_contracts or None,
+                sops=sops,
+                backend_name=code_author_backend,
+            )
+        elif competitive:
+            from pact.implementer import implement_component_competitive
+            agent_factory = self._make_agent_factory("code_author")
+            test_results = await implement_component_competitive(
+                agent_factory,
+                self.project, component_id, contract,
+                suite,
+                dependency_contracts=dep_contracts or None,
+                max_attempts=max_attempts,
+                num_agents=num_agents,
+                sops=sops,
+                max_plan_revisions=self.global_config.max_plan_revisions,
+            )
+        else:
+            from pact.implementer import implement_component
+            agent = self._make_agent("code_author")
+            try:
+                test_results = await implement_component(
+                    agent, self.project, component_id, contract,
+                    suite,
+                    dependency_contracts=dep_contracts or None,
+                    max_attempts=max_attempts,
+                    sops=sops,
+                    max_plan_revisions=self.global_config.max_plan_revisions,
+                )
+            finally:
+                await agent.close()
+
+        return test_results
 
     async def _check_register_drift(
         self, state: RunState, metrics: "HealthMetrics",

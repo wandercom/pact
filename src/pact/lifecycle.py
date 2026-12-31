@@ -16,13 +16,18 @@ Phase transitions:
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from pathlib import Path
+from typing import get_args
 from uuid import uuid4
 
-from pact.schemas import RunState
+from pact.project import ProjectManager
+from pact.schemas import ComponentTask, DecompositionTree, RunState, TestResults
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +109,10 @@ def format_run_summary(state: RunState) -> str:
     return "\n".join(lines)
 
 
+class RunNotResumable(ValueError):
+    """The run is already active or has finished."""
+
+
 @dataclass
 class ResumeStrategy:
     """Computed strategy for resuming a failed/paused run."""
@@ -111,57 +120,125 @@ class ResumeStrategy:
     completed_components: list[str] = field(default_factory=list)  # Components with passing tests on disk
     resume_phase: str = ""  # Phase to resume from
     cleared_fields: list[str] = field(default_factory=list)  # State fields that will be reset
+    original_reason: str = ""
+    repaired_tree: DecompositionTree | None = None
+    daemon_signaled: bool = False
 
 
-def compute_resume_strategy(state: RunState, project_dir: str = "") -> ResumeStrategy:
-    """Analyze failed state and determine safe resume point.
-
-    Rules:
-    - If state.status not in ("failed", "paused", "budget_exceeded") -> raise ValueError
-    - resume_phase should be state.phase (resume from where it failed)
-    - But if phase is "diagnose", resume_phase should be "implement"
-    - completed_components: look at state.component_tasks for status=="completed"
-    - cleared_fields always includes "pause_reason"
-    """
+def compute_resume_strategy(
+    state: RunState, project_dir: str | Path | ProjectManager = "",
+    *, from_phase: str | None = None,
+) -> ResumeStrategy:
+    """Plan a resume. Only a project-backed strategy can authorize activation."""
+    phases = get_args(RunState.model_fields["phase"].annotation)
+    if from_phase not in (None, "") and from_phase not in phases:
+        raise ValueError(f"Unknown resume phase: {from_phase!r}")
     if state.status == "active":
-        raise ValueError("Run is already active")
+        raise RunNotResumable("Run is already active")
     if state.status == "completed":
-        raise ValueError("Run is already completed")
+        raise RunNotResumable("Run already completed")
 
-    # Determine resume phase
-    resume_phase = state.phase
-    if resume_phase == "diagnose":
-        resume_phase = "implement"
-
-    # Identify completed components
-    completed_components = [
-        t.component_id for t in state.component_tasks
-        if t.status == "completed"
-    ]
-
-    # Find last checkpoint (last completed component, or empty)
-    last_checkpoint = completed_components[-1] if completed_components else ""
+    phase = from_phase or ("implement" if state.phase == "diagnose" else state.phase)
+    completed = dict.fromkeys(
+        task.component_id for task in state.component_tasks if task.status == "completed"
+    )
+    repaired = None
+    if project_dir:
+        project = (
+            project_dir if isinstance(project_dir, ProjectManager)
+            else ProjectManager(project_dir).with_audit_config()
+        )
+        tree = project.checkpoint_tree()
+        verified, changed = project.reconcile_progress(tree, state.component_tasks)
+        completed.update(dict.fromkeys(verified))
+        if changed:
+            repaired = tree
 
     return ResumeStrategy(
-        last_checkpoint=last_checkpoint,
-        completed_components=completed_components,
-        resume_phase=resume_phase,
+        last_checkpoint=next(reversed(completed), ""),
+        completed_components=list(completed),
+        resume_phase=phase,
         cleared_fields=["pause_reason"],
+        original_reason=state.pause_reason,
+        repaired_tree=repaired,
     )
 
 
 def execute_resume(state: RunState, strategy: ResumeStrategy) -> RunState:
-    """Apply resume strategy.
-
-    - Set state.status = "active"
-    - Set state.pause_reason = ""
-    - Set state.phase = strategy.resume_phase
-    - Return the modified state
-    """
+    """Apply a validated strategy, retaining attempts and other task history."""
+    completed = set(strategy.completed_components)
+    known = set()
+    for task in state.component_tasks:
+        known.add(task.component_id)
+        if task.component_id in completed:
+            task.status = "completed"
+    for cid in strategy.completed_components:
+        if cid not in known:
+            state.component_tasks.append(ComponentTask(component_id=cid, status="completed"))
     state.status = "active"
     state.pause_reason = ""
     state.phase = strategy.resume_phase
     return state
+
+
+def resume_run(
+    project: ProjectManager, from_phase: str | None = None, *, notify: bool = True,
+) -> ResumeStrategy:
+    """Validate and commit exactly one activation from the latest checkpoint."""
+    project = project.with_audit_config()
+    with project.locked_state() as state:
+        strategy = compute_resume_strategy(state, project, from_phase=from_phase)
+        detail = f"Resuming from {state.status}: {state.pause_reason}"
+        execute_resume(state, strategy)
+        project.commit_resume(state, detail, strategy.repaired_tree)
+
+    if notify:
+        from pact.daemon import send_signal
+        try:
+            strategy.daemon_signaled = send_signal(project.project_dir, "resumed")
+        except OSError as exc:
+            logger.warning("Run resumed, could not signal daemon: %s", exc)
+    return strategy
+
+
+async def run_component_group(
+    component_ids: list[str],
+    run: Callable[[str], Awaitable[tuple[str, TestResults] | None]],
+    parallel: bool, max_concurrent: int,
+) -> dict[str, TestResults]:
+    """Finish checkpointing all running siblings before reporting a batch error."""
+    if not parallel or len(component_ids) < 2:
+        results = [await run(cid) for cid in component_ids]
+        return dict(result for result in results if result is not None)
+
+    if max_concurrent < 1:
+        raise ValueError("max_concurrent must be positive")
+    sem = asyncio.Semaphore(max_concurrent)
+    stopped = False
+
+    async def limited(cid: str) -> tuple[str, TestResults] | None:
+        nonlocal stopped
+        async with sem:
+            if stopped:
+                return None
+            try:
+                return await run(cid)
+            except BaseException:
+                # Drain work already running, but don't start queued agents
+                # after an error (in particular, after budget exhaustion).
+                stopped = True
+                raise
+
+    outcomes = await asyncio.gather(
+        *(limited(cid) for cid in component_ids), return_exceptions=True,
+    )
+    completed = {}
+    for outcome in outcomes:
+        if isinstance(outcome, BaseException):
+            raise outcome
+        if outcome is not None:
+            completed[outcome[0]] = outcome[1]
+    return completed
 
 
 class ErrorClassification(StrEnum):
@@ -183,8 +260,6 @@ def classify_error(error: Exception, context: dict | None = None) -> ErrorClassi
         - If context["component_errors"] shows 3+ components with same error type -> SYSTEMIC
         - Unknown errors default to PERMANENT (fail safe)
     """
-    import asyncio
-
     # Check systemic first (needs context)
     if context and "component_errors" in context:
         comp_errors = context["component_errors"]
@@ -241,8 +316,6 @@ def rebuild_state_from_audit(audit_entries: list[dict], project_dir: str) -> Run
 
     Returns a best-effort reconstructed RunState. If no entries, returns a fresh state.
     """
-    from pact.schemas import ComponentTask
-
     state = create_run(project_dir)
 
     for entry in audit_entries:
