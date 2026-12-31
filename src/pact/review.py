@@ -17,6 +17,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -50,37 +51,6 @@ def _result(
         "stderr": str(stderr) if stderr else "",
         "message": message,
     }
-
-
-def _run(
-    command: list[str],
-    *,
-    cwd: Path,
-    stdout_path: Path,
-    stderr_path: Path,
-    timeout: int,
-) -> subprocess.CompletedProcess[str]:
-    completed = subprocess.run(
-        command,
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=_tool_env(),
-    )
-    stdout_path.write_text(completed.stdout)
-    stderr_path.write_text(completed.stderr)
-    return completed
-
-
-def _failure_message(stderr_path: Path) -> str:
-    """Return a concise subprocess failure message from persisted stderr."""
-    try:
-        lines = [line.strip() for line in stderr_path.read_text().splitlines()]
-    except OSError:
-        return ""
-    lines = [line for line in lines if line]
-    return " ".join(lines[-3:])
 
 
 def _tool_env() -> dict[str, str]:
@@ -122,39 +92,182 @@ def select_advocate_provider(explicit: str = "") -> str:
     return ""
 
 
-def _advocate_report_error(artifact: Path) -> str:
-    """Return an error when Advocate failed internally or found blockers."""
-    if not artifact.exists():
-        return "advocate exited successfully but did not write a JSON report"
-    try:
-        data = json.loads(artifact.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
-        return f"advocate wrote an unreadable JSON report: {exc}"
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return data
+
+
+def _invalid_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON number: {value}")
+
+
+def _advocate_findings(text: str, titles: list[str]) -> str:
+    """Collect titles separately so a process error cannot hide findings."""
+    data = json.loads(
+        text, object_pairs_hook=_unique_object, parse_constant=_invalid_constant,
+    )
     if not isinstance(data, dict):
         return "advocate JSON report must be an object"
-
-    failed_personas = []
-    for report in data.get("persona_reports", []):
-        summary = str(report.get("summary", "")).strip()
-        if report.get("error") or summary.lower().startswith("error:"):
-            failed_personas.append(str(report.get("persona", "unknown")))
-    if failed_personas:
-        return (
-            f"{len(failed_personas)} Advocate persona(s) failed: "
-            + ", ".join(failed_personas)
-        )
+    errors = []
+    personas = data.get("persona_reports", [])
+    if not isinstance(personas, list):
+        errors.append("Invalid Advocate persona_reports list")
+        personas = []
+    if "persona_reports" not in data and "findings" not in data:
+        return "Missing Advocate findings or persona_reports"
 
     blocking = []
-    for report in data.get("persona_reports", []):
-        for finding in report.get("findings", []):
-            severity = str(finding.get("severity", "")).lower()
-            if severity in {"critical", "high"}:
-                blocking.append(str(finding.get("title", "untitled finding")))
+    for report in [data, *personas]:
+        if not isinstance(report, dict):
+            errors.append("Invalid Advocate persona report")
+            continue
+        persona = report.get("persona", "unknown")
+        if not isinstance(persona, str):
+            errors.append("Invalid Advocate persona name")
+            persona = "unknown"
+        persona.encode("utf-8")
+        summary = report.get("summary", "")
+        if not isinstance(summary, str):
+            errors.append("Invalid Advocate summary")
+            summary = ""
+        error = report.get("error")
+        has_error = error is not None and error is not False and error != ""
+        if has_error or summary.strip().lower().partition(":")[0].strip() == "error":
+            errors.append(f"Advocate review failed: {persona}")
+        findings = report.get("findings", [])
+        if not isinstance(findings, list) or (
+            report is not data and "findings" not in report
+        ):
+            errors.append("Invalid or missing Advocate findings list")
+            continue
+        for finding in findings:
+            if not isinstance(finding, dict):
+                errors.append("Invalid Advocate finding")
+                continue
+            title = finding.get("title")
+            severity = finding.get("severity")
+            if not isinstance(title, str) or not title.strip():
+                errors.append("Invalid Advocate finding title")
+                continue
+            title.encode("utf-8")
+            titles.append(title)
+            if not isinstance(severity, str) or not severity.strip():
+                errors.append("Invalid Advocate finding severity")
+            elif severity.strip().lower() in {"critical", "high"}:
+                blocking.append(title)
     if blocking:
         preview = ", ".join(blocking[:3])
         suffix = "..." if len(blocking) > 3 else ""
-        return f"{len(blocking)} blocking Advocate finding(s): {preview}{suffix}"
-    return ""
+        errors.append(
+            f"{len(blocking)} blocking Advocate finding(s): {preview}{suffix}"
+        )
+    return "; ".join(dict.fromkeys(errors))
+
+
+def _save(path: Path, text: str) -> None:
+    if path.write_text(text, encoding="utf-8", newline="") != len(text):
+        raise OSError("incomplete write")
+
+
+def _publish(path: Path, destination: Path, target: Path, text: str) -> None:
+    """Replace only after the entire UTF-8 file has been closed successfully."""
+    if destination == target or (destination.exists() and destination.samefile(target)):
+        raise OSError("refusing to overwrite the review target")
+    _save(path, text)
+    path.replace(destination)
+
+
+def _copy_public(private: Path, name: str, target: Path, text: str) -> None:
+    """Legacy names are best-effort snapshots, never inputs to a review."""
+    try:
+        _publish(private / "copy", private.parent / name, target, text)
+    except OSError:
+        pass
+
+
+def _run(
+    name: str,
+    command: list[str],
+    target: Path,
+    private: Path,
+    timeout: int,
+) -> dict[str, Any]:
+    cwd = target if target.is_dir() else target.parent
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=str(cwd),
+            capture_output=True,
+            timeout=timeout,
+            env=_tool_env(),
+        )
+    except subprocess.TimeoutExpired:
+        return _result(
+            status="failed",
+            command=command,
+            message=f"{name} timed out after {timeout}s",
+        )
+    except (OSError, ValueError) as exc:
+        return _result(
+            status="failed", command=command, message=f"{name} could not start: {exc}",
+        )
+
+    code = completed.returncode
+    stdout = completed.stdout
+    stderr = completed.stderr
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode("utf-8", errors="replace")
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    message = " ".join(lines[-3:]) if code else ""
+    result = _result(status="failed", command=command, returncode=code)
+    if name == "advocate":
+        artifact = private / "a.json"
+        titles: list[str] = []
+        result["finding_titles"] = titles
+        try:
+            text = artifact.read_text(encoding="utf-8")
+            result["artifact"] = str(artifact)
+            _copy_public(private, "advocate.json", target, text)
+            error = _advocate_findings(text, titles)
+        except FileNotFoundError:
+            error = "Missing report: advocate did not write a JSON report"
+        except (OSError, ValueError, RecursionError, OverflowError) as exc:
+            error = f"advocate wrote an unreadable JSON report: {exc}"
+        message = message or error
+        if not code and not error:
+            result["status"] = "passed"
+    else:
+        if not stdout.strip():
+            message = message or "Missing Simulacrum response: empty output"
+        elif not code:
+            result["status"] = "completed"
+
+    for stream, text in (("stdout", stdout), ("stderr", stderr)):
+        response = name == "simulacrum" and stream == "stdout"
+        if response and not text.strip():
+            continue
+        path = private / ("s.md" if response else f"{name[0]}.{stream}")
+        try:
+            _save(path, text)
+        except (OSError, UnicodeError) as exc:
+            if response:
+                result["status"] = "failed"
+                message = (message + " " if message else "") + (
+                    f"Could not save Simulacrum report: {exc}"
+                )
+            continue
+        result[stream] = str(path)
+        if response:
+            result["artifact"] = str(path)
+        public = "simulacrum.md" if response else f"{name}.{stream}.txt"
+        _copy_public(private, public, target, text)
+
+    result["message"] = message or (f"{name} exited with code {code}" if code else "")
+    return result
 
 
 def run_reviews(
@@ -182,7 +295,6 @@ def run_reviews(
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         stamp = f"{stamp}-{uuid4().hex[:8]}"
         review_dir = cwd / ".pact" / "reviews" / stamp
-    review_dir.mkdir(parents=True, exist_ok=True)
 
     report: dict[str, Any] = {
         "schema_version": 1,
@@ -193,6 +305,18 @@ def run_reviews(
         "simulacrum": _result(status="not_requested"),
         "ok": False,
     }
+    try:
+        review_dir.mkdir(parents=True, exist_ok=True)
+        private = Path(tempfile.mkdtemp(prefix="", dir=review_dir))
+    except OSError as exc:
+        message = f"Could not prepare output for review.json: {exc}"
+        report["message"] = message
+        if run_advocate:
+            report["advocate"] = _result(status="failed", message=message)
+        if run_simulacrum:
+            report["simulacrum"] = _result(status="failed", message=message)
+        return report
+
     requested_statuses: list[str] = []
 
     if run_advocate:
@@ -206,9 +330,7 @@ def run_reviews(
                 ),
             )
         else:
-            artifact = review_dir / "advocate.json"
-            stdout = review_dir / "advocate.stdout.txt"
-            stderr = review_dir / "advocate.stderr.txt"
+            artifact = private / "a.json"
             command = [
                 advocate,
                 "review",
@@ -220,49 +342,9 @@ def run_reviews(
             provider = select_advocate_provider(advocate_provider)
             if provider:
                 command.extend(["--provider", provider])
-            try:
-                completed = _run(
-                    command,
-                    cwd=cwd,
-                    stdout_path=stdout,
-                    stderr_path=stderr,
-                    timeout=timeout,
-                )
-                artifact_error = (
-                    _advocate_report_error(artifact)
-                    if completed.returncode == 0 else ""
-                )
-                passed = completed.returncode == 0 and not artifact_error
-                report["advocate"] = _result(
-                    status="passed" if passed else "failed",
-                    command=command,
-                    returncode=completed.returncode,
-                    artifact=artifact,
-                    stdout=stdout,
-                    stderr=stderr,
-                    message=artifact_error or (
-                        _failure_message(stderr)
-                        if completed.returncode != 0 else ""
-                    ),
-                )
-            except subprocess.TimeoutExpired:
-                report["advocate"] = _result(
-                    status="failed",
-                    command=command,
-                    artifact=artifact,
-                    stdout=stdout,
-                    stderr=stderr,
-                    message=f"advocate timed out after {timeout}s",
-                )
-            except OSError as exc:
-                report["advocate"] = _result(
-                    status="failed",
-                    command=command,
-                    artifact=artifact,
-                    stdout=stdout,
-                    stderr=stderr,
-                    message=f"advocate could not start: {exc}",
-                )
+            report["advocate"] = _run(
+                "advocate", command, target_path, private, timeout,
+            )
         requested_statuses.append(report["advocate"]["status"])
 
     if run_simulacrum:
@@ -281,51 +363,23 @@ def run_reviews(
                 ),
             )
         else:
-            artifact = review_dir / "simulacrum.md"
-            stderr = review_dir / "simulacrum.stderr.txt"
-            command = [*simulacrum, "--quiet", claim]
-            try:
-                completed = _run(
-                    command,
-                    cwd=cwd,
-                    stdout_path=artifact,
-                    stderr_path=stderr,
-                    timeout=timeout,
-                )
-                report["simulacrum"] = _result(
-                    status="completed" if completed.returncode == 0 else "failed",
-                    command=command,
-                    returncode=completed.returncode,
-                    artifact=artifact,
-                    stdout=artifact,
-                    stderr=stderr,
-                    message=(
-                        _failure_message(stderr)
-                        if completed.returncode != 0 else ""
-                    ),
-                )
-            except subprocess.TimeoutExpired:
-                report["simulacrum"] = _result(
-                    status="failed",
-                    command=command,
-                    artifact=artifact,
-                    stderr=stderr,
-                    message=f"Simulacrum timed out after {timeout}s",
-                )
-            except OSError as exc:
-                report["simulacrum"] = _result(
-                    status="failed",
-                    command=command,
-                    artifact=artifact,
-                    stderr=stderr,
-                    message=f"Simulacrum could not start: {exc}",
-                )
+            command = [*simulacrum, "--quiet", "--", claim]
+            report["simulacrum"] = _run(
+                "simulacrum", command, target_path, private, timeout,
+            )
         requested_statuses.append(report["simulacrum"]["status"])
 
     report["ok"] = bool(requested_statuses) and all(
         status in {"passed", "completed"} for status in requested_statuses
     )
-    (review_dir / "review.json").write_text(json.dumps(report, indent=2))
+    if not requested_statuses:
+        report["message"] = "No reviewers requested"
+    try:
+        text = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
+        _publish(private / "r", review_dir / "review.json", target_path, text)
+    except (OSError, ValueError) as exc:
+        report["ok"] = False
+        report["message"] = f"Could not publish review.json: {exc}"
     return report
 
 
@@ -340,6 +394,17 @@ def render_review_summary(report: dict[str, Any]) -> str:
         result = report.get(name, {})
         status = result.get("status", "unknown")
         message = result.get("message", "")
-        suffix = f" - {message}" if message else ""
+        code = result.get("returncode")
+        suffix = f" (exit {code})" if code is not None else ""
+        if message:
+            suffix += f" - {message}"
         lines.append(f"  {name.capitalize()}: {status}{suffix}")
-    return "\n".join(lines)
+        for title in result.get("finding_titles", []):
+            lines.append(f"    Finding: {title}")
+        for key in ("artifact", "stdout", "stderr"):
+            if result.get(key):
+                lines.append(f"    {key}: {result[key]}")
+    if report.get("message"):
+        lines.append(f"  {report['message']}")
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    return "\n".join(lines).encode(encoding, "backslashreplace").decode(encoding)
