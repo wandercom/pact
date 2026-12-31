@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import shutil
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -188,9 +189,9 @@ def publish_contract(component_id: str, interface_json: str, tags: list[str] | N
 
 
 def publish_decomposition(tree_json: str, tags: list[str] | None = None) -> int:
-    """Parse a decomposition tree and publish components as nodes.
+    """Publish components from a saved or nested decomposition tree.
 
-    Returns number of nodes created.
+    Returns the number of successful writes.
     """
     if not is_available() or not tree_json.strip():
         return 0
@@ -200,23 +201,35 @@ def publish_decomposition(tree_json: str, tags: list[str] | None = None) -> int:
         data = json.loads(tree_json)
         if not isinstance(data, dict):
             return 0
-        count = 0
 
-        def _walk(node: dict, depth: int = 0) -> None:
-            nonlocal count
-            name = node.get("id") or node.get("name", "?")
-            desc = node.get("description", "")
-            publish_node(
-                title=f"Component: {name}",
-                content=desc,
-                node_type="concept",
-                tags=list(tags or []) + [name],
-            )
-            count += 1
+        def _walk_nested(node: dict) -> Iterator[tuple[str, dict]]:
+            yield node.get("id") or node.get("name", "?"), node
             for child in node.get("children", []):
-                _walk(child, depth + 1)
+                yield from _walk_nested(child)
 
-        _walk(data)
+        # A nested root can carry extra metadata alongside its own fields.
+        nested = "id" in data or "name" in data or "children" in data
+        if not nested and ("root_id" in data or "nodes" in data):
+            # Saved trees index each component once, even for shared children.
+            nodes = data.get("nodes")
+            if not isinstance(nodes, dict):
+                return 0
+            components = iter(nodes.items())
+        else:
+            components = _walk_nested(data)
+
+        count = 0
+        for component_id, node in components:
+            if not isinstance(node, dict):
+                continue
+            node_id = publish_node(
+                title=f"Component: {component_id}",
+                content=node.get("description", ""),
+                node_type="concept",
+                tags=list(tags or []) + [component_id],
+            )
+            if node_id is not None:
+                count += 1
         return count
     except Exception as e:
         logger.debug("Kindex decomposition publish failed: %s", e)
