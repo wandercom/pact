@@ -12,9 +12,13 @@ Storage: .pact/baselines/{component_id}.json
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
+import os
+import stat
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -77,26 +81,109 @@ def _hash_directory(
     return hasher.hexdigest()
 
 
+def _component_key(component_id: str) -> str:
+    """Collapse relative spellings without conflating the empty ID with '.'."""
+    return os.path.normpath(component_id) if component_id else ""
+
+
+def _resolve_id(raw: str, known: set[str]) -> str | None:
+    """Match normalized paths in contract validation order, rejecting ties."""
+    if raw in known:
+        return raw
+    lower = raw.lower()
+    matches = [name for name in known if name.lower() == lower]
+    if not matches and "_" in lower:
+        parts = sorted(lower.split("_"))
+        matches = [name for name in known if sorted(name.lower().split("_")) == parts]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _snapshot_paths(project_dir: Path, extra: str | None = None) -> dict[str, Path | None]:
+    """Pair live components with saved files, reserving exact matches first."""
+    contracts = project_dir / "contracts"
+    live = {d.name for d in contracts.glob("*") if d.is_dir()}
+    if extra is not None:
+        live.add(extra)
+    directory = project_dir / ".pact" / "baselines"
+    saved = {p.name[:-5]: p for p in directory.glob("*.json")}
+    # A saved component can still have its own implementation after its
+    # contract disappears. Do not transfer that record to a new alias.
+    live.update(
+        d.name for d in (project_dir / "src").glob("*")
+        if d.name in saved and d.is_dir()
+    )
+    paths: dict[str, Path | None] = {name: saved.get(name) for name in live}
+    missing = live - saved.keys()
+    orphaned = saved.keys() - live
+    for old in orphaned:
+        name = _resolve_id(old, missing)
+        if name is not None and _resolve_id(name, orphaned) == old:
+            paths[name] = saved[old]
+        else:
+            paths[old] = saved[old]
+    return paths
+
+
 def capture_baseline(component_id: str, project_dir: Path, test_passed: bool = True) -> ArtifactBaseline:
     """Capture and save current hashes for a component's artifacts.
     
     Saves to .pact/baselines/{component_id}.json
     """
+    name = _component_key(component_id)
+    directory = project_dir / ".pact" / "baselines"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{name}.json"
+    previous = _snapshot_paths(project_dir, name)[name]
+    try:
+        original = previous.lstat() if previous is not None else None
+    except FileNotFoundError:
+        original = None
+
     baseline = ArtifactBaseline.from_component(component_id, project_dir)
     baseline.test_passed = test_passed
-    
-    baselines_dir = project_dir / ".pact" / "baselines"
-    baselines_dir.mkdir(parents=True, exist_ok=True)
-    
-    path = baselines_dir / f"{component_id}.json"
-    path.write_text(baseline.model_dump_json(indent=2))
-    
+    if not test_passed and original is not None:
+        return baseline
+
+    # Stage outside the lock. A failed first run is publishable only while
+    # there is still no record, including one saved under an older spelling.
+    target = path.resolve() if path.is_symlink() else path
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
+        pending = Path(temp.name)
+    try:
+        pending.write_text(baseline.model_dump_json(indent=2))
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            current = _snapshot_paths(project_dir, name)[name]
+            if not test_passed and (current is not None or path.exists()):
+                return baseline
+            source = path if path.exists() else current
+            if source is not None and source.exists():
+                pending.chmod(stat.S_IMODE(source.stat().st_mode))
+            pending.replace(target)
+
+            # Retire only the alias we saw before hashing. Its name may have
+            # been reused by another successful capture in the meantime.
+            if (
+                previous is not None
+                and previous != path
+                and previous == current
+                and original is not None
+                and previous.exists()
+                and not previous.samefile(path)
+                and os.path.samestat(original, previous.lstat())
+            ):
+                previous.unlink()
+        finally:
+            os.close(fd)
+    finally:
+        pending.unlink(missing_ok=True)
     return baseline
 
 
 def load_baseline(component_id: str, project_dir: Path) -> ArtifactBaseline | None:
     """Load a saved baseline. Returns None if not found."""
-    path = project_dir / ".pact" / "baselines" / f"{component_id}.json"
+    path = project_dir / ".pact" / "baselines" / f"{_component_key(component_id)}.json"
     if not path.exists():
         return None
     try:
@@ -247,34 +334,22 @@ def detect_changed_components(project_dir: Path) -> list[str]:
 
     Components with no saved baseline are always included (first run).
     """
-    baselines_dir = project_dir / ".pact" / "baselines"
-    if not baselines_dir.exists():
-        # No baselines yet — return all components from contracts/
-        contracts_dir = project_dir / "contracts"
-        if contracts_dir.exists():
-            return sorted(
-                d.name for d in contracts_dir.iterdir() if d.is_dir()
-            )
-        return []
-
     changed = []
-    # Check all components that have baselines
-    for baseline_path in baselines_dir.glob("*.json"):
-        try:
-            baseline = ArtifactBaseline.model_validate_json(baseline_path.read_text())
-        except Exception:
+    for name, path in _snapshot_paths(project_dir).items():
+        baseline = load_baseline(path.name[:-5], project_dir) if path else None
+        if baseline is None or _component_key(baseline.component_id) != name:
+            changed.append(name)
             continue
-        drifts = detect_drift(baseline, project_dir)
-        if drifts:
+        if not baseline.test_passed:
             changed.append(baseline.component_id)
-
-    # Also include components WITHOUT baselines (new or never verified)
-    contracts_dir = project_dir / "contracts"
-    if contracts_dir.exists():
-        for d in contracts_dir.iterdir():
-            if d.is_dir() and d.name not in changed:
-                if not (baselines_dir / f"{d.name}.json").exists():
-                    changed.append(d.name)
+            continue
+        current = ArtifactBaseline.from_component(name, project_dir)
+        if (
+            baseline.contract_hash != current.contract_hash
+            or baseline.test_hash != current.test_hash
+            or baseline.impl_hash != current.impl_hash
+        ):
+            changed.append(baseline.component_id)
 
     return sorted(changed)
 
@@ -297,25 +372,34 @@ def select_affected_tests(
     Returns:
         Sorted list of component IDs whose tests should be run.
     """
-    changed_set = set(changed_components)
-    affected: set[str] = set(changed_set)
-
-    # Build reverse dependency map: who depends on me?
-    reverse_deps: dict[str, list[str]] = {}
+    # Keep the caller's spelling for output, even when a cycle leads
+    # back to a changed component through a different relative path.
+    labels = {_component_key(cid): cid for cid in dependency_graph}
+    changed_set = set()
+    for cid in changed_components:
+        name = _component_key(cid)
+        labels[name] = cid
+        changed_set.add(name)
+    known = set(labels)
+    affected = set(changed_set)
+    reverse_deps: dict[str, set[str]] = {}
     for cid, deps in dependency_graph.items():
         for dep in deps:
-            reverse_deps.setdefault(dep, []).append(cid)
+            if isinstance(dep, str):
+                resolved = _resolve_id(_component_key(dep), known)
+                if resolved is not None:
+                    reverse_deps.setdefault(resolved, set()).add(_component_key(cid))
 
-    # BFS: for each changed component, propagate upward to dependents
+    # Traverse: for each changed component, propagate upward to dependents
     queue = list(changed_set)
     while queue:
-        current = queue.pop(0)
+        current = queue.pop()
         for dependent in reverse_deps.get(current, []):
             if dependent not in affected:
                 affected.add(dependent)
                 queue.append(dependent)
 
-    return sorted(affected)
+    return sorted(labels[name] for name in affected)
 
 
 def build_dependency_graph_from_contracts(
@@ -340,9 +424,13 @@ def build_dependency_graph_from_contracts(
             graph[comp_dir.name] = []
             continue
         try:
-            data = json.loads(interface_path.read_text())
-            graph[comp_dir.name] = data.get("dependencies", [])
-        except (json.JSONDecodeError, KeyError):
+            # Numeric entries are never edges, even beyond Python's int limit.
+            data = json.loads(interface_path.read_text(), parse_int=lambda _: None)
+            deps = data.get("dependencies") if isinstance(data, dict) else None
+            graph[comp_dir.name] = (
+                [dep for dep in deps if isinstance(dep, str)] if isinstance(deps, list) else []
+            )
+        except (OSError, ValueError):
             graph[comp_dir.name] = []
 
     return graph
