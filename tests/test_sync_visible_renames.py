@@ -280,6 +280,40 @@ def test_visible_path_linked_to_hidden_file(project, name):
     _sync(project, {}, "one")
 
 
+def test_writer_updates_shared_visible_source(project):
+    visible = {"one": [SOURCE, META], "two": [SOURCE, META]}
+
+    def save(version):
+        for cid in visible:
+            project.save_test_suite(ContractTestSuite(
+                component_id=cid, contract_version=version,
+                generated_code=f"def test_sample(): assert {version} > 0\n",
+            ))
+
+    save(1)
+    _sync(project, visible)
+    second = project.test_code_path("two")
+    second.unlink()
+    second.hardlink_to(project.test_code_path("one"))
+    save(2)
+    for _ in range(2):
+        _sync(project, visible)
+        for cid in visible:
+            selected = select_test_files(cid, project.project_dir)
+            assert selected == [project.dev_test_code_path(cid)]
+            assert selected[0].read_text() == "def test_sample(): assert 2 > 0\n"
+            assert json.loads(selected[0].with_name(META).read_text())["contract_version"] == 2
+
+
+def test_shared_visible_paths_with_hidden_link(project):
+    hidden = _hidden(project, "one")
+    for cid in ("one", "two"):
+        folder = project.audit_root / "tests" / cid
+        folder.mkdir(exist_ok=True)
+        (folder / SOURCE).hardlink_to(hidden / "goodhart_test.py")
+    _sync(project, {}, "one", "two")
+
+
 def test_hard_linked_hidden_suite(project):
     hidden = _hidden(project, "one")
     (hidden.parent / SOURCE).hardlink_to(hidden / "goodhart_test.py")

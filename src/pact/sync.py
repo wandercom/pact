@@ -13,6 +13,7 @@ import logging
 import shutil
 import stat
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 from pact.project import ProjectManager
@@ -48,13 +49,14 @@ def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
 
     results: dict[str, str] = {}
 
+    candidates = []
+    visible_links: Counter[tuple[int, int]] = Counter()
     for cid_dir in sorted(audit_tests.iterdir()):
         if not cid_dir.is_dir():
             continue
         cid = cid_dir.name
         results[cid] = "skipped"
-        dest = synced_tests / cid
-        if cid_dir.is_symlink() or synced_tests.is_symlink() or dest.is_symlink():
+        if cid_dir.is_symlink():
             continue
 
         for name in _VISIBLE_TEST_FILES:
@@ -68,20 +70,31 @@ def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
                 if exc.errno == errno.ENAMETOOLONG:
                     continue
                 raise
-            # A hard link can give a hidden file a visible name.
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            if not stat.S_ISREG(info.st_mode):
                 continue
-            target = dest / name
-            if target.is_symlink() or (target.exists() and not target.is_file()):
-                continue
-            dest.mkdir(parents=True, exist_ok=True)
-            # Publish only complete files, even if copies overlap or fail.
-            # Keep the staging path shorter than even the shortest visible name.
-            with tempfile.TemporaryDirectory(dir=dest, prefix=".") as staging:
-                staged = Path(staging) / "copy"
-                shutil.copy2(source, staged)
-                staged.replace(target)
-            results[cid] = "synced"
+            identity = (info.st_dev, info.st_ino)
+            visible_links[identity] += 1
+            candidates.append((source, identity, info.st_nlink))
+
+    for source, identity, link_count in candidates:
+        # Any link outside the direct visible paths could belong to a hidden suite.
+        if visible_links[identity] != link_count:
+            continue
+        cid = source.parent.name
+        dest = synced_tests / cid
+        if synced_tests.is_symlink() or dest.is_symlink():
+            continue
+        target = dest / source.name
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            continue
+        dest.mkdir(parents=True, exist_ok=True)
+        # Publish only complete files, even if copies overlap or fail.
+        # Keep the staging path shorter than even the shortest visible name.
+        with tempfile.TemporaryDirectory(dir=dest, prefix=".") as staging:
+            staged = Path(staging) / "copy"
+            shutil.copy2(source, staged)
+            staged.replace(target)
+        results[cid] = "synced"
 
     logger.info("Synced visible tests for %d components", list(results.values()).count("synced"))
     return results
