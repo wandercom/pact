@@ -28,8 +28,9 @@ from pact.schemas_production import (
 from pact.production_templates import (
     DERIVED_SOURCES,
     REQUIRED_FILES,
-    compute_source_fingerprint,
-    production_dir,
+    _configured_pack,
+    _report_path,
+    _source_snapshot,
 )
 
 
@@ -141,8 +142,8 @@ def _derived_evidence(project: ProjectManager, root: Path, report: ProductionVal
         "contracts": [],
         "contract_tests": [],
         "goodhart_tests": [],
-        "analysis": [str(project.analysis_path)] if project.analysis_path.exists() else [],
-        "checklist": [str(project.checklist_path)] if project.checklist_path.exists() else [],
+        "analysis": [str(project.analysis_path)] if project.analysis_path.is_file() else [],
+        "checklist": [str(project.checklist_path)] if project.checklist_path.is_file() else [],
         "review": _latest_review_report(project),
         "certification": [str(project.audit_root / "certification" / "certification.json")]
         if (project.audit_root / "certification" / "certification.json").exists()
@@ -496,11 +497,16 @@ def validate_production_pack(project_dir: str | Path) -> ProductionValidationRep
     project = ProjectManager(project_dir)
     report = ProductionValidationReport()
     try:
-        root = production_dir(project.project_dir, project.load_config().production_artifact_dir)
-    except ValueError as exc:
+        root = _configured_pack(project)
+        report.current_source_fingerprint, unsafe = _source_snapshot(project.project_dir, root)
+        if unsafe:
+            for message in unsafe:
+                _add_finding(report, "error", message, artifact_id="manifest")
+            return report
+        report.derived_evidence = _derived_evidence(project, root, report)
+    except (OSError, RuntimeError, ValueError, yaml.YAMLError) as exc:
         _add_finding(report, "error", str(exc), artifact_id="manifest")
         return report
-    report.derived_evidence = _derived_evidence(project, root, report)
 
     for artifact_id, relative_path in REQUIRED_FILES.items():
         path = root / relative_path
@@ -532,7 +538,6 @@ def validate_production_pack(project_dir: str | Path) -> ProductionValidationRep
     try:
         manifest = _load_yaml(root / REQUIRED_FILES["manifest"], ProductionManifest, root)
         assert isinstance(manifest, ProductionManifest)
-        report.current_source_fingerprint = compute_source_fingerprint(project.project_dir)
         report.declared_source_fingerprint = manifest.source_fingerprint
         if _is_placeholder(manifest.source_fingerprint):
             _add_finding(
@@ -630,10 +635,11 @@ def save_production_report(report: ProductionValidationReport, project_dir: str 
 
     project = ProjectManager(project_dir)
     try:
-        root = production_dir(project.project_dir, project.load_config().production_artifact_dir)
-    except ValueError:
+        root = _configured_pack(project)
+        path = _report_path(project.project_dir, root)
+    except (OSError, RuntimeError, ValueError, yaml.YAMLError):
         root = project.project_dir / ".pact" / "production-validation"
-    path = root / "reports" / "validation.json"
+        path = _report_path(project.project_dir, root)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(report.model_dump_json(indent=2))
     return path
