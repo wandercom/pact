@@ -2135,6 +2135,31 @@ def _assign_risk_levels(
 # ── Main Orchestrator ──────────────────────────────────────────────
 
 
+def _tool_index_enabled(root: Path) -> bool:
+    """Only a YAML boolean false in the analyzed project's pact.yaml opts out."""
+    config_path = root / "pact.yaml"
+    if not config_path.is_file():
+        return True
+
+    try:
+        data = config_path.read_bytes()
+    except FileNotFoundError:
+        # The config was removed between the file check and the open.
+        return True
+
+    import yaml
+
+    # Passing bytes lets PyYAML read UTF-8 even under an ASCII locale.
+    try:
+        config = yaml.safe_load(data)
+    except yaml.reader.ReaderError:
+        import locale
+
+        # Also accept files in the local encoding used by load_project_config.
+        config = yaml.safe_load(data.decode(locale.getpreferredencoding(False)))
+    return (config or {}).get("tool_index_enabled") is not False
+
+
 def analyze_codebase(
     root: str | Path,
     language: str = "python",
@@ -2239,9 +2264,7 @@ def analyze_codebase(
     # Step 7: Build tool index (optional enrichment from ctags/cscope/tree-sitter/kindex)
     tool_idx = None
     try:
-        from pact.config import load_project_config
-
-        if load_project_config(root).tool_index_enabled is not False:
+        if _tool_index_enabled(root):
             from pact.tool_index import build_tool_index
 
             all_function_names = [f.name for sf in source_files for f in sf.functions]

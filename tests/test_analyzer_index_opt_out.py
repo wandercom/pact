@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -98,6 +102,71 @@ def test_disabled_test_gen_preview_plans_uncovered_function(disabled_project, in
     assert analysis.tool_index is None
 
 
+@pytest.mark.parametrize("setting, calls", [
+    ("tool_index_enabled: true\n", 1),
+    ("tool_index_enabled: null\n", 1),
+    ("", 1),
+    ("tool_index_enabled: false\n", 0),
+    ("tool_index_enabled: OFF\n", 0),
+    ('tool_index_enabled: "false"\n', 1),
+    ("tool_index_enabled: 0\n", 1),
+])
+def test_test_gen_reads_utf8_config_in_ascii_locale(tmp_path, setting, calls):
+    project = tmp_path / "bell"
+    project.mkdir()
+    (project / "bell.py").write_text("def ring(): return 1\n")
+    (project / "pact.yaml").write_text(
+        setting + "readiness:\n  notes: café\n", encoding="utf-8",
+    )
+
+    # Set the locale at interpreter startup without changing pytest's own locale.
+    script = textwrap.dedent("""\
+        from unittest.mock import patch
+        from pact.cli import main
+        from pact.schemas_testgen import ToolIndex
+
+        index = ToolIndex(kindex_context="sample index")
+        with patch("pact.tool_index.build_tool_index", return_value=index) as builder:
+            main()
+        print(builder.call_count)
+    """)
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script, "test-gen", "bell", "--dry-run", "--json"],
+        cwd=tmp_path,
+        env={
+            "LC_ALL": "en_US.US-ASCII",
+            "PYTHONCOERCECLOCALE": "0",
+            "PYTHONUTF8": "0",
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        },
+        capture_output=True, text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    output, count = result.stdout.strip().rsplit("\n", 1)
+    assert json.loads(output)["dry_run"] is True
+    assert _plan(project) == {"bell": {"ring"}}
+    assert int(count) == calls
+    expected = ToolIndex(kindex_context="sample index") if calls else None
+    assert _saved_analysis(project).tool_index == expected
+
+
+def test_index_setting_still_accepts_local_encoding(tmp_path, monkeypatch, index_builder):
+    # Simulate a Latin-1 locale even on hosts with only UTF-8 locales installed.
+    monkeypatch.setattr("locale.getpreferredencoding", lambda do_setlocale=True: "latin-1")
+    config = tmp_path / "pact.yaml"
+    config.write_text("tool_index_enabled: true\nreadiness:\n  notes: café\n", encoding="latin-1")
+
+    enabled = analyze_codebase(tmp_path)
+    index_builder.assert_called_once()
+    assert enabled.tool_index == index_builder.return_value
+
+    config.write_text("tool_index_enabled: false\nreadiness:\n  notes: café\n", encoding="latin-1")
+    disabled = analyze_codebase(tmp_path)
+    index_builder.assert_called_once()
+    assert disabled.tool_index is None
+
+
 def test_disabled_project_ignores_enabled_working_directory(tmp_path, monkeypatch, index_builder):
     enabled = tmp_path / "enabled"
     enabled.mkdir()
@@ -146,6 +215,25 @@ def test_missing_setting_keeps_automatic_indexing(tmp_path, index_builder, confi
     analysis = analyze_codebase(tmp_path)
 
     index_builder.assert_called_once()
+    assert analysis.tool_index == index_builder.return_value
+
+
+def test_config_removed_before_open_keeps_automatic_indexing(tmp_path, index_builder):
+    config = tmp_path.resolve() / "pact.yaml"
+    config.write_text("tool_index_enabled: null\n")
+    (tmp_path / "bell.py").write_text("def ring(): return 1\n")
+    original_open = open
+
+    def remove_before_open(path, *args, **kwargs):
+        if path == config:
+            config.unlink(missing_ok=True)
+        return original_open(path, *args, **kwargs)
+
+    with patch("builtins.open", remove_before_open), patch("io.open", remove_before_open):
+        analysis = analyze_codebase(tmp_path)
+
+    assert not config.exists()
+    index_builder.assert_called_once_with(tmp_path.resolve(), "python", function_names=["ring"])
     assert analysis.tool_index == index_builder.return_value
 
 
