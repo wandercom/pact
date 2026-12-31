@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import inspect
+import json
 import re
 import string
 from copy import deepcopy
@@ -102,6 +103,8 @@ def diagnose(bag, recording_agent):
         assert args["failing_test"].test_id == test_id
         assert args["child_contracts"] == children
         assert args["io_traces"] == before
+        if expected:
+            assert args["io_traces"] is expected
         assert result == diagnosis
         assert determine_recovery_action(result) == "reglue"
         record, = bag.load_design_doc().failure_history
@@ -186,6 +189,18 @@ def test_vitest_uses_the_exact_pair_even_when_lookup_ignores_case(diagnose, uppe
         _assert_missing(prompts)
 
 
+def test_case_insensitive_string_key_cannot_supply_a_different_test(diagnose):
+    class FoldedId(str):
+        def __eq__(self, other):
+            return self.casefold() == other.casefold()
+
+        def __hash__(self):
+            return hash(self.casefold())
+
+    traces = {FoldedId("BAG_TOTAL"): [_weigh("9")]}
+    _assert_missing(diagnose([], traces_by_test_id=traces))
+
+
 def test_aggregate_only_when_failure_details_are_absent(diagnose):
     aggregate = [_weigh("24")]
     prompts = diagnose(
@@ -228,6 +243,45 @@ def test_descendants_follow_their_caller_with_only_the_recorded_error(diagnose):
         prepare, fmt, printing, ink, close = [len(line) - len(line.lstrip()) for line in lines]
         assert prepare == close < fmt == printing < ink
         assert prompt.count("missing unit") == 1
+
+
+@pytest.mark.parametrize("output, expected", [
+    pytest.param(r"red\x00blue", r"red\x00blue", id="literal-backslash"),
+    pytest.param("red\x00blue", r"'red\x00blue'", id="embedded-nul"),
+])
+def test_nested_output_is_safe_for_cli_arguments(diagnose, output, expected):
+    child = IOTrace.model_validate_json(json.dumps({
+        "component_id": "label", "function": "format", "output": output,
+    }))
+    assert child.output == output
+    calls = [IOTrace(component_id="pack", function="prepare", output="ready", sub_traces=[child])]
+    for prompt in diagnose(calls, traces_by_test_id={"bag_total": calls}):
+        assert "\x00" not in prompt
+        assert _traces(prompt).splitlines() == [
+            "  - pack.prepare: inputs={} -> output=ready",
+            f"    - label.format: inputs={{}} -> output={expected}",
+        ]
+
+
+@pytest.mark.parametrize("value", [
+    pytest.param("\x00red\x00blue\x00", id="repeated-nul"),
+    pytest.param("\ud83d\udce6", id="separate-surrogates"),
+    pytest.param("ink\udfff", id="lone-surrogate"),
+    pytest.param(r"'red\x00blue'", id="literal-quoted-escape"),
+    pytest.param(r'"red\x00blue"', id="literal-double-quoted-escape"),
+])
+def test_nested_call_fields_remain_distinct_on_revision(diagnose, value):
+    child = IOTrace(
+        component_id=value, function=value, inputs={value: value}, output=value, error=value,
+    )
+    calls = [IOTrace(component_id="pack", function="prepare", sub_traces=[child])]
+    for prompt in diagnose(calls, traces_by_test_id={"bag_total": calls}, revise=True):
+        assert b"\x00" not in prompt.encode("utf-8")
+        assert _traces(prompt).splitlines() == [
+            "  - pack.prepare: inputs={} -> output=",
+            f"    - {value!r}.{value!r}: inputs={child.inputs} "
+            f"-> output={value!r} ERROR: {value!r}",
+        ]
 
 
 def test_shared_trace_repeats_with_its_children_after_each_return(diagnose):
@@ -409,6 +463,13 @@ def _original_prompts(contracts, output):
         "3. A clear explanation of what went wrong\n4. A suggested fix"
     )
     return research, plan, diagnosis
+
+
+def test_flat_quoted_escape_stays_verbatim(bag, diagnose):
+    output = r"'red\x00blue'"
+    calls = [_weigh(output)]
+    prompts = diagnose(calls, traces_by_test_id={"bag_total": calls})
+    assert tuple(prompts) == _original_prompts(bag.load_all_contracts(), output)
 
 
 def test_large_flat_output_preserves_every_prompt_byte(bag, diagnose):

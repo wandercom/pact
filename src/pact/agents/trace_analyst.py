@@ -7,6 +7,7 @@ point when parent-level tests fail.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Iterable, Iterator
 
 from pact.agents.base import AgentBase
@@ -29,6 +30,16 @@ at component boundaries, find where actual behavior diverges from expected.
 
 Diagnosis categories: implementation_bug, contract_bug, glue_bug, design_bug.
 Be precise — identify the specific component and function where divergence occurs."""
+
+
+def _trace_field(value: str, depth: int) -> str:
+    """Keep flat prompts verbatim and quote descendants unsafe for CLI arguments."""
+    if depth == 1:
+        return value
+    # Quote literal lookalikes too, so an escaped NUL or surrogate is reversible.
+    if value.startswith(("'", '"')) or re.search(r"[\x00\ud800-\udfff]", value):
+        return repr(value)
+    return value
 
 
 def _format_traces(io_traces: Iterable[IOTrace]) -> str:
@@ -55,10 +66,14 @@ def _format_traces(io_traces: Iterable[IOTrace]) -> str:
             lines.append(f"{indent}[cycle to call at depth {ancestor_depth}]")
             continue
 
+        component_id = _trace_field(trace.component_id, depth)
+        function = _trace_field(trace.function, depth)
+        output = _trace_field(trace.output, depth)
+        error = _trace_field(trace.error, depth)
         lines.append(
-            f"{indent}- {trace.component_id}.{trace.function}: "
-            f"inputs={trace.inputs} -> output={trace.output}"
-            + (f" ERROR: {trace.error}" if trace.error else "")
+            f"{indent}- {component_id}.{function}: "
+            f"inputs={trace.inputs} -> output={output}"
+            + (f" ERROR: {error}" if error else "")
         )
         ancestors[id(trace)] = depth
         stack.append((trace, iter(trace.sub_traces)))
