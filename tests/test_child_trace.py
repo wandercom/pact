@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import re
 import types
 
@@ -280,3 +281,151 @@ def test_nested_calls_preserve_entry_order_inputs_and_recorder_isolation():
     (trace,) = other.traces
     _assert_trace(trace, "paint", "pick", {"color": "green"}, "green")
     check_original_traces()
+
+
+def test_sync_child_returns_the_original_cached_coroutine():
+    async def name(shade):
+        return {7: "indigo"}[shade]
+
+    @functools.cache
+    def lookup(shade):
+        return name(shade)
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("tint", lookup)
+    original = lookup(7)
+    first = wrapped(7)
+    second = wrapped(7)
+    try:
+        assert first is second is original
+        first.close()
+        assert inspect.getcoroutinestate(original) == inspect.CORO_CLOSED
+    finally:
+        first.close()
+        second.close()
+        original.close()
+
+    first_trace, second_trace = recorder.traces
+    for trace in (first_trace, second_trace):
+        _assert_trace(trace, "tint", "lookup", {"shade": "7"}, str(original))
+
+
+def test_async_argument_errors_are_raised_at_call_time():
+    recorder, name = _tint()
+    assert inspect.iscoroutinefunction(name)
+    with pytest.raises(TypeError, match="shade") as raised:
+        name().close()
+
+    (failed,) = recorder.traces
+    _assert_trace(failed, "tint", "name", {}, "", raised.value)
+    pending = name(7)
+    assert isinstance(pending, types.CoroutineType)
+    assert asyncio.run(pending) == "indigo"
+    _, completed = recorder.traces
+    _assert_trace(completed, "tint", "name", {"shade": "7"}, "indigo")
+
+
+def test_closing_an_unstarted_async_call_leaves_no_unawaited_child(recwarn):
+    _, name = _tint()
+    name(7).close()
+    assert not recwarn
+
+
+def test_forwarded_keyword_overrides_a_partial_keyword(fixed_add):
+    fixed, calls = fixed_add
+    fixed_margin = functools.partial(fixed, margin=1)
+    functools.update_wrapper(fixed_margin, fixed)
+
+    @functools.wraps(fixed_margin)
+    def forward(**kwargs):
+        return fixed_margin(**kwargs)
+
+    @functools.wraps(forward)
+    def scale(double=False, **options):
+        result = forward(**options)
+        return result * 2 if double else result
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", scale)
+    assert wrapped(double=True, margin=5) == 14
+    assert wrapped() == 3
+    assert calls == [(2, 5), (2, 1)]
+    first, second = recorder.traces
+    inputs = {"width": "2", "margin": "5", "double": "True"}
+    _assert_trace(first, "tiles", "add", inputs, "14")
+    _assert_trace(second, "tiles", "add", {"width": "2", "margin": "1"}, "3")
+
+
+def test_decorator_keeps_extra_keywords_that_do_not_override_a_partial(fixed_add):
+    fixed, calls = fixed_add
+
+    @functools.wraps(fixed)
+    def total(**fees):
+        return fixed() + sum(fees.values())
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", total)
+    assert wrapped(margin=4) == 9
+    assert calls == [(2, 3)]
+    (trace,) = recorder.traces
+    inputs = {"width": "2", "fees": "{'margin': 4}"}
+    _assert_trace(trace, "tiles", "add", inputs, "9")
+
+
+@pytest.mark.parametrize("key", ["count", "size"])
+def test_omitted_positional_only_name_can_be_an_extra_keyword(key):
+    def total(count=1, size=2, /, **fees):
+        return count * size + sum(fees.values())
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("beads", total)
+    fees = {key: 4, "rim": 3}
+    assert wrapped(**fees) == 9
+    (trace,) = recorder.traces
+    _assert_trace(trace, "beads", "total", {"fees": str(fees)}, "9")
+
+
+def test_base_exception_during_formatting_preserves_the_child_error():
+    class UnreadableError(ValueError):
+        def __str__(self):
+            raise BaseException("cannot format")
+
+    saved = UnreadableError()
+
+    def take(bin):
+        raise saved
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("bins", take)
+    with pytest.raises(UnreadableError) as raised:
+        wrapped("blue")
+
+    assert raised.value is saved
+    (trace,) = recorder.traces
+    assert trace.inputs == {"bin": "blue"}
+    assert trace.output == ""
+    assert trace.error == "UnreadableError: <UnreadableError>"
+
+
+def test_async_error_message_is_recorded_without_formatting_it_again():
+    class Message(str):
+        def __format__(self, spec):
+            raise BaseException("cannot format")
+
+    class EmptyBin(ValueError):
+        def __str__(self):
+            return Message("empty blue")
+
+    saved = EmptyBin()
+
+    async def take(bin):
+        raise saved
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("bins", take)
+    with pytest.raises(EmptyBin) as raised:
+        asyncio.run(wrapped("blue"))
+
+    assert raised.value is saved
+    (trace,) = recorder.traces
+    _assert_trace(trace, "bins", "take", {"bin": "blue"}, "", saved)
