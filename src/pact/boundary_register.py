@@ -73,6 +73,7 @@ _ANGLE_PLACEHOLDER_RE = re.compile(r"<[^<>\s]+>")
 
 _TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
 _SEPARATORS_RE = re.compile(r"[-_.\s]")
+_SOURCE_NEWLINE_RE = re.compile(r"\r\n|\r|\n")
 MAX_RECORD_BYTES = 16 * 1024 * 1024
 
 
@@ -389,13 +390,13 @@ def _verify_record(
     if kind == "file":
         if line_no is None:
             return errors
-        lines = text.split("\n")
+        lines = _SOURCE_NEWLINE_RE.split(text)
         if line_no > len(lines):
             errors.append(
                 f"{where}: line {_field_text(line_no)} is beyond the end of '{path}' ({len(lines)} lines)"
             )
             return errors
-        cited = lines[line_no - 1].rstrip("\r")
+        cited = lines[line_no - 1]
         if not contains_token(cited, value):
             errors.append(f"{where}: '{path}' line {line_no} does not contain {value!r} as a token")
     else:
@@ -645,10 +646,10 @@ def cite_record(
     text = data.decode("utf-8", errors="replace")
 
     if kind == "file":
-        lines = text.split("\n")
+        lines = _SOURCE_NEWLINE_RE.split(text)
         if line is None:
             for number, content in enumerate(lines, start=1):
-                if contains_token(content.rstrip("\r"), value):
+                if contains_token(content, value):
                     line = number
                     break
             else:
@@ -656,7 +657,7 @@ def cite_record(
         else:
             if line < 1 or line > len(lines):
                 raise CiteError(f"line {line} is outside '{path}' ({len(lines)} lines)")
-            if not contains_token(lines[line - 1].rstrip("\r"), value):
+            if not contains_token(lines[line - 1], value):
                 raise CiteError(f"'{path}' line {line} does not contain {value!r} as a token")
         return {"kind": "file", "path": path, "line": line, "sha256": digest}
 
