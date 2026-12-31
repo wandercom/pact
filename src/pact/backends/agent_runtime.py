@@ -15,6 +15,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from pact.interface_stub import context_fence
+
 
 ITERATIVE_BACKENDS = {
     "claude_code",
@@ -132,8 +134,15 @@ def collaboration_preamble(session_id: str = "") -> str:
 
 
 def wrap_worker_prompt(prompt: str, session_id: str = "") -> str:
-    """Attach the shared runtime envelope to a worker prompt."""
-    return f"{collaboration_preamble(session_id)}\n---\n\n{prompt}"
+    """Keep a leading context fence and its register together."""
+    preamble = collaboration_preamble(session_id)
+    if prompt.startswith(context_fence()) or (
+        prompt.startswith("You are starting fresh on this ")
+        and prompt.partition("\n")[0].rstrip().endswith(" with no prior context.")
+    ):
+        # Register and domain text can span paragraphs. Keep the handoff intact.
+        return f"{prompt}\n\n---\n\n{preamble}"
+    return f"{preamble}\n---\n\n{prompt}"
 
 
 def build_claude_implement_command(spec: AgentRuntimeSpec) -> list[str]:

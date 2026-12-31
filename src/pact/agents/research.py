@@ -14,6 +14,7 @@ import logging
 from contextlib import contextmanager
 
 from pact.agents.base import AgentBase
+from pact.interface_stub import context_fence
 from pact.schemas import PlanEvaluation, ResearchReport
 
 logger = logging.getLogger(__name__)
@@ -29,11 +30,15 @@ def _temporary_model(agent: AgentBase, model: str):
     finally:
         agent.set_model(original)
 
-RESEARCH_SYSTEM = """You are a senior engineering researcher. Before any work begins,
+RESEARCH_SYSTEM = f"""{context_fence()}
+
+You are a senior engineering researcher. Before any work begins,
 you research best practices, established patterns, and common pitfalls.
 Be thorough but concise. Focus on actionable findings."""
 
-PLAN_SYSTEM = """You are a senior engineering planner. Evaluate the proposed plan
+PLAN_SYSTEM = f"""{context_fence()}
+
+You are a senior engineering planner. Evaluate the proposed plan
 against research findings and task requirements. Be honest about risks
 and efficiency. Only mark 'proceed' if the plan is sound."""
 
