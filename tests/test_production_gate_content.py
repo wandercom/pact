@@ -74,6 +74,10 @@ def test_derived_gate_item_requires_id_even_with_project_config(ready, capsys):
     ("description", "   "),
     ("category", "smoke-<region>"),
     ("description", "Confirm <owner or team> before release."),
+    (
+        "description",
+        "Keep latency < 200 ms when CPU (%) > 80. Notify contacts[\" < owner's name > \"].",
+    ),
 ])
 def test_external_gate_item_rejects_unfinished_text(ready, capsys, external_item, field, value):
     external_item[field] = value
@@ -193,6 +197,7 @@ def test_preflight_preserves_comparisons_without_trigger_or_action(preflight):
     "Keep (latency) < limits[0] while rates[1] > (baseline + 1 ).",
     "Keep (latency) < limits[0] while rates[1] > ( baseline + 1).",
     "Keep (latency ) < limits[0] while rates[1] > (baseline + 1).",
+    "Keep error rate [%] < 5 whenever CPU usage ( ‰ ) > 80.",
 ])
 def test_gate_comparisons_do_not_create_prompts(ready, capsys, external_item, description):
     external_item["description"] = description
@@ -214,7 +219,33 @@ def test_gate_comparisons_do_not_create_prompts(ready, capsys, external_item, de
     "Keep duration < ∞ whenever growth > 0.",
     "Keep 16 ° < angle while 30 ° > angle.",
     "Keep ✗ < 1 when ✓ > 0.",
+    "Keep cost ($) < 10 when profit ( € ) > 0.",
+    "Check units (#) < 100 when visits (#) > 1.",
+    "Keep error rate (‱) < 5 when utilization (％) > 80.",
+    "Keep ∆ < tolerance whenever growth > -∞.",
     "Check status < ' done ' while order > ' ready '.",
+    "Check status < \" owner's name \" while order > \" ready \".",
+    "Check ' owner's name ' < top while value > ' next '.",
+    "Check status < ' operator's name ' whenever rate > -50.",
+    "Check status < \" say \\\"yes\\\" \" while order > \" ready \".",
+    "Check ' operator \"level\" ' < bottom while level > ' ready '.",
+    "Keep status < \"\" while word > \"!\".",
+    "Keep status < \"low < medium\" when level > \"0\".",
+    "Keep quoted < 'alpha < beta' whenever response > 'done'.",
+    "Keep priority < \"warnings > 0\" whenever cost > 1.",
+    "Compare status < \"\" if code > (\"\").",
+    "Keep “” < \"z\" while status > \"b\".",
+    "Check status < “ ! ” while order > “ ? ”.",
+    "Check status < « ! » while order > « ? ».",
+    "Check status < 「 ! 」 while order > 「 ? 」.",
+    "Check status < ” pending ” while order > ” ready ”.",
+    "Keep r\" beta \" < current when next > r\" ready \".",
+    "Keep r' beta ' < current and current > r' alpha '.",
+    "Keep x' < 0 when y' > ' ready '.",
+    "Keep 6\" < length while height > 10\".",
+    "Keep x'' < 50 when y'' > 0.",
+    "Keep f(x)' < 0 if f(y)' > 1.",
+    "Keep A[0]' < 0 if y' > 1.",
     "Keep \" floor \" < current while count > \" threshold \".",
     "Keep clients' latency < 5 if rate > '0'.",
     "Keep x' < 0 when y' > 1.",
@@ -230,8 +261,30 @@ def test_preflight_preserves_spaced_operands(preflight, rule):
 
 
 @pytest.mark.parametrize("rule", [
+    "Keep latency < 200 ms whenever CPU usage (%) > 80.",
+    "Keep latency < 200 ms whenever CPU usage > 80.",
+    "Call contacts[\" primary \"].notify() on failure.",
+])
+def test_contingency_preserves_valid_rule(ready, capsys, preflight, rule):
+    preflight["contingencies"][0]["rule"] = rule
+    _write_yaml(_pack(ready) / "preflight.yaml", preflight)
+
+    _validate(ready, capsys, True)
+    assert ProductionPreflight.model_validate(preflight).contingencies[0].rule == rule
+
+
+@pytest.mark.parametrize("rule", [
     "Notify [ < owner | team > ] on failure.",
     "Call contacts[ < owner | team > ].notify() on failure.",
+    "Call contacts[\" < owner's name > \"].notify() on failure.",
+    "Call contacts[' < \"owner\" or team > '].notify() on failure.",
+    "Check path builds/` < team's region > `/logs.",
+    "Check path builds/``` < owner > ```/logs.",
+    "Check path builds/\"\" < owner > \"\"/logs.",
+    "Check path builds/\" < age > 18 > \"/logs.",
+    "Check path builds/\" < owner > \"/logs then record \"result\".",
+    "Set label=\" < x > 2 > \" on failure.",
+    "Call contacts[\" < owner or \"team\" > \"].notify() on failure.",
     "Verify <latency < limit > before release.",
     "If depth < 5, verify queued -> ready and notify <owner>.",
     "Keep (latency) < limits[0] while rates[1] > ( baseline + 1). Notify <owner>.",
@@ -241,6 +294,7 @@ def test_preflight_preserves_spaced_operands(preflight, rule):
     "Check path builds/\" < region | zone > \"/logs.",
     "Check path builds/` < ( region ) > `/logs.",
     "Notify clients < owner - > on failure.",
+    "Notify clients < owner ± > on failure.",
 ])
 def test_preflight_rejects_prompts_that_resemble_comparisons(ready, capsys, preflight, rule):
     preflight["contingencies"][0]["rule"] = rule

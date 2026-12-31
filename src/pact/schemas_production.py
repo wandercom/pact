@@ -96,6 +96,22 @@ class ArchitectureLaws(BaseModel):
 # Unicode opening and closing punctuation, including paired quotation marks.
 _OPENING_PUNCTUATION = {"Ps", "Pi"}
 _CLOSING_PUNCTUATION = {"Pe", "Pf"}
+_PERCENT_SIGNS = "%‰‱٪﹪％"
+_SIGNS = {"+", "-", "−", "±"}
+_QUOTES = "'\"`"
+
+# Quoted values may contain apostrophes or escaped quotes. Keep every
+# angle bracket visible, including those inside quotes or code spans.
+_QUOTED_OPERAND = re.compile(
+    r"""
+    "(?:\\"|[^"<>])+"
+    | (?!\b'\b)'(?!\s*')(?:\\'|\b'\b|[^'<>])+'
+    | `[^`<>]+`
+    | [“”][^“”<>]*” | [‘’][^‘’<>]*’
+    | (?<!\S)(?:""|'\s*')(?=[\s.,;:]|$)
+    """,
+    re.VERBOSE,
+)
 
 
 def _operand_gap(match: re.Match[str]) -> str:
@@ -104,9 +120,9 @@ def _operand_gap(match: re.Match[str]) -> str:
     right = match.string[match.end()]
     if left in "<>=" or right in "<>=" or match.string.startswith("->", match.end()):
         return match[0]
-    if category(left) in _OPENING_PUNCTUATION or left in "+-−±":
+    if category(left) in _OPENING_PUNCTUATION or left in _SIGNS:
         return ""
-    if category(right) in _CLOSING_PUNCTUATION or right in "%‰":
+    if category(right) in _CLOSING_PUNCTUATION or right in _PERCENT_SIGNS:
         return ""
     # A currency symbol can prefix an amount or follow its digits.
     if category(left) == "Sc" or (left.isdigit() and category(right) == "Sc"):
@@ -114,9 +130,27 @@ def _operand_gap(match: re.Match[str]) -> str:
     return match[0]
 
 
-def _has_operand(token: str) -> bool:
-    """Check for a word, number or symbol such as ✓ or ∞ within the delimiters."""
-    return any(c.isalnum() or c in "_∞" or category(c) == "So" for c in token)
+def _has_operand(token: str, *, before: bool) -> bool:
+    """Check the end of the token facing the comparison sign."""
+    value = token.rstrip(_QUOTES) if before else token.lstrip(_QUOTES)
+    if not value or value in _SIGNS:
+        return False
+    edge = value[-1] if before else value[0]
+    if category(edge) in (_OPENING_PUNCTUATION if before else _CLOSING_PUNCTUATION):
+        return False
+    # A quote can touch a value (6", f(x)') or a separator (builds/").
+    # In the latter case, the word beyond the separator isn't an operand.
+    if token != value and category(edge) not in _OPENING_PUNCTUATION | _CLOSING_PUNCTUATION:
+        value = edge
+    grouped = category(value[0]) in _OPENING_PUNCTUATION
+    return any(
+        c.isalnum()
+        or c in "_#"
+        or c in _PERCENT_SIGNS
+        or (grouped and category(c) == "Po")
+        or (category(c).startswith("S") and c not in "<>=|")
+        for c in value
+    )
 
 
 def _validate_gate_text(value: str, info: ValidationInfo) -> str:
@@ -128,25 +162,16 @@ def _validate_gate_text(value: str, info: ValidationInfo) -> str:
 
     operators: set[int] = set()
     if info.field_name in {"description", "rule"}:
-        # Strip padding inside a quoted operand or a quoted prompt. Don't
-        # pair apostrophes across comparisons such as "x' < 0 when y' > 1".
-        text = re.sub(
-            r"""(['"`])([^<>'"`]*|\s*<[^'"`]*>\s*)\1(?!\w)""",
-            lambda m: m[1] + m[2].strip() + m[1],
-            text,
-        )
+        text = _QUOTED_OPERAND.sub("_", text)
+        # Keep quotes wrapped directly around a prompt attached to its brackets.
+        text = re.sub(r"""(['"`])\s+(<[^<>]+>)\s+\1""", r"\1\2\1", text)
         # Match "( value )" like "(value)" without changing the field.
         text = re.sub(r"(?<=\S)\s+(?=\S)", _operand_gap, text)
 
         # The lookahead lets chained comparisons share an operand.
         for match in re.finditer(r"(?<!\S)(\S+)\s+([<>]=?|->|=>)(?=\s+(\S+))", text):
             left, _, right = match.groups()
-            if (
-                category(left[-1]) in _OPENING_PUNCTUATION
-                or category(right[0]) in _CLOSING_PUNCTUATION
-            ):
-                continue
-            if _has_operand(left) and _has_operand(right):
+            if _has_operand(left, before=True) and _has_operand(right, before=False):
                 operators.add(match.start(2))
 
     # Track a prompt separately so an inner comparison cannot consume its
