@@ -92,13 +92,31 @@ class ArchitectureLaws(BaseModel):
     laws: list[ArchitectureLaw] = Field(default_factory=list)
 
 
-_QUOTED_OPERAND_RE = re.compile(r"""(?<![\w\\])(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')""")
-# Symbols may be attached to an operand ($200, 95%) but cannot stand alone.
+# Allow affixes on quoted literals. An apostrophe within a word can start a
+# compact literal (E'a>'), but a contraction must not absorb later comparisons.
+_QUOTED_OPERAND_RE = re.compile(
+    r"""
+    (?<!\\)
+    (?:
+        "(?:[^"\\]|\\.|"")*"
+      | (?:(?<!\w)|(?='[^'\s]*')) '(?:[^'\\]|\\.|'')*'
+      | `(?:[^`\\]|\\.)*`
+      | “[^“”]*” | ‘[^‘’]*’ | «[^«»]*»
+    )
+    # A quote inside <'owner or team'> must not end the surrounding string.
+    (?! (?<=<['"`]) \S [^<>'"`]* ['"`]> )
+    """,
+    re.VERBOSE,
+)
+# A complete group can end an operand even without a word inside (COUNT(*),
+# queue.size(), rows[*]). Leave any angle signs visible for independent checks.
+_GROUPED_OPERAND_RE = re.compile(r"\([^()<>]*\)|\[[^\[\]<>]*\]|\{[^{}<>]*\}")
+# Require a value on both sides, allowing prefixes and suffixes ($.limit, 95%).
 # Leave the right operand available for chained comparisons such as x < y > z.
 _COMPARISON_RE = re.compile(
-    r"(?:\d\.|\w[^\w\s<>()\[.,;:!?]*)(?:\s*\))*"
+    r"(?:\d\.|∞|\w[^\w\s<>()\[.,;:!?]*)(?:\s*\))*"
     r"\s+([<>])=?\s+"
-    r"(?=(?:\(\s*)*[^\w\s<>()\].,;:!?]*(?:\w|\.\d))"
+    r"(?=(?:\(\s*)*[^\w\s<>()\].,;:!?]*(?:\w|∞|\.\w))"
 )
 
 
@@ -116,6 +134,11 @@ def _check_angle_pairs(value: str, *, comparisons: bool) -> None:
     if "<" not in value or ">" not in value:
         return
 
+    if comparisons:
+        value = "".join(
+            _GROUPED_OPERAND_RE.sub("operand", _QUOTED_OPERAND_RE.sub(_quoted_operand, line))
+            for line in value.splitlines(keepends=True)
+        )
     signs = _comparison_signs(value) if comparisons else set()
     # Check each pair independently, including prompts around comparisons.
     openings: list[int] = []
@@ -130,24 +153,16 @@ def _check_angle_pairs(value: str, *, comparisons: bool) -> None:
 
 def _quoted_operand(match: re.Match[str]) -> str:
     # Check prompts inside quotes without pairing literal brackets with outside signs.
-    _check_angle_pairs(match[0][1:-1], comparisons=True)
+    quote = match[0][0]
+    inner = match[0][1:-1].replace("\\" + quote, quote)
+    _check_angle_pairs(inner, comparisons=True)
     return "operand"
 
 
 def _validate_gate_text(value: str, info: ValidationInfo) -> str:
     if value.strip().casefold() in {"", "todo", "tbd", "fixme", "na", "n/a", "placeholder"}:
         raise ValueError("Text is blank or contains only a placeholder.")
-    if "<" not in value or ">" not in value:
-        return value
-
-    comparisons = info.field_name in {"description", "rule"}
-    text = value
-    if comparisons:
-        text = "".join(
-            _QUOTED_OPERAND_RE.sub(_quoted_operand, line)
-            for line in value.splitlines(keepends=True)
-        )
-    _check_angle_pairs(text, comparisons=comparisons)
+    _check_angle_pairs(value, comparisons=info.field_name in {"description", "rule"})
     return value
 
 

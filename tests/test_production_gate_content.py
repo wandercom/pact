@@ -217,6 +217,15 @@ def test_valid_gate_and_preflight_text_is_preserved(tmp_project: ProjectManager,
     "Notify [ < owner or team > ] on failure",
     'If label < "a>", notify <owner>.',
     'Check label < "<owner>".',
+    "Check (latency < 200) and (COUNT(<column>) > 0).",
+    """'Check (latency < 200) and (name > "<owner>").'""",
+    "Check (latency < 200) and (COUNT(*) > 0), then notify '<'name'>'.",
+    "Notify '<'owner or team'>' on failure.",
+    "Notify '<'owner|team'>' on failure.",
+    "Check queue.size() > 0, then notify “<owner>”.",
+    "Check queue.size() > 0, then notify r'<owner>'.",
+    "Check queue.size() > 0, then notify ( < owner or team > ).",
+    "Check count(*)\n< owner or team >\nqueue.size()",
 ])
 def test_inline_contingency_prompt(pack: Path, capsys, rule) -> None:
     path = pack / "preflight.yaml"
@@ -240,3 +249,52 @@ def test_gate_comparison_operands(pack: Path, sample, capsys, description) -> No
     _write_yaml(pack / "done_gate.yaml", {"version": "1", "items": [sample]})
 
     _validate(pack.parent, capsys, True)
+
+
+@pytest.mark.parametrize("description", [
+    "Check (latency < 200) and (COUNT(id) > 0).",
+    "Check (latency < 200) and (COUNT(*) > 0).",
+    "Check (latency < 200) and (queue.size() > 0).",
+    """'Check (latency < 200) and (name > "").'""",
+    """Check '(latency < 200) and (name > "")'.""",
+    '''Check "(latency < 200) and (name > "")".''',
+    """Check '(latency < 200) and (name > '')'.""",
+    'Check label < "a>"s.',
+    "Check 'a<'s > label.",
+    'Check raw < b"x>" whenever r"x<" > label.',
+    "Check label < E'a>' whenever count(*) > 0.",
+    "Check it's ready if latency < 5 and name > 'a>'.",
+    "Check '<' and '>' are both present.",
+    "Check (latency < 200) and (name > “”).",
+    "Check (latency < 200) and (name > ‘’).",
+    "Check (latency < 200) and (name > ``).",
+    "Check (latency < 200) and (name > «»).",
+    "Check label < “x>” whenever name > `a<`.",
+    "Check value < $.limits[*] when queue.size() > 0.",
+    "Check cost < ∞ and score > -∞.",
+])
+def test_custom_gate_comparisons(pack: Path, sample, capsys, description) -> None:
+    sample["description"] = description
+    _write_yaml(pack / "done_gate.yaml", {"items": [sample]})
+
+    assert _validate(pack.parent, capsys, True)["findings"] == []
+
+
+@pytest.mark.parametrize("rule", [
+    "Retry if -1 < (count ( * )) > 0.",
+    "Retry if depth <= 5 whenever max(0, queue.size()) >= 1.",
+    "Retry if depth < 5 and rows[*] > 0.",
+    "Retry if depth < 5 and len([]) > 0.",
+    "Retry if depth < 5 and change > -(.5).",
+    """Retry if "(latency < 200) and (name > '')".""",
+    r'Retry if "(latency < 200) and (name > \"\")".',
+])
+def test_preflight_comparison_operands(pack: Path, capsys, rule) -> None:
+    path = pack / "preflight.yaml"
+    preflight = yaml.safe_load(path.read_text())
+    preflight["red_lines"][0]["rule"] = rule
+    _write_yaml(path, preflight)
+
+    _validate(pack.parent, capsys, True)
+    parsed = ProductionPreflight.model_validate(yaml.safe_load(path.read_text()))
+    assert parsed.red_lines[0].rule == rule
