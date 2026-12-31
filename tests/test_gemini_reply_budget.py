@@ -513,11 +513,14 @@ def test_reply_already_in_flight_is_charged_after_exhaustion(generate_content, b
     assert budget.project_tokens == (170, 5)
 
 
+@pytest.mark.parametrize("resume_at", [0.0, 60.0], ids=["immediate", "paused"])
 @pytest.mark.parametrize("usage", [
     None,
     SimpleNamespace(prompt_token_count=1_000, candidates_token_count=10),
 ], ids=["unmetered", "reported"])
-def test_adoption_does_not_retry_after_sibling_exhausts_budget(tmp_path, generate_content, usage):
+def test_adoption_does_not_retry_after_sibling_exhausts_budget(
+    tmp_path, generate_content, usage, resume_at,
+):
     for module in ("mint", "sage"):
         (tmp_path / f"{module}.py").write_text("def sort():\n    return 1\n")
 
@@ -527,6 +530,8 @@ def test_adoption_does_not_retry_after_sibling_exhausts_budget(tmp_path, generat
     async def reply(*, model, contents, config):
         if "Module: mint" in contents:
             await sage_started.wait()
+            # Simulate a suspended runner with both requests in flight, without sleeping.
+            clock.return_value = resume_at
             mint_returned.set()
             return _reply('{"name":', usage)
         sage_started.set()
@@ -538,12 +543,13 @@ def test_adoption_does_not_retry_after_sibling_exhausts_budget(tmp_path, generat
         patch("pact.tool_index.build_tool_index", return_value=ToolIndex()),
         patch("pact.backends.gemini.os", environ={"GEMINI_API_KEY": "fake"}),
         patch("pact.budget.pricing_for_model", return_value=(0.30, 2.50)),
+        asyncio.Runner() as runner,
+        patch.object(runner.get_loop(), "time", return_value=0.0) as clock,
     ):
         adoption = adopt_codebase(
             tmp_path, budget=0.00005, model=MODEL, backend="gemini", workers=2,
         )
-        # Bound the event waits if a regression prevents one worker from starting.
-        result = asyncio.run(asyncio.wait_for(adoption, timeout=30))
+        result = runner.run(adoption)
 
     assert generate_content.await_count == 2
     requests = [call.kwargs for call in generate_content.await_args_list]
