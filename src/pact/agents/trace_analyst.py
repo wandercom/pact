@@ -30,6 +30,29 @@ Diagnosis categories: implementation_bug, contract_bug, glue_bug, design_bug.
 Be precise — identify the specific component and function where divergence occurs."""
 
 
+def _format_traces(io_traces: list[IOTrace]) -> str:
+    """Show each call followed by its descendants in recorded order."""
+    lines = []
+    ancestors: list[IOTrace] = []
+    pending = [(t, 0) for t in reversed(io_traces)]
+    while pending:
+        t, depth = pending.pop()
+        indent = "  " * (depth + 1)
+        lines.append(
+            f"{indent}- {t.component_id}.{t.function}: "
+            f"inputs={t.inputs} -> output={t.output}"
+            + (f" ERROR: {t.error}" if t.error else "")
+        )
+        if t.sub_traces:
+            # Track only this path so sibling calls can reuse a record.
+            del ancestors[depth:]
+            if any(t is parent for parent in ancestors):
+                raise ValueError("Cycle in observed I/O traces")
+            ancestors.append(t)
+            pending.extend((child, depth + 1) for child in reversed(t.sub_traces))
+    return "\n".join(lines) or "  No observed trace is available."
+
+
 async def analyze_trace(
     agent: AgentBase,
     parent_contract: ComponentContract,
@@ -44,12 +67,7 @@ async def analyze_trace(
     Returns:
         Tuple of (diagnosis, research, plan).
     """
-    trace_summary = "\n".join(
-        f"  - {t.component_id}.{t.function}: "
-        f"inputs={t.inputs} -> output={t.output}"
-        + (f" ERROR: {t.error}" if t.error else "")
-        for t in io_traces
-    )
+    trace_summary = _format_traces(io_traces)
 
     child_summary = "\n".join(
         f"  - {cid}: {c.name} ({len(c.functions)} functions)"

@@ -12,6 +12,7 @@ All failures recorded in the design document.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from datetime import datetime
 
 from pact.agents.base import AgentBase
@@ -36,11 +37,13 @@ async def diagnose_failure(
     test_results: TestResults,
     parent_id: str = "",
     sops: str = "",
+    traces_by_test_id: Mapping[str, list[IOTrace]] | None = None,
 ) -> TraceDiagnosis | None:
     """Diagnose a component failure and record it.
 
     For leaf components: implementation_bug or contract_bug.
     For parent components: glue_bug, contract_bug, or design_bug.
+    traces_by_test_id supplies observed calls keyed by exact failing test ID.
 
     Returns:
         TraceDiagnosis if diagnosis was performed, None if no failures.
@@ -98,17 +101,10 @@ async def diagnose_failure(
             if cid in contracts
         }
 
-        # Build I/O traces (placeholder — real traces from instrumentation)
-        io_traces = [
-            IOTrace(
-                component_id=cid,
-                function="(all)",
-                inputs={},
-                output="",
-                error="" if tree.nodes.get(cid, node).implementation_status == "tested" else "failed",
-            )
-            for cid in node.children
-        ]
+        io_traces = (
+            traces_by_test_id.get(failing_test.test_id, [])
+            if traces_by_test_id is not None else []
+        )
 
         diagnosis, _, _ = await analyze_trace(
             agent, contract, child_contracts,
