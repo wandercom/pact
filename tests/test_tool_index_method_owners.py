@@ -51,13 +51,17 @@ def _python_class(
     )
 
 
-def _script_class(owner: bytes, name: bytes, identifier: str, row: int = 0) -> _Node:
+def _script_class(
+    owner: bytes, name: bytes, identifier: str, row: int = 0,
+    *, kind: str = "class_declaration",
+) -> _Node:
     method = _Node(
         "method_definition",
         _Node("property_identifier", text=name, row=row + 1),
     )
     return _Node(
-        "class_declaration",
+        kind,
+        _Node("class", text=b"class", row=row),
         _Node(identifier, text=owner, row=row),
         _Node("class_body", _Node("{", row=row), method, _Node("}", row=row + 2)),
     )
@@ -123,8 +127,35 @@ def test_typescript_same_named_methods_keep_distinct_owners():
     assert "- open (in Locker) [storage.ts:L6]" in text.splitlines()
 
 
-def test_local_helper_stays_out_of_the_class_method_list():
-    helper = _Node("function_definition", _Node("identifier", text=b"fold", row=3))
+@pytest.mark.parametrize(
+    "kind, identifier, path",
+    [
+        ("abstract_class_declaration", "type_identifier", "beacon.ts"),
+        ("class", "identifier", "beacon.js"),
+        ("class", "type_identifier", "beacon.ts"),
+    ],
+)
+def test_abstract_class_and_named_class_expressions_own_methods(kind, identifier, path):
+    root = _script_class(b"Beacon", b"flash", identifier, kind=kind)
+
+    symbols = _symbols(root, path)
+
+    flash, = [s for s in symbols if s.name == "flash"]
+    assert (flash.parent, flash.parent_kind) == ("Beacon", "class")
+    text = render_tool_index_context(ToolIndex(tree_sitter_symbols=symbols))
+    assert f"- flash (in Beacon) [{path}:L2]" in text.splitlines()
+
+
+@pytest.mark.parametrize("decorator", [None, b"@cache"])
+def test_local_helper_stays_out_of_the_class_method_list(decorator):
+    row = 4 if decorator else 3
+    helper = _Node("function_definition", _Node("identifier", text=b"fold", row=row))
+    if decorator:
+        helper = _Node(
+            "decorated_definition",
+            _Node("decorator", text=decorator, row=3),
+            helper,
+        )
     root = _python_class(b"Parcel", b"@staticmethod", b"pack", helper)
 
     symbols = _symbols(root, "parcel.py")

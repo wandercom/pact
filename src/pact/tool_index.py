@@ -386,7 +386,8 @@ _FUNC_DEF_TYPES = {
     "function_item",  # Rust
 }
 _CLASS_DEF_TYPES = {
-    "class_definition", "class_declaration",
+    "class_definition", "class_declaration", "abstract_class_declaration",
+    "class",  # JavaScript/TypeScript class expressions
     "struct_item", "enum_item", "trait_item",  # Rust
 }
 # Rust impl blocks — extract as scope containers
