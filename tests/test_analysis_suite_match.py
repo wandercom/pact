@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import argparse
 import re
+from dataclasses import field
+from datetime import timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
+from threading import Lock
 
 import pytest
+from pydantic import Base64Bytes, BaseModel, ConfigDict, PrivateAttr, RootModel, model_serializer
+from pydantic.dataclasses import dataclass
 
 from pact.analyzer import analyze_project
 from pact.cli import cmd_analyze
@@ -98,6 +103,27 @@ def test_newer_suite_is_also_a_mismatch(tmp_project):
     _version_error(_analyze(tmp_project), "pebble", expected=2, actual=5)
 
 
+class _TaggedVersion(BaseModel):
+    tag: str
+
+    @model_serializer(when_used="json")
+    def as_number(self) -> int:
+        return int(self.tag.removeprefix("v"))
+
+
+class _Seconds(RootModel[timedelta]):
+    model_config = ConfigDict(ser_json_timedelta="float")
+
+
+@dataclass
+class _Digits:
+    digits: list[int] | tuple[int, ...]
+
+    @model_serializer(when_used="json")
+    def as_number(self) -> int:
+        return int("".join(map(str, self.digits)))
+
+
 class _Version(Enum):
     CURRENT = "4"
     PADDED = " +0_4.00 "
@@ -108,6 +134,13 @@ class _Version(Enum):
     NULL = None
     FRACTION = 4.5
     BYTES = b"4"
+    WRAPPED = RootModel[object](RootModel[str](" +0_4.00 "))
+    STALE = RootModel[int](3)
+    ENCODED = RootModel[Base64Bytes](b"4444")
+    TAGGED = _TaggedVersion(tag="v4")
+    SECONDS = _Seconds(timedelta(seconds=4))
+    DIGITS = _Digits([0, 4])
+    NESTED = RootModel[object](_Digits((4,)))
 
 
 def _analyze_python_versions(expected: object, actual: object) -> AnalysisReport:
@@ -137,9 +170,17 @@ def _analyze_python_versions(expected: object, actual: object) -> AnalysisReport
 
 @pytest.mark.parametrize("expected, actual", [
     (4, 4),
+    (4, Enum("V", {"FOUR": 4}).FOUR),
+    (4, Enum("V", {"FOUR": RootModel[int](4)}).FOUR),
     (4, _Version.CURRENT),
     (4, _Version.BYTES),
     (_Version.CURRENT, 4),
+    (_Version.WRAPPED, 4),
+    (_Version.ENCODED, 4444),
+    (4, _Version.TAGGED),
+    (4, _Version.SECONDS),
+    (4, _Version.DIGITS),
+    (_Version.NESTED, 4),
     (_Version.PADDED, _Version.CURRENT),
     (0, _Version.ZERO),
     (_Version.NEGATIVE, -2),
@@ -153,6 +194,8 @@ def test_matching_python_suite_version_keeps_function_gap(expected, actual):
 
 @pytest.mark.parametrize("expected, actual, message", [
     (4, 3, "expected 4, got 3"),
+    (4, _Version.STALE, "expected 4, got 3"),
+    (3, _Version.TAGGED, "expected 3, got 4"),
     (4, _Version.INVALID, "expected 4, got 'v3'"),
     (_Version.INVALID, 4, "expected 'v3', got 4"),
     (4, _Version.EMPTY, "expected 4, got ''"),
@@ -227,6 +270,109 @@ def test_analysis_does_not_consume_an_enum_payload():
     report = _analyze_python_versions(4, Version.INVALID)
     _mismatch(report, "fern", "tests/fern/contract_test_suite.json")
     assert list(Version.INVALID.value) == [4, 5]
+
+
+def test_analysis_does_not_consume_an_iterator_inside_a_root_model():
+    versions = iter([4, 5])
+    wrapped = Enum("V", {"INVALID": RootModel[object](versions)}).INVALID
+    report = _analyze_python_versions(4, wrapped)
+    _mismatch(report, "fern", "tests/fern/contract_test_suite.json")
+    assert list(versions) == [4, 5]
+
+
+@pytest.mark.parametrize("include_in_repr", [False, True])
+def test_unset_dataclass_field_does_not_interrupt_analysis(include_in_repr):
+    @dataclass
+    class Incomplete:
+        number: int
+        detail: str = field(init=False, repr=include_in_repr)
+
+    wrapped = Enum("V", {"INVALID": Incomplete(3)}).INVALID
+    report = _analyze_python_versions(4, wrapped)
+    _mismatch(report, "fern", "tests/fern/contract_test_suite.json")
+    assert not hasattr(wrapped.value, "detail")
+
+
+def test_version_serializer_sees_its_declared_enum_and_ignores_private_state():
+    class Version(RootModel[_Version]):
+        @model_serializer(when_used="json")
+        def as_number(self) -> int:
+            return self.root.value.root
+
+    class LocalVersion(_TaggedVersion):
+        _lock = PrivateAttr(default_factory=Lock)
+
+    class AliasedVersion(RootModel[int]):
+        @model_serializer(when_used="json")
+        def as_number(self, info) -> int:
+            return self.root + 1 if info.by_alias else self.root
+
+    for model in (Version(_Version.STALE), LocalVersion(tag="v3"), AliasedVersion(3)):
+        wrapped = Enum("V", {"THREE": model}).THREE
+        report = _analyze_python_versions(3, wrapped)
+        assert report.errors == []
+        gaps = [f for f in report.warnings if f.category == FindingCategory.coverage_gap]
+        assert [f.description for f in gaps] == ["Function 'reset' in 'Fern' has no test cases"]
+
+
+def test_version_serializer_preserves_unset_fields_and_private_state():
+    class Version(BaseModel):
+        number: int = 4
+        _history: list[int] = PrivateAttr(default_factory=list)
+
+        @model_serializer(when_used="json")
+        def as_number(self) -> int:
+            self._history.append(self.number)
+            return self.number if "number" in self.model_fields_set else 3
+
+    for model, expected in ((Version(), 3), (Version(number=4), 4)):
+        wrapped = Enum("V", {"CURRENT": model}).CURRENT
+        report = _analyze_python_versions(expected, wrapped)
+        assert report.errors == []
+        assert model._history == []
+
+
+def test_repeated_model_references_do_not_hide_a_serializable_version():
+    class Revision(_TaggedVersion):
+        history: list[object]
+
+    revision = Revision(tag="v4", history=[])
+    revision.history.extend([revision, revision])
+    wrapped = Enum("V", {"FOUR": revision}).FOUR
+    report = _analyze_python_versions(4, wrapped)
+    assert report.findings == _analyze_python_versions(4, 4).findings
+    assert len(revision.history) == 2
+    assert all(entry is revision for entry in revision.history)
+
+
+def test_serializing_a_nested_enum_cannot_change_the_next_analysis():
+    class Version(RootModel[int]):
+        @model_serializer(when_used="json")
+        def as_number(self) -> int:
+            number = self.root
+            self.root += 1
+            return number
+
+    member = Enum("V", {"FOUR": Version(4)}).FOUR
+    nested = Enum("Outer", {"FOUR": RootModel[object](member)}).FOUR
+    first = _analyze_python_versions(4, nested)
+    assert first.errors == []
+    assert _analyze_python_versions(4, nested).findings == first.findings
+    assert member.value.root == 4
+
+
+def test_failed_version_serialization_leaves_the_model_intact():
+    class BrokenVersion(RootModel[int]):
+        @model_serializer(when_used="json")
+        def as_number(self) -> int:
+            self.root = 0
+            raise ValueError("Cannot encode version")
+
+    wrapped = Enum("V", {"INVALID": BrokenVersion(3)}).INVALID
+    report = _analyze_python_versions(4, wrapped)
+    finding = _mismatch(report, "fern", "tests/fern/contract_test_suite.json")
+    assert "3" in finding.description
+    assert wrapped.value.root == 3
 
 
 def test_incomplete_suite_only_reports_function_gaps_at_the_matching_version(tmp_project):
