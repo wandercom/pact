@@ -92,8 +92,14 @@ class ArchitectureLaws(BaseModel):
     laws: list[ArchitectureLaw] = Field(default_factory=list)
 
 
+_QUOTED_OPERAND_RE = re.compile(r"""(?<![\w\\])(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')""")
+# Symbols may be attached to an operand ($200, 95%) but cannot stand alone.
 # Leave the right operand available for chained comparisons such as x < y > z.
-_COMPARISON_RE = re.compile(r"[^\s<>.,;:!?(]\s+([<>])=?\s+(?=[^\s<>.,;:!?)]|\.\d)")
+_COMPARISON_RE = re.compile(
+    r"(?:\d\.|\w[^\w\s<>()\[.,;:!?]*)(?:\s*\))*"
+    r"\s+([<>])=?\s+"
+    r"(?=(?:\(\s*)*[^\w\s<>()\].,;:!?]*(?:\w|\.\d))"
+)
 
 
 def _comparison_signs(value: str) -> set[int]:
@@ -106,13 +112,11 @@ def _comparison_signs(value: str) -> set[int]:
     return signs
 
 
-def _validate_gate_text(value: str, info: ValidationInfo) -> str:
-    if value.strip().casefold() in {"", "todo", "tbd", "fixme", "na", "n/a", "placeholder"}:
-        raise ValueError("Text is blank or contains only a placeholder.")
+def _check_angle_pairs(value: str, *, comparisons: bool) -> None:
     if "<" not in value or ">" not in value:
-        return value
+        return
 
-    signs = _comparison_signs(value) if info.field_name in {"description", "rule"} else set()
+    signs = _comparison_signs(value) if comparisons else set()
     # Check each pair independently, including prompts around comparisons.
     openings: list[int] = []
     for index, char in enumerate(value):
@@ -122,6 +126,28 @@ def _validate_gate_text(value: str, info: ValidationInfo) -> str:
             start = openings.pop()
             if index > start + 1 and (start not in signs or index not in signs):
                 raise ValueError("Text contains an angle-bracketed placeholder.")
+
+
+def _quoted_operand(match: re.Match[str]) -> str:
+    # Check prompts inside quotes without pairing literal brackets with outside signs.
+    _check_angle_pairs(match[0][1:-1], comparisons=True)
+    return "operand"
+
+
+def _validate_gate_text(value: str, info: ValidationInfo) -> str:
+    if value.strip().casefold() in {"", "todo", "tbd", "fixme", "na", "n/a", "placeholder"}:
+        raise ValueError("Text is blank or contains only a placeholder.")
+    if "<" not in value or ">" not in value:
+        return value
+
+    comparisons = info.field_name in {"description", "rule"}
+    text = value
+    if comparisons:
+        text = "".join(
+            _QUOTED_OPERAND_RE.sub(_quoted_operand, line)
+            for line in value.splitlines(keepends=True)
+        )
+    _check_angle_pairs(text, comparisons=comparisons)
     return value
 
 

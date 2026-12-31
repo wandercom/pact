@@ -211,3 +211,32 @@ def test_valid_gate_and_preflight_text_is_preserved(tmp_project: ProjectManager,
     parsed_preflight = ProductionPreflight.model_validate(yaml.safe_load(preflight_path.read_text()))
     assert parsed_gate.model_dump(exclude_unset=True) == gate
     assert parsed_preflight.model_dump(exclude_unset=True) == preflight
+
+
+@pytest.mark.parametrize("rule", [
+    "Notify [ < owner or team > ] on failure",
+    'If label < "a>", notify <owner>.',
+    'Check label < "<owner>".',
+])
+def test_inline_contingency_prompt(pack: Path, capsys, rule) -> None:
+    path = pack / "preflight.yaml"
+    preflight = yaml.safe_load(path.read_text())
+    preflight["contingencies"][0]["rule"] = rule
+    _write_yaml(path, preflight)
+
+    _assert_schema_error(pack, capsys, "preflight", "contingencies.0.rule")
+
+
+@pytest.mark.parametrize("description", [
+    'Check label < "a>"',
+    "Check 'a<' > label",
+    r'Check label < "a\">".',
+    "p95 < 200 and 1. > error_rate",
+    "Check price < $200 whenever count > 3.",
+    "Check .5 < (limit) > 0.",
+])
+def test_gate_comparison_operands(pack: Path, sample, capsys, description) -> None:
+    sample["description"] = description
+    _write_yaml(pack / "done_gate.yaml", {"version": "1", "items": [sample]})
+
+    _validate(pack.parent, capsys, True)
