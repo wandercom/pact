@@ -51,6 +51,8 @@ DERIVED_SOURCES = {
 
 SOURCE_FINGERPRINT_PATHS = (
     "pact.yaml",
+    "build_spec.yaml",
+    "boundary_register.yaml",
     "task.md",
     "sops.md",
     "design.md",
@@ -258,13 +260,16 @@ def _yaml_text(data: dict[str, Any]) -> str:
     return yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
 
 
-def _default_manifest(readiness: ReadinessProfile | None = None) -> dict[str, Any]:
+def _default_manifest(
+    readiness: ReadinessProfile | None = None,
+    artifact_dir: str = PRODUCTION_DIR,
+) -> dict[str, Any]:
     if readiness is None:
         readiness = ReadinessProfile()
     return {
         "version": "1",
         "profile": "production-readiness",
-        "artifact_dir": PRODUCTION_DIR,
+        "artifact_dir": artifact_dir,
         "source_fingerprint": "",
         "validated_at": "",
         "max_age_hours": 168,
@@ -397,9 +402,12 @@ def _default_gate() -> dict[str, Any]:
     return {"version": "1", "items": items}
 
 
-def _default_templates(readiness: ReadinessProfile | None = None) -> dict[str, str]:
+def _default_templates(
+    readiness: ReadinessProfile | None = None,
+    artifact_dir: str = PRODUCTION_DIR,
+) -> dict[str, str]:
     return {
-        REQUIRED_FILES["manifest"]: _yaml_text(_default_manifest(readiness)),
+        REQUIRED_FILES["manifest"]: _yaml_text(_default_manifest(readiness, artifact_dir)),
         REQUIRED_FILES["prompt"]: (
             "# Production Readiness Brief\n\n"
             "Describe the build in precise technical language. Include actors, "
@@ -546,9 +554,10 @@ def initialize_production_pack(project_dir: str | Path, *, overwrite: bool = Fal
             )
         project.init()
 
-    root = production_dir(project.project_dir, project.load_config().production_artifact_dir)
-    readiness = project.load_config().readiness
-    for relative_path, content in _default_templates(readiness).items():
+    config = project.load_config()
+    root = production_dir(project.project_dir, config.production_artifact_dir)
+    templates = _default_templates(config.readiness, config.production_artifact_dir)
+    for relative_path, content in templates.items():
         _write_if_missing(root / relative_path, content, overwrite=overwrite)
     (root / REPORTS_DIR).mkdir(parents=True, exist_ok=True)
 
