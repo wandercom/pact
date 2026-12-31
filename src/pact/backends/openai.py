@@ -14,12 +14,13 @@ from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass, field
 from fractions import Fraction
+from inspect import signature
 from types import UnionType
 from typing import Annotated, Any, TypeVar, Union, get_args, get_origin
 from urllib.parse import unquote
 
-from pydantic import AliasChoices, BaseModel, TypeAdapter, ValidationError
-from pydantic_core import SchemaValidator
+from pydantic import AliasChoices, AliasPath, BaseModel, TypeAdapter, ValidationError
+from pydantic_core import SchemaValidator, core_schema
 
 from pact.budget import BudgetExceeded, BudgetTracker
 
@@ -226,12 +227,16 @@ def _parse_response(model: type[T], data, original: dict | None = None) -> T:
         # Only revisit a tie if the ordinary validation rejected a null.
         plan = _Restoration(defer_ties=True)
         _plan_defaults(data, original, original, model, plan, ())
+        selected: dict[int, tuple[list, int]] = {}
         try:
-            return model.model_validate(plan.apply(data))
+            value = plan.apply(data, selected=selected)
+            return _validate_restored(model, value, selected)
         except ValidationError as exc:
             if not plan.deferred or not any(e["input"] is None for e in exc.errors()):
                 raise
-        return model.model_validate(_restore_defaults(data, original, original, model))
+        selected = {}
+        value = _restore_defaults(data, original, original, model, selected=selected)
+        return _validate_restored(model, value, selected)
     try:
         return model.model_validate(data)
     except ValidationError:
@@ -532,14 +537,21 @@ def _unique_null(prop: dict | bool | None, root: dict) -> bool:
 
 
 def _field_types(annotation) -> dict:
-    """Use validation names, including empty aliases and alias choices."""
+    """Map validation keys to their schema names and field annotations."""
     fields = {}
     for name, info in getattr(annotation, "model_fields", {}).items():
         alias = info.validation_alias
         if isinstance(alias, AliasChoices):
             paths = alias.convert_to_aliases()
             alias = next((path[0] for path in paths if len(path) == 1), name)
-        fields[alias if isinstance(alias, str) else name] = info.rebuild_annotation()
+        key = alias if isinstance(alias, str) else name
+        fields[key] = (key, info.rebuild_annotation())
+        # A standalone path can appear under the field name in JSON Schema.
+        if (
+            isinstance(alias, AliasPath) and len(alias.path) == 1
+            and annotation.model_config.get("validate_by_alias", True)
+        ):
+            fields.setdefault(alias.path[0], fields[name])
     return fields
 
 
@@ -567,19 +579,86 @@ def _matches_explicit_fields(value, annotation) -> bool:
     return True
 
 
-def _bind_variant(annotation, value):
-    """Build a selected model without running its post-validators twice."""
-    adapter = TypeAdapter(annotation)
-    schema = adapter.core_schema
-    if schema["type"] == "function-after":
-        # The enclosing model runs these callbacks even for existing instances.
-        # Defer them to that validation, retaining the model's field validators,
-        # configuration and native defaults here.
-        while schema["type"] == "function-after":
-            schema = schema["schema"]
-        if schema["type"] == "model":
-            return SchemaValidator(schema).validate_python(value)
-    return adapter.validate_python(value)
+def _binding_schema(schema):
+    """Leave model after-validators to the parent, which runs them even on instances."""
+    inner = schema
+    while inner["type"] == "function-after":
+        inner = inner["schema"]
+    if inner["type"] == "model":
+        return inner
+    if inner["type"] in ("list", "nullable"):
+        key = "items_schema" if inner["type"] == "list" else "schema"
+        if key in inner:
+            child = _binding_schema(inner[key])
+            if child is not inner[key]:
+                # Keep container constraints without changing the shared schema.
+                return {**inner, key: child}
+    return schema
+
+
+def _bind_variant(annotation, value, index=None, selected=None):
+    """Build the selected variant with its field validators and native defaults."""
+    if annotation is not None:
+        adapter = TypeAdapter(annotation)
+        schema = _binding_schema(adapter.core_schema)
+        if schema is adapter.core_schema:
+            return adapter.validate_python(value)
+        value = SchemaValidator(schema).validate_python(value)
+    if selected is not None and index is not None:
+        # Retain the list for as long as its identity is used for dispatch.
+        selected[id(value)] = (value, index)
+    return value
+
+
+def _validate_restored(model: type[T], value, selected: dict[int, tuple[list, int]]) -> T:
+    """Keep a rejected list from falling through to a more permissive variant."""
+    if not selected or (
+        getattr(model.model_validate, "__func__", None) is not BaseModel.model_validate.__func__
+    ):
+        return model.model_validate(value)
+
+    def select(value):
+        match = selected.get(id(value))
+        return match[1] if match is not None else -1
+
+    def visit(node):
+        if isinstance(node, list):
+            return [visit(child) for child in node]
+        if isinstance(node, tuple):
+            return (visit(node[0]), node[1])
+        if not isinstance(node, dict):
+            return node
+        result = node.copy()
+        for key in ("schema", "items_schema", "definitions"):
+            if key in node:
+                result[key] = visit(node[key])
+        if node["type"] == "model-fields":
+            result["fields"] = {name: visit(f) for name, f in node["fields"].items()}
+        elif node["type"] == "tagged-union":
+            result["choices"] = {tag: visit(c) for tag, c in node["choices"].items()}
+        elif node["type"] == "union":
+            result["choices"] = visit(node["choices"])
+            choices = {
+                i: choice[0] if isinstance(choice, tuple) else choice
+                for i, choice in enumerate(result["choices"])
+            }
+            if any(
+                c["type"] == "list" and (
+                    _binding_schema(c) is not c
+                    or c.get("items_schema", {}).get("type") == "definition-ref"
+                )
+                for c in choices.values()
+            ):
+                # Untouched values retain the ordinary union's matching rules.
+                ref = result.pop("ref", None)
+                return core_schema.tagged_union_schema({-1: result, **choices}, select, ref=ref)
+        return result
+
+    # Rebuild locally so Pydantic cannot reuse the original union validator.
+    schema = visit(model.__pydantic_core_schema__)
+    if "_use_prebuilt" in signature(SchemaValidator).parameters:
+        return SchemaValidator(schema, _use_prebuilt=False).validate_python(value)
+    return SchemaValidator(schema).validate_python(value)
 
 
 @dataclass
@@ -587,20 +666,21 @@ class _Restoration:
     """Collect decisions by response path before running any default factories."""
 
     omit: dict[tuple, object] = field(default_factory=dict)
-    bind: dict[tuple, Any] = field(default_factory=dict)
+    bind: dict[tuple, tuple[Any, int | None]] = field(default_factory=dict)
     defer_ties: bool = False
     deferred: bool = False
 
-    def apply(self, value, path=()):
+    def apply(self, value, path=(), selected=None):
         if isinstance(value, list):
-            value = [self.apply(item, (*path, i)) for i, item in enumerate(value)]
+            value = [self.apply(item, (*path, i), selected) for i, item in enumerate(value)]
         elif isinstance(value, dict):
             value = {
-                key: self.apply(item, (*path, key))
+                key: self.apply(item, (*path, key), selected)
                 for key, item in value.items() if (*path, key) not in self.omit
             }
         if path in self.bind:
-            return _bind_variant(self.bind[path], value)
+            annotation, index = self.bind[path]
+            return _bind_variant(annotation, value, index, selected)
         return value
 
     def include_common(self, candidates: list[_Restoration]) -> None:
@@ -692,12 +772,22 @@ def _plan_union(value, key, schema, root, annotation, plan, path):
         # A supplied tag already selects the model. A defaulted tag has
         # to be restored by that model before the parent can dispatch.
         if (*path, tag) in plan.omit:
-            plan.bind[path] = types[index]
+            plan.bind[path] = (types[index], None)
     elif any(
         _could_switch(value, child, root, types[i], plan, path, ordered)
         for i, child in enumerate(variants) if i != index and (not ordered or types[i] in choices)
     ):
-        plan.bind[path] = types[index]
+        branch = index if isinstance(value, list) else None
+        plan.bind[path] = (types[index], branch)
+    elif (
+        isinstance(value, list) and proposals[index].omit
+        and any(get_origin(t) is list for i, t in enumerate(types) if i != index)
+    ):
+        # Keep raw items when no pre-binding is needed. A rejected list
+        # still must not switch branches once identifying keys are gone.
+        branch_schema = TypeAdapter(types[index]).core_schema
+        if _binding_schema(branch_schema) is not branch_schema:
+            plan.bind[path] = (None, index)
 
 
 def _plan_defaults(value, schema: dict | bool | None, root: dict, annotation, plan, path):
@@ -728,22 +818,25 @@ def _plan_defaults(value, schema: dict | bool | None, root: dict, annotation, pl
         return
 
     fields = _field_types(annotation)
+    properties = schema.get("properties", {})
     required = schema.get("required", [])
     for key, item in value.items():
-        prop = schema.get("properties", {}).get(key)
+        name, item_type = fields.get(key, (key, None))
+        prop_key = key if key in properties else name
+        prop = properties.get(prop_key)
         if not isinstance(prop, dict):
             continue
-        if item is None and key not in required and not _matches(None, prop, root):
+        if item is None and prop_key not in required and not _matches(None, prop, root):
             # Unknown factories cannot be assumed equal. Keep false distinct from 0.
             plan.omit[(*path, key)] = (
                 json.dumps(prop["default"], sort_keys=True) if "default" in prop else object()
             )
         else:
-            _plan_defaults(item, prop, root, fields.get(key), plan, (*path, key))
+            _plan_defaults(item, prop, root, item_type, plan, (*path, key))
 
 
-def _restore_defaults(value, schema: dict | bool, root: dict, annotation=None):
+def _restore_defaults(value, schema: dict | bool, root: dict, annotation=None, *, selected=None):
     """Omit only wire placeholders, leaving the actual defaults to Pydantic."""
     plan = _Restoration()
     _plan_defaults(value, schema, root, annotation, plan, ())
-    return plan.apply(value)
+    return plan.apply(value, selected=selected)
