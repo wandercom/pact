@@ -27,6 +27,7 @@ from pact.agents.code_author import author_code
 from pact.backends.agent_runtime import provider_for_backend, session_id_for_project
 from pact.boundary_register import load_register_entries
 from pact.interface_stub import get_required_exports
+from pact.lifecycle import run_component_group
 from pact.project import ProjectManager
 from pact.resolution import ScoredAttempt, format_resolution_summary, select_winner
 from pact.schemas import (
@@ -1271,8 +1272,31 @@ async def implement_component_competitive(
 
     # Promote winner to main src/
     project.promote_attempt(component_id, winner.attempt_id)
+    project.save_test_results(component_id, winner.test_results)
 
     return winner.test_results
+
+
+def _implementation_inputs(
+    project: ProjectManager, tree: DecompositionTree, target_components: set[str] | None,
+) -> tuple[dict[str, ComponentContract], dict[str, ContractTestSuite], list[str]]:
+    completed = project.reusable_components(tree)
+    contracts = project.load_all_contracts()
+    test_suites = project.load_all_test_suites()
+    implementable = []
+    for node in tree.leaves():
+        cid = node.component_id
+        if cid in completed or (target_components and cid not in target_components):
+            continue
+        if cid not in contracts:
+            logger.warning("No contract for %s, skipping", cid)
+            continue
+        if cid not in test_suites:
+            logger.warning("No test suite for %s, skipping", cid)
+            continue
+        project.check_component_inputs(cid, contracts[cid], test_suites[cid])
+        implementable.append(cid)
+    return contracts, test_suites, implementable
 
 
 async def implement_all_iterative(
@@ -1312,24 +1336,7 @@ async def implement_all_iterative(
     Returns:
         Dict of component_id -> TestResults.
     """
-    contracts = project.load_all_contracts()
-    test_suites = project.load_all_test_suites()
-    results: dict[str, TestResults] = {}
-
-    # Determine which leaves to implement
-    leaf_ids = [n.component_id for n in tree.leaves()]
-    if target_components:
-        leaf_ids = [cid for cid in leaf_ids if cid in target_components]
-
-    implementable: list[str] = []
-    for cid in leaf_ids:
-        if cid not in contracts:
-            logger.warning("No contract for %s, skipping", cid)
-            continue
-        if cid not in test_suites:
-            logger.warning("No test suite for %s, skipping", cid)
-            continue
-        implementable.append(cid)
+    contracts, test_suites, implementable = _implementation_inputs(project, tree, target_components)
 
     async def _impl_one(component_id: str) -> tuple[str, TestResults]:
         contract = contracts[component_id]
@@ -1353,36 +1360,10 @@ async def implement_all_iterative(
             timeout=timeout,
             backend_name=backend_name,
         )
+        project.checkpoint_component(tree, contract, test_results)
         return component_id, test_results
 
-    if parallel and len(implementable) > 1:
-        sem = asyncio.Semaphore(max_concurrent)
-
-        async def _guarded(cid: str) -> tuple[str, TestResults]:
-            async with sem:
-                return await _impl_one(cid)
-
-        gather_results = await asyncio.gather(
-            *[_guarded(cid) for cid in implementable]
-        )
-        for component_id, test_results in gather_results:
-            results[component_id] = test_results
-    else:
-        for component_id in implementable:
-            _, test_results = await _impl_one(component_id)
-            results[component_id] = test_results
-
-    # Update tree node statuses
-    for component_id, test_results in results.items():
-        node = tree.nodes.get(component_id)
-        if node:
-            node.implementation_status = (
-                "tested" if test_results.all_passed else "failed"
-            )
-            node.test_results = test_results
-
-    project.save_tree(tree)
-    return results
+    return await run_component_group(implementable, _impl_one, parallel, max_concurrent)
 
 
 async def implement_all(
@@ -1420,34 +1401,9 @@ async def implement_all(
     Returns:
         Dict of component_id -> TestResults.
     """
-    contracts = project.load_all_contracts()
-    test_suites = project.load_all_test_suites()
-    results: dict[str, TestResults] = {}
+    contracts, test_suites, implementable = _implementation_inputs(project, tree, target_components)
 
-    # Determine which leaves to implement
-    leaf_ids = [n.component_id for n in tree.leaves()]
-    if target_components:
-        leaf_ids = [cid for cid in leaf_ids if cid in target_components]
-
-    # Filter to implementable leaves
-    implementable: list[str] = []
-    for cid in leaf_ids:
-        if cid not in contracts:
-            logger.warning("No contract for %s, skipping", cid)
-            continue
-        if cid not in test_suites:
-            logger.warning("No test suite for %s, skipping", cid)
-            continue
-        implementable.append(cid)
-
-    async def _impl_one(component_id: str, sem: asyncio.Semaphore | None = None) -> tuple[str, TestResults]:
-        """Implement one component (sequential or competitive)."""
-        if sem:
-            async with sem:
-                return await _impl_one_inner(component_id)
-        return await _impl_one_inner(component_id)
-
-    async def _impl_one_inner(component_id: str) -> tuple[str, TestResults]:
+    async def _impl_one(component_id: str) -> tuple[str, TestResults]:
         contract = contracts[component_id]
         dep_contracts = {
             dep_id: contracts[dep_id]
@@ -1468,6 +1424,7 @@ async def implement_all(
                 external_context=external_context,
                 learnings=learnings,
             )
+            project.checkpoint_component(tree, contract, test_results)
         else:
             impl_agent = agent_factory() if (parallel and agent_factory) else agent
             try:
@@ -1482,36 +1439,11 @@ async def implement_all(
                     external_context=external_context,
                     learnings=learnings,
                 )
+                project.checkpoint_component(tree, contract, test_results)
             finally:
                 if parallel and agent_factory and impl_agent is not agent:
                     await impl_agent.close()
 
         return component_id, test_results
 
-    if parallel and len(implementable) > 1:
-        # Parallel execution with concurrency limit
-        sem = asyncio.Semaphore(max_concurrent)
-        gather_results = await asyncio.gather(
-            *[_impl_one(cid, sem) for cid in implementable]
-        )
-        for component_id, test_results in gather_results:
-            results[component_id] = test_results
-    else:
-        # Sequential (current behavior, unchanged)
-        for component_id in implementable:
-            _, test_results = await _impl_one(component_id)
-            results[component_id] = test_results
-
-    # Update tree node statuses
-    for component_id, test_results in results.items():
-        node = tree.nodes.get(component_id)
-        if node:
-            node.implementation_status = (
-                "tested" if test_results.all_passed else "failed"
-            )
-            node.test_results = test_results
-
-    # Save updated tree
-    project.save_tree(tree)
-
-    return results
+    return await run_component_group(implementable, _impl_one, parallel, max_concurrent)

@@ -9,12 +9,12 @@ When parent-level tests fail, I/O tracing finds the failure point.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections.abc import Callable
 
 from pact.agents.base import AgentBase
 from pact.backends.agent_runtime import provider_for_backend, session_id_for_project
+from pact.lifecycle import run_component_group
 from pact.project import ProjectManager
 from pact.schemas import (
     ComponentContract,
@@ -195,9 +195,7 @@ The glue code should:
         )
 
         # Save results to internal composition dir
-        internal_comp = project._internal_composition_dir(parent_id)
-        results_path = internal_comp / "test_results.json"
-        results_path.write_text(test_results.model_dump_json(indent=2))
+        project.save_test_results(parent_id, test_results, composition=True)
 
         if test_results.all_passed:
             logger.info(
@@ -239,6 +237,7 @@ async def integrate_all(
     Returns:
         Dict of parent_id -> TestResults.
     """
+    completed = project.reusable_components(tree)
     contracts = project.load_all_contracts()
     test_suites = project.load_all_test_suites()
     results: dict[str, TestResults] = {}
@@ -254,7 +253,7 @@ async def integrate_all(
 
     async def _integrate_one(component_id: str) -> tuple[str, TestResults] | None:
         node = tree.nodes.get(component_id)
-        if not node or not node.children:
+        if not node or not node.children or component_id in completed:
             return None
 
         if component_id not in contracts:
@@ -271,6 +270,7 @@ async def integrate_all(
         if not test_suite:
             logger.warning("No test suite for parent %s", component_id)
             return None
+        project.check_component_inputs(component_id, contracts[component_id], test_suite)
 
         int_agent = agent_factory() if (parallel and agent_factory) else agent
         try:
@@ -282,35 +282,16 @@ async def integrate_all(
                 max_attempts=max_attempts,
                 sops=sops,
             )
+            project.checkpoint_component(tree, contracts[component_id], test_results)
         finally:
             if parallel and agent_factory and int_agent is not agent:
                 await int_agent.close()
 
-        node.implementation_status = (
-            "tested" if test_results.all_passed else "failed"
-        )
-        node.test_results = test_results
         return component_id, test_results
 
     for group in groups:
-        if parallel and len(group) > 1:
-            sem = asyncio.Semaphore(max_concurrent)
+        results.update(await run_component_group(group, _integrate_one, parallel, max_concurrent))
 
-            async def _limited(cid: str) -> tuple[str, TestResults] | None:
-                async with sem:
-                    return await _integrate_one(cid)
-
-            gather_results = await asyncio.gather(*[_limited(cid) for cid in group])
-            for result in gather_results:
-                if result:
-                    results[result[0]] = result[1]
-        else:
-            for component_id in group:
-                result = await _integrate_one(component_id)
-                if result:
-                    results[result[0]] = result[1]
-
-    project.save_tree(tree)
     return results
 
 
@@ -366,8 +347,10 @@ async def integrate_component_iterative(
         for cid, path in child_src_dirs_rel.items()
     )
 
-    # Write test file so the agent can run it
+    # A coding agent needs a project-relative path even with an external audit checkout.
     test_file = project.test_code_path(parent_id)
+    if not test_file.is_relative_to(project.project_dir):
+        test_file = project.dev_test_code_path(parent_id)
     if not test_file.exists() and parent_test_suite.generated_code:
         test_file.parent.mkdir(parents=True, exist_ok=True)
         test_file.write_text(parent_test_suite.generated_code)
@@ -563,9 +546,7 @@ Do NOT use sys.path manipulation. Just import children by their module name.
     )
 
     # Save results to internal composition dir
-    internal_comp = project._internal_composition_dir(parent_id)
-    results_path = internal_comp / "test_results.json"
-    results_path.write_text(test_results.model_dump_json(indent=2))
+    project.save_test_results(parent_id, test_results, composition=True)
 
     project.append_audit(
         "test_run",
@@ -599,6 +580,7 @@ async def integrate_all_iterative(
     Returns:
         Dict of parent_id -> TestResults.
     """
+    completed = project.reusable_components(tree)
     contracts = project.load_all_contracts()
     test_suites = project.load_all_test_suites()
     results: dict[str, TestResults] = {}
@@ -613,7 +595,7 @@ async def integrate_all_iterative(
 
     async def _integrate_one(component_id: str) -> tuple[str, TestResults] | None:
         node = tree.nodes.get(component_id)
-        if not node or not node.children:
+        if not node or not node.children or component_id in completed:
             return None
 
         if component_id not in contracts:
@@ -630,6 +612,7 @@ async def integrate_all_iterative(
         if not test_suite:
             logger.warning("No test suite for parent %s", component_id)
             return None
+        project.check_component_inputs(component_id, contracts[component_id], test_suite)
 
         test_results = await integrate_component_iterative(
             project, component_id,
@@ -646,29 +629,10 @@ async def integrate_all_iterative(
             backend_name=backend_name,
         )
 
-        node.implementation_status = (
-            "tested" if test_results.all_passed else "failed"
-        )
-        node.test_results = test_results
+        project.checkpoint_component(tree, contracts[component_id], test_results)
         return component_id, test_results
 
     for group in groups:
-        if parallel and len(group) > 1:
-            sem = asyncio.Semaphore(max_concurrent)
+        results.update(await run_component_group(group, _integrate_one, parallel, max_concurrent))
 
-            async def _limited(cid: str) -> tuple[str, TestResults] | None:
-                async with sem:
-                    return await _integrate_one(cid)
-
-            gather_results = await asyncio.gather(*[_limited(cid) for cid in group])
-            for result in gather_results:
-                if result:
-                    results[result[0]] = result[1]
-        else:
-            for component_id in group:
-                result = await _integrate_one(component_id)
-                if result:
-                    results[result[0]] = result[1]
-
-    project.save_tree(tree)
     return results

@@ -1895,7 +1895,7 @@ async def cmd_build(args: argparse.Namespace) -> None:
     from pact.budget import BudgetTracker
     from pact.scheduler import Scheduler
 
-    project = ProjectManager(args.project_dir)
+    project = ProjectManager(args.project_dir).with_audit_config()
     global_config = load_global_config()
     project_config = load_project_config(args.project_dir)
 
@@ -1947,23 +1947,21 @@ async def cmd_build(args: argparse.Namespace) -> None:
     else:
         print("  Mode: sequential")
 
-    await scheduler.build_component(
+    state = await scheduler.build_component(
         args.component_id,
         competitive=args.competitive,
         num_agents=args.agents,
     )
 
-    # Show result
-    updated_tree = project.load_tree()
-    if updated_tree:
-        updated_node = updated_tree.nodes.get(args.component_id)
-        if updated_node and updated_node.test_results:
-            tr = updated_node.test_results
-            if tr.all_passed:
-                print(f"\nSUCCESS: {tr.passed}/{tr.total} tests passed")
-            else:
-                print(f"\nFAILED: {tr.passed}/{tr.total} tests passed, "
-                      f"{tr.failed} failed, {tr.errors} errors")
+    # The tree may still hold a previous passing implementation after a failed rebuild.
+    tr = scheduler.last_build_result
+    if tr is None:
+        print(f"\nFAILED: {state.pause_reason}")
+    elif tr.all_passed:
+        print(f"\nSUCCESS: {tr.passed}/{tr.total} tests passed")
+    else:
+        print(f"\nFAILED: {tr.passed}/{tr.total} tests passed, "
+              f"{tr.failed} failed, {tr.errors} errors")
 
     print(f"\nSpend: ${budget.project_spend:.4f}")
 
@@ -2345,47 +2343,26 @@ def cmd_clean(args: argparse.Namespace) -> None:
 
 def cmd_resume(args: argparse.Namespace) -> None:
     """Resume a failed or paused run."""
-    from pact.lifecycle import compute_resume_strategy, execute_resume
-    from pact.daemon import send_signal
+    from pact.lifecycle import RunNotResumable, resume_run
 
     project = ProjectManager(args.project_dir)
     if not project.has_state():
         print("No active run found.")
         return
 
-    state = project.load_state()
-
-    if state.status == "active":
-        print("Run is already active.")
-        return
-
-    if state.status == "completed":
-        print("Run already completed.")
-        return
-
     try:
-        strategy = compute_resume_strategy(state)
-    except ValueError as e:
-        print(f"Cannot resume: {e}")
+        strategy = resume_run(project, getattr(args, "from_phase", None))
+    except RunNotResumable as exc:
+        print(f"{exc}.")
         return
-
-    if args.from_phase:
-        strategy.resume_phase = args.from_phase
-
-    # Log the original failure before clearing
-    original_reason = state.pause_reason
-    project.append_audit("daemon_resume", f"Resuming from {state.status}: {original_reason}")
-
-    state = execute_resume(state, strategy)
-    project.save_state(state)
+    except (ValueError, OSError) as exc:
+        print(f"Cannot resume: {exc}")
+        return
 
     print(f"Resumed from {strategy.resume_phase}")
-    print(f"  Original failure: {original_reason}")
+    print(f"  Original failure: {strategy.original_reason}")
     print(f"  Completed components: {len(strategy.completed_components)}")
-
-    # Signal daemon if running
-    sent = send_signal(args.project_dir, "resumed")
-    if sent:
+    if strategy.daemon_signaled:
         print("Daemon signaled to continue.")
     else:
         print(f"Start daemon with: pact daemon {args.project_dir}")
@@ -3360,10 +3337,14 @@ def cmd_sentinel_push_contract(args: argparse.Namespace) -> None:
         return
 
     contract = ComponentContract.model_validate_json(contract_path.read_text())
-    project = ProjectManager(args.project_dir)
+    if contract.component_id != args.component_id:
+        print(f"Contract ID {contract.component_id!r} does not match {args.component_id!r}")
+        return
+    project = ProjectManager(args.project_dir).with_audit_config()
 
-    # Save the tightened contract
-    project.save_contract(contract)
+    # Serialize replacement with the checkpoint read performed by resume.
+    with project._file_lock("state"):
+        project.save_contract(contract)
     print(f"Contract updated for {args.component_id}")
     print(f"  Version: {contract.version}")
     print(f"  Functions: {len(contract.functions)}")
