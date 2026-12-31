@@ -19,7 +19,11 @@ suffixes handle collisions.
 
 from __future__ import annotations
 
+import fcntl
+import os
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -103,16 +107,46 @@ def extract_slug(path: Path) -> str:
 
 
 def _unique_dir(parent: Path, slug: str) -> Path:
-    """Find a unique subdirectory: parent/slug, parent/slug-2, ..."""
-    candidate = parent / slug
-    if not candidate.exists():
-        return candidate
-    for i in range(2, 10000):
-        candidate = parent / f"{slug}-{i}"
-        if not candidate.exists():
+    """Reserve parent/slug, parent/slug-2, ... exclusively."""
+    suffix = 1
+    while True:
+        candidate = parent / (slug if suffix == 1 else f"{slug}-{suffix}")
+        try:
+            candidate.mkdir()
             return candidate
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    return parent / f"{slug}-{ts}"
+        except FileExistsError:
+            suffix += 1
+        except FileNotFoundError:
+            # Cleanup removed the parent. Retry the same name.
+            parent.mkdir(parents=True, exist_ok=True)
+
+
+@contextmanager
+def _exclude_cleanup(archive_base: Path) -> Iterator[None]:
+    """Share the project state lock with writers, excluding clear_state()."""
+    state_dir = archive_base.parent
+    if state_dir.name.casefold() != ".pact":
+        yield
+        return
+
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock = state_dir / ".state.lock"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    while True:
+        fd = os.open(lock, flags, 0o666)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            # Like ProjectManager._file_lock, retry if cleanup detached a
+            # hardlinked sidecar while we waited for the lock.
+            try:
+                current = lock.lstat()
+            except FileNotFoundError:
+                continue
+            if os.path.samestat(os.fstat(fd), current):
+                yield
+                return
+        finally:
+            os.close(fd)
 
 
 def archive_artifacts(
@@ -157,17 +191,36 @@ def archive_artifacts(
         mtime = max(p.stat().st_mtime for p in existing)
         slug = datetime.fromtimestamp(mtime).strftime("%Y%m%d-%H%M%S")
 
-    archive_base.mkdir(parents=True, exist_ok=True)
-    subdir = _unique_dir(archive_base, slug)
-    subdir.mkdir(parents=True, exist_ok=True)
-
-    archived: list[tuple[Path, Path]] = []
-    for path in existing:
-        dest = subdir / path.name
-        path.rename(dest)
-        archived.append((path, dest))
+    with _exclude_cleanup(archive_base):
+        archive_base.mkdir(parents=True, exist_ok=True)
+        subdir = _unique_dir(archive_base, slug)
+        # Pin the destination even for standalone archives without a state
+        # lock. A replacement at the same path must never receive our moves.
+        fd = os.open(subdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        archived: list[tuple[Path, Path]] = []
+        try:
+            for path in existing:
+                os.rename(path, path.name, dst_dir_fd=fd)
+                archived.append((path, subdir / path.name))
+        except OSError:
+            if not archived:
+                # Never remove populated sessions or mask the move error.
+                with suppress(OSError):
+                    if os.path.samestat(os.fstat(fd), subdir.lstat()):
+                        subdir.rmdir()
+            raise
+        finally:
+            os.close(fd)
 
     return subdir, archived
+
+
+def _entries(directory: Path) -> list[Path]:
+    """Snapshot names even when cleanup races with enumeration."""
+    try:
+        return list(directory.iterdir())
+    except FileNotFoundError:
+        return []
 
 
 def list_archived_sessions(archive_base: Path) -> list[dict[str, str | Path]]:
@@ -178,13 +231,22 @@ def list_archived_sessions(archive_base: Path) -> list[dict[str, str | Path]]:
     """
     if not archive_base.exists():
         return []
-    dirs = [d for d in archive_base.iterdir() if d.is_dir()]
-    dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
-    result = []
-    for d in dirs:
-        files = [f.name for f in d.iterdir() if f.is_file()]
-        result.append({"slug": d.name, "path": d, "files": files})
-    return result
+    sessions = []
+    for d in _entries(archive_base):
+        try:
+            if not d.is_dir():
+                continue
+            entries = _entries(d)
+            # A moved relative link can be the only entry and no longer resolve.
+            if not entries:
+                continue
+            mtime = d.stat().st_mtime
+        except FileNotFoundError:
+            continue
+        files = [f.name for f in entries if f.is_file()]
+        sessions.append((mtime, {"slug": d.name, "path": d, "files": files}))
+    sessions.sort(key=lambda item: item[0], reverse=True)
+    return [session for _, session in sessions]
 
 
 def load_archived_artifacts(archive_base: Path, slug: str | None = None) -> dict[str, str]:
@@ -212,7 +274,7 @@ def load_archived_artifacts(archive_base: Path, slug: str | None = None) -> dict
         subdir = sessions[0]["path"]
 
     artifacts = {}
-    for f in subdir.iterdir():
+    for f in _entries(subdir):
         if f.is_file():
             try:
                 artifacts[f.name] = f.read_text(encoding="utf-8")
