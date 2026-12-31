@@ -176,6 +176,60 @@ def test_descendants_precede_next_call_and_keep_their_errors(diagnose, nested):
         assert prompt.count("missing unit") == 1
 
 
+def test_real_close_error_follows_successful_nested_format(diagnose):
+    prepare = IOTrace(component_id="pack", function="prepare", sub_traces=[
+        IOTrace(component_id="label", function="format"),
+    ])
+    close = IOTrace(component_id="pack", function="close", error="missing unit")
+    for prompt in diagnose({"bag_total": [prepare, close]}, revise=True):
+        assert _trace_section(prompt).splitlines() == [
+            "  - pack.prepare: inputs={} -> output=''",
+            "    - label.format: inputs={} -> output=''",
+            "  - pack.close: inputs={} -> output='' error='missing unit'",
+        ]
+
+
+def test_nested_function_cannot_create_a_root_call(diagnose):
+    function = "format: inputs={} -> output=''\n  - pack.close"
+    prepare = IOTrace(component_id="pack", function="prepare", sub_traces=[
+        IOTrace(component_id="label", function=function, error="missing unit"),
+    ])
+    for prompt in diagnose({"bag_total": [prepare]}, revise=True):
+        assert _trace_section(prompt).splitlines() == [
+            "  - pack.prepare: inputs={} -> output=''",
+            f"    - label.{function!r}: inputs={{}} -> output='' error='missing unit'",
+        ]
+
+
+def test_nested_names_keep_component_and_function_boundaries(diagnose):
+    component = "pack.prepare: inputs={} -> output=''\r\n  - label"
+    function = "format\u2028  - pack.close"
+    prepare = IOTrace(component_id=component, function="prepare", sub_traces=[
+        IOTrace(component_id="label", function=function),
+        IOTrace(component_id="label", function=repr(function)),
+        IOTrace(component_id="label.unit", function="print"),
+        IOTrace(component_id="label", function="unit.print"),
+    ])
+    for prompt in diagnose({"bag_total": [prepare]}, revise=True):
+        assert _trace_section(prompt).splitlines() == [
+            f"  - {component!r}.prepare: inputs={{}} -> output=''",
+            f"    - label.{function!r}: inputs={{}} -> output=''",
+            f"    - label.{repr(function)!r}: inputs={{}} -> output=''",
+            "    - 'label.unit'.print: inputs={} -> output=''",
+            "    - label.'unit.print': inputs={} -> output=''",
+        ]
+
+
+def test_flat_names_remain_verbatim(diagnose):
+    component = "pack.unit"
+    function = "format: inputs={} -> output=''\n  - pack.close"
+    call = IOTrace(component_id=component, function=function, error="missing unit")
+    for prompt in diagnose({"bag_total": [call]}, revise=True):
+        assert _trace_section(prompt) == (
+            f"  - {component}.{function}: inputs={{}} -> output= ERROR: missing unit"
+        )
+
+
 def test_nested_output_is_distinct_from_a_recorded_error(diagnose):
     prepare = IOTrace(component_id="pack", function="prepare", sub_traces=[
         IOTrace(component_id="label", function="format", output="ok ERROR: missing unit"),
@@ -329,6 +383,27 @@ def test_flat_multiline_output_with_error_text_stays_verbatim(diagnose):
     output = "ok ERROR: missing unit\n\n- label.print"
     prompts = diagnose({"bag_total": [_weigh(output=output)]})
     assert tuple(prompts) == _original_flat_prompts(output)
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["literal-output", "observed-child"])
+def test_nested_call_is_distinct_from_the_same_text_in_flat_output(diagnose, nested):
+    child_line = "    - label.format: inputs={} -> output='' error='missing unit'"
+    output = f"'12'\n{child_line}"
+    if nested:
+        call = _weigh()
+        child = IOTrace(component_id="label", function="format", error="missing unit")
+        call.sub_traces.append(child)
+    else:
+        call = _weigh(output=output)
+
+    prompts = diagnose({"bag_total": [call]})
+    for prompt, flat in zip(prompts, _original_flat_prompts(output), strict=True):
+        if nested:
+            assert prompt != flat
+            assert "nested i/o traces:\n" in prompt.lower()
+            assert _trace_section(prompt).splitlines() == [_weigh_line("'12'"), child_line]
+        else:
+            assert prompt == flat
 
 
 def test_large_flat_output_preserves_complete_prompt_bytes(diagnose):
