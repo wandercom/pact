@@ -187,7 +187,14 @@ def _check_duplication(
     return findings
 
 
-def _matching_delimiters(expression: str) -> dict[int, int]:
+def _owner_at(expression: str, components: list[str], start: int, end: int) -> str | None:
+    """Components are ordered longest first, including IDs with punctuation."""
+    return next((
+        cid for cid in components if expression.startswith(cid + ".", start, end)
+    ), None)
+
+
+def _matching_delimiters(expression: str, components: list[str]) -> dict[int, int]:
     """Index balanced groups so even deeply nested expressions need one scan."""
     pairs = {}
     stack: list[int] = []
@@ -196,7 +203,16 @@ def _matching_delimiters(expression: str) -> dict[int, int]:
     start = 0
     escaped = False
     boundary = True
-    for i, char in enumerate(expression):
+    i = 0
+    while i < len(expression):
+        # Punctuation in a known owner cannot open or close a group.
+        if boundary and not quote:
+            owner = _owner_at(expression, components, i, len(expression))
+            if owner is not None:
+                i += len(owner) + 1
+                boundary = False
+                continue
+        char = expression[i]
         if quote:
             if escaped:
                 escaped = False
@@ -214,6 +230,7 @@ def _matching_delimiters(expression: str) -> dict[int, int]:
             pairs[stack.pop()] = i
         if not char.isspace():
             boundary = char in "([,{|"
+        i += 1
     return pairs
 
 
@@ -233,7 +250,7 @@ def _qualified_references(
     if "." not in expression:
         return []
 
-    pairs = _matching_delimiters(expression)
+    pairs = _matching_delimiters(expression, components)
     references: list[tuple[str, str | None]] = []
     quote_ends: set[int] = set()
     pending = [(0, len(expression), "")]
@@ -244,9 +261,7 @@ def _qualified_references(
         # Try the intact ID before treating leading spaces as formatting.
         owner = None
         while start < end:
-            owner = next((
-                cid for cid in components if expression.startswith(cid + ".", start, end)
-            ), None)
+            owner = _owner_at(expression, components, start, end)
             if quoted or owner is not None or not expression[start].isspace():
                 break
             start += 1
@@ -279,7 +294,7 @@ def _qualified_references(
             if expression[start] in ("'", '"'):
                 # The outer scan treated the quoted region as opaque.
                 quote_ends.add(end - 1)
-                inner = _matching_delimiters(expression[start + 1:end - 1])
+                inner = _matching_delimiters(expression[start + 1:end - 1], components)
                 pairs.update({start + 1 + a: start + 1 + b for a, b in inner.items()})
             pending.append((start + 1, end - 1, "[]" if expression[start] == "[" else ""))
         elif bracket is not None and pairs.get(bracket) == end - 1:

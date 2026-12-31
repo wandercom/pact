@@ -208,6 +208,27 @@ def test_adopted_component(tmp_path, source, owner):
     project.check_missing(project.analyze(), owner, "Outlinex", "root")
 
 
+@pytest.mark.parametrize("name", ["Outline", "Outlinex"])
+def test_closing_bracket_in_adopted_owner(tmp_path, name):
+    (tmp_path / "part]shell.ts").write_text("export function draw(): number { return 1; }\n")
+    tree = build_decomposition_tree(analyze_codebase(tmp_path, language="typescript"))
+    owner = "part]shell"
+    assert tree.nodes[owner].component_id == owner
+    project = _Project(tmp_path, tree)
+    if owner not in project.contracts["root"].dependencies:
+        project.contracts["root"].dependencies.append(owner)
+    project.exports(owner, "Outline")
+    project.input("root", "part]shell.Outline")
+    assert project.analyze().findings == []
+
+    project.input("root", f"part]shell.Outline | list[part]shell.{name}]")
+    report = project.analyze()
+    if name == "Outline":
+        assert report.findings == []
+    else:
+        project.check_missing(report, owner, name, "root")
+
+
 def test_deeply_grouped_second_reference(project):
     prefix = "shell.Outline | " + "(" * 1050
     suffix = ")" * 1050
