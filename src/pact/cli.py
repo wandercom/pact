@@ -45,6 +45,7 @@ import json
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from pact.config import load_global_config, load_project_config
@@ -52,11 +53,12 @@ from pact.lifecycle import format_run_summary
 from pact.project import (
     ImplementationChanged,
     ImplementationFiles,
+    InterviewConflict,
     ProjectManager,
     implementation_files,
     open_implementation_file,
 )
-from pact.schemas import TestResults
+from pact.schemas import AnswerSource, AuditedAnswer, InterviewResult, TestResults
 
 logger = logging.getLogger(__name__)
 
@@ -557,11 +559,14 @@ def main() -> None:
     elif args.command == "spec":
         cmd_spec(args)
     elif args.command == "interview":
-        asyncio.run(cmd_interview(args))
+        if code := asyncio.run(cmd_interview(args)):
+            sys.exit(code)
     elif args.command == "answer":
-        cmd_answer(args)
+        if code := cmd_answer(args):
+            sys.exit(code)
     elif args.command == "approve":
-        cmd_approve(args)
+        if code := cmd_approve(args):
+            sys.exit(code)
     elif args.command == "validate":
         cmd_validate(args)
     elif args.command == "design":
@@ -723,9 +728,9 @@ def cmd_wizard(args: argparse.Namespace) -> None:
 
     if config.run_interview:
         print("\nStarting interview phase...")
-        asyncio.run(cmd_interview(argparse.Namespace(
-            project_dir=project_dir, verbose=False,
-        )))
+        interview_args = argparse.Namespace(project_dir=project_dir, verbose=False)
+        if code := asyncio.run(cmd_interview(interview_args)):
+            sys.exit(code)
     else:
         print("\nNext steps:")
         print("  1. Review and refine task.md")
@@ -957,7 +962,7 @@ def cmd_status(args: argparse.Namespace) -> None:
     interview = project.load_interview()
     if interview:
         total_q = len(interview.questions)
-        answered = len(interview.user_answers)
+        answered = interview.answered_count
         pending = total_q - answered
         approved_str = "approved" if interview.approved else "not approved"
         print(f"\nInterview: {total_q} questions, {answered} answered ({pending} pending) — {approved_str}")
@@ -1086,7 +1091,7 @@ def _project_status_snapshot(project: ProjectManager, health: dict) -> dict:
         },
         "interview": None if interview is None else {
             "questions": len(interview.questions),
-            "answered": sum(question in interview.user_answers for question in interview.questions),
+            "answered": interview.answered_count,
             "approved": interview.approved if "approved" in interview.model_fields_set else None,
         },
         "decomposition": None if tree is None else {
@@ -1540,7 +1545,7 @@ def cmd_signal(args: argparse.Namespace) -> None:
         print("Failed to send signal (FIFO not found or daemon not listening)")
 
 
-async def cmd_interview(args: argparse.Namespace) -> None:
+async def cmd_interview(args: argparse.Namespace) -> int:
     """Run the interview phase only."""
     from pact.agents.base import AgentBase
     from pact.budget import BudgetTracker
@@ -1548,6 +1553,7 @@ async def cmd_interview(args: argparse.Namespace) -> None:
     from pact.decomposer import run_interview
 
     project = ProjectManager(args.project_dir)
+    version = project.interview_version()
     global_config = load_global_config()
     project_config = load_project_config(args.project_dir)
 
@@ -1569,7 +1575,13 @@ async def cmd_interview(args: argparse.Namespace) -> None:
             sops,
             readiness_profile=project_config.readiness,
         )
-        project.save_interview(result)
+        if not result.questions:
+            result.approved = True
+        try:
+            project.save_interview(result, expected=version)
+        except InterviewConflict as exc:
+            print(exc)
+            return 1
 
         if result.questions:
             print("Interview questions:")
@@ -1584,39 +1596,74 @@ async def cmd_interview(args: argparse.Namespace) -> None:
             print(f"\nAnswer with: pact answer {args.project_dir}")
         else:
             print("No questions — ready to decompose.")
-            result.approved = True
-            project.save_interview(result)
+        return 0
     finally:
         await agent.close()
 
 
-def cmd_answer(args: argparse.Namespace) -> None:
+def _complete_interview(
+    interview: InterviewResult, responses: list[tuple[str, AnswerSource, float]],
+) -> None:
+    """Share the last value for a question, but retain each matching row's source."""
+    previous = {a.row_id: a for a in interview.audited_answers}
+    shared = dict(zip(interview.questions, responses, strict=True))
+    records = []
+    for i, row in enumerate(interview.question_rows):
+        answer, source, confidence = responses[i]
+        if answer != shared[row.text][0]:
+            answer, source, confidence = shared[row.text]
+        interview.user_answers[row.text] = answer
+        audit = previous.get(row.id)
+        if audit is None or audit.answer != answer:
+            audit = AuditedAnswer(
+                question_id=f"q_{i:03d}", row_id=row.id, answer=answer,
+                source=source, confidence=confidence,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                matched_assumption=answer if source == AnswerSource.AUTO_ASSUMPTION else None,
+            )
+        records.append(audit)
+    interview.audited_answers = records
+    interview.approved = True
+
+
+def cmd_answer(args: argparse.Namespace) -> int:
     """Answer interview questions interactively."""
+    from pact.readiness import default_answer_for_question
+
     project = ProjectManager(args.project_dir)
     interview = project.load_interview()
 
     if not interview:
         print("No interview found. Run 'pact interview' first.")
-        return
+        return 0
 
     if interview.approved:
         print("Interview already approved.")
-        return
+        return 0
 
     print("Answer each question (or press Enter to accept assumption):\n")
+    responses = []
     for q in interview.questions:
-        from pact.readiness import default_answer_for_question
-
-        assumption = next(
-            (a for a in interview.assumptions if a.lower() in q.lower()),
-            default_answer_for_question(q) or "No default",
-        )
+        assumption = next((a for a in interview.assumptions if a.lower() in q.lower()), None)
+        confidence = 1.0
+        if assumption is None:
+            default = default_answer_for_question(q)
+            assumption = default or "No default"
+            confidence = 0.9 if default else 0.0
         answer = input(f"Q: {q}\n  [Default: {assumption}]\n  A: ").strip()
-        interview.user_answers[q] = answer or assumption
+        if answer:
+            responses.append((answer, AnswerSource.USER_INTERACTIVE, 1.0))
+        else:
+            responses.append((assumption, AnswerSource.AUTO_ASSUMPTION, confidence))
 
-    interview.approved = True
-    project.save_interview(interview)
+    _complete_interview(interview, responses)
+    try:
+        project.save_interview(interview)
+    except InterviewConflict as exc:
+        print(exc)
+        return 1
     print("\nInterview complete. Run 'pact run' to proceed.")
+    return 0
 
 
 STOPWORDS = frozenset({
@@ -1694,7 +1741,7 @@ def match_answer_to_question(
     return "Accepted as stated", 0.0
 
 
-def cmd_approve(args: argparse.Namespace) -> None:
+def cmd_approve(args: argparse.Namespace) -> int:
     """Approve interview with defaults and signal daemon to continue."""
     from pact.daemon import send_signal
 
@@ -1703,67 +1750,56 @@ def cmd_approve(args: argparse.Namespace) -> None:
 
     if not interview:
         print("No interview found.")
-        return
+        return 0
 
     if interview.approved:
         print("Already approved.")
     else:
         interactive = getattr(args, "interactive", False)
-        answer_sources: list[tuple[str, str, str, float]] = []  # (question, answer, source, confidence)
-
+        supplied = {
+            q: (answer, AnswerSource.USER_INTERACTIVE, 1.0)
+            for q, answer in interview.user_answers.items()
+        }
         for i, q in enumerate(interview.questions):
-            if q in interview.user_answers:
-                # Already answered by user (via pact answer)
-                answer_sources.append((q, interview.user_answers[q], "user", 1.0))
+            if q in supplied:
                 continue
 
+            auto_answer, confidence = match_answer_to_question(
+                q, interview.assumptions, question_index=i,
+            )
+            user_input = ""
             if interactive:
-                auto_answer, confidence = match_answer_to_question(
-                    q, interview.assumptions, question_index=i,
-                )
                 user_input = input(
                     f"\nQ: {q}\n  [auto: {auto_answer} (confidence: {confidence:.1f})]\n  A: "
                 ).strip()
-                if user_input:
-                    interview.user_answers[q] = user_input
-                    answer_sources.append((q, user_input, "user", 1.0))
-                else:
-                    interview.user_answers[q] = auto_answer
-                    answer_sources.append((q, auto_answer, "auto", confidence))
-            else:
-                answer, confidence = match_answer_to_question(
-                    q, interview.assumptions, question_index=i,
-                )
-                interview.user_answers[q] = answer
-                answer_sources.append((q, answer, "auto", confidence))
-
-        interview.approved = True
-
-        # Build audited answers with provenance
-        from datetime import datetime, timezone
-        from pact.schemas import AuditedAnswer, AnswerSource
-        interview.audited_answers = [
-            AuditedAnswer(
-                question_id=f"q_{i:03d}",
-                answer=ans,
-                source=AnswerSource.USER_INTERACTIVE if src == "user" else AnswerSource.CLI_APPROVE,
-                confidence=conf,
-                timestamp=datetime.now(timezone.utc).isoformat(),
+            supplied[q] = (
+                (user_input, AnswerSource.USER_INTERACTIVE, 1.0) if user_input
+                else (auto_answer, AnswerSource.CLI_APPROVE, confidence)
             )
-            for i, (_, ans, src, conf) in enumerate(answer_sources)
-        ]
 
-        project.save_interview(interview)
-
-        # Print answer summary
-        print("Interview approved. Answer summary:")
-        for q, answer, source, confidence in answer_sources:
-            truncated_q = q[:60] + "..." if len(q) > 60 else q
-            truncated_a = answer[:50] + "..." if len(answer) > 50 else answer
-            if source == "user":
-                print(f'  Q: "{truncated_q}" -> [user] "{truncated_a}"')
-            else:
-                print(f'  Q: "{truncated_q}" -> [auto, {confidence:.1f}] "{truncated_a}"')
+        _complete_interview(interview, [supplied[q] for q in interview.questions])
+        try:
+            project.save_interview(interview)
+        except InterviewConflict as exc:
+            current = project.load_interview()
+            if not current or not current.approved:
+                print(exc)
+                return 1
+            # Another writer committed the approval. The daemon still needs waking.
+            print("Already approved.")
+        else:
+            print("Interview approved. Answer summary:")
+            for q, audit in zip(interview.questions, interview.audited_answers, strict=True):
+                answer = audit.answer
+                truncated_q = q[:60] + "..." if len(q) > 60 else q
+                truncated_a = answer[:50] + "..." if len(answer) > 50 else answer
+                if audit.source in (AnswerSource.CLI_APPROVE, AnswerSource.AUTO_ASSUMPTION):
+                    label = f"auto, {audit.confidence:.1f}"
+                elif audit.source == AnswerSource.USER_INTERACTIVE:
+                    label = "user"
+                else:
+                    label = audit.source.value
+                print(f'  Q: "{truncated_q}" -> [{label}] "{truncated_a}"')
 
     # Signal daemon if running
     sent = send_signal(args.project_dir, "approved")
@@ -1771,6 +1807,7 @@ def cmd_approve(args: argparse.Namespace) -> None:
         print("Daemon signaled to continue.")
     else:
         print("No daemon running. Start with: pact daemon <project-dir>")
+    return 0
 
 
 def cmd_validate(args: argparse.Namespace) -> None:
