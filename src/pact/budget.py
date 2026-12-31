@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
+from threading import RLock
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +103,42 @@ class BudgetExceeded(Exception):
     """Raised when a budget cap is hit."""
 
 
+_Amount = Fraction | float
+
+# Fraction arithmetic can yield between reading a total and writing it back.
+_spend_lock = RLock()
+
+
+def _exact(value: _Amount) -> _Amount:
+    """Use the decimal spelling of finite floats, with no fixed precision cutoff."""
+    if isinstance(value, int):
+        return Fraction(value)
+    if isinstance(value, float) and math.isfinite(value):
+        return Fraction(str(value))
+    return value
+
+
+def _as_float(value: _Amount) -> float:
+    """Keep the public float range even when the exact total exceeds it."""
+    try:
+        return float(value)
+    except OverflowError:
+        return math.inf if value > 0 else -math.inf
+
+
+def _amounts(left: _Amount, right: _Amount) -> tuple[_Amount, _Amount]:
+    left, right = _exact(left), _exact(right)
+    # Preserve float behavior for NaN and infinity, even alongside huge totals.
+    if isinstance(left, float) or isinstance(right, float):
+        return _as_float(left), _as_float(right)
+    return left, right
+
+
+def _add(left: _Amount, right: _Amount) -> _Amount:
+    left, right = _amounts(left, right)
+    return left + right
+
+
 @dataclass
 class BudgetTracker:
     """Tracks per-project spend in dollars."""
@@ -109,11 +148,11 @@ class BudgetTracker:
     input_cost_per_million: float = 0.0
     output_cost_per_million: float = 0.0
 
-    _project_spend: float = 0.0
+    _project_spend: _Amount = 0.0
     _project_tokens_in: int = 0
     _project_tokens_out: int = 0
-    _daily_spend: float = field(default=0.0)
-    _day_start: float = field(default_factory=time.monotonic)
+    _daily_spend: _Amount = 0.0
+    _day_start: float = field(default_factory=lambda: time.monotonic())
     _cache_creation_tokens: int = 0
     _cache_read_tokens: int = 0
 
@@ -122,11 +161,13 @@ class BudgetTracker:
         self.input_cost_per_million = inp
         self.output_cost_per_million = out
 
+    def _token_cost(self, input_tokens: int, output_tokens: int) -> _Amount:
+        input_cost = _exact(input_tokens) * _exact(self.input_cost_per_million)
+        output_cost = _exact(output_tokens) * _exact(self.output_cost_per_million)
+        return _add(input_cost, output_cost) / 1_000_000
+
     def tokens_to_dollars(self, input_tokens: int, output_tokens: int) -> float:
-        return (
-            input_tokens * self.input_cost_per_million / 1_000_000
-            + output_tokens * self.output_cost_per_million / 1_000_000
-        )
+        return _as_float(self._token_cost(input_tokens, output_tokens))
 
     def _maybe_reset_day(self) -> None:
         if time.monotonic() - self._day_start >= 86400:
@@ -135,29 +176,33 @@ class BudgetTracker:
 
     def start_project(self) -> None:
         """Reset per-project tracking for a new run."""
-        self._project_spend = 0.0
-        self._project_tokens_in = 0
-        self._project_tokens_out = 0
+        with _spend_lock:
+            self._project_spend = 0.0
+            self._project_tokens_in = 0
+            self._project_tokens_out = 0
 
     def record_tokens(self, input_tokens: int, output_tokens: int) -> bool:
         """Record token usage. Returns False if budget exceeded."""
-        self._maybe_reset_day()
-        cost = self.tokens_to_dollars(input_tokens, output_tokens)
-        self._project_spend += cost
-        self._project_tokens_in += input_tokens
-        self._project_tokens_out += output_tokens
-        self._daily_spend += cost
+        with _spend_lock:
+            self._maybe_reset_day()
+            cost = self._token_cost(input_tokens, output_tokens)
+            project_spend = _add(self._project_spend, cost)
+            daily_spend = _add(self._daily_spend, cost)
+            self._project_spend = project_spend
+            self._project_tokens_in += input_tokens
+            self._project_tokens_out += output_tokens
+            self._daily_spend = daily_spend
 
-        if self._project_spend > self.per_project_cap:
+        if project_spend > _exact(self.per_project_cap):
             logger.warning(
                 "Per-project budget exceeded: $%.4f > $%.2f",
-                self._project_spend, self.per_project_cap,
+                _as_float(project_spend), self.per_project_cap,
             )
             return False
-        if self._daily_spend > self.daily_cap:
+        if daily_spend > _exact(self.daily_cap):
             logger.warning(
                 "Daily budget exceeded: $%.4f > $%.2f",
-                self._daily_spend, self.daily_cap,
+                _as_float(daily_spend), self.daily_cap,
             )
             return False
         return True
@@ -188,11 +233,11 @@ class BudgetTracker:
 
     def is_exceeded(self) -> bool:
         """Check if budget is exceeded without recording."""
-        return self._project_spend > self.per_project_cap
+        return _exact(self._project_spend) > _exact(self.per_project_cap)
 
     @property
     def project_spend(self) -> float:
-        return self._project_spend
+        return _as_float(self._project_spend)
 
     @property
     def project_tokens(self) -> tuple[int, int]:
@@ -201,19 +246,22 @@ class BudgetTracker:
     @property
     def budget_remaining(self) -> float:
         """Remaining budget for the current project."""
-        return max(0.0, self.per_project_cap - self._project_spend)
+        spent, cap = _amounts(self._project_spend, self.per_project_cap)
+        return max(0.0, _as_float(cap - spent))
 
     @property
     def spend_percentage(self) -> float:
         """Percentage of project budget spent (0.0 - 100.0+)."""
-        if self.per_project_cap <= 0:
+        spent, cap = _amounts(self._project_spend, self.per_project_cap)
+        if cap <= 0:
             return 100.0
-        return (self._project_spend / self.per_project_cap) * 100.0
+        return _as_float(spent / cap * 100)
 
     @property
     def daily_spend(self) -> float:
-        self._maybe_reset_day()
-        return self._daily_spend
+        with _spend_lock:
+            self._maybe_reset_day()
+            return _as_float(self._daily_spend)
 
     def record_cache_tokens(self, creation: int, read: int) -> None:
         """Record prompt cache token usage."""
@@ -239,7 +287,7 @@ class BudgetTracker:
     def summary(self) -> dict:
         """Return a dict summarizing all budget and cache metrics."""
         return {
-            "project_spend": self._project_spend,
+            "project_spend": self.project_spend,
             "project_cap": self.per_project_cap,
             "budget_remaining": self.budget_remaining,
             "spend_percentage": self.spend_percentage,
@@ -267,9 +315,34 @@ class PhaseBudget(BaseModel):
         description="Max spend per phase as fraction of total: {'shaping': 0.15}",
     )
 
+    # Keep precision beyond the public float only while that entry is unchanged.
+    _unrounded: dict[str, tuple[float, Fraction]] = PrivateAttr(default_factory=dict)
+    _spend_view: dict[str, float] = PrivateAttr()
+
+    def model_post_init(self, __context: object) -> None:
+        self._spend_view = self.phase_spend
+
+    def _phase_total(self, phase: str) -> _Amount:
+        spent = self.phase_spend.get(phase, 0.0)
+        saved = self._unrounded.get(phase)
+        if saved is not None and saved[0] is spent:
+            return saved[1]
+        return _exact(spent)
+
     def record_spend(self, phase: str, amount: float) -> None:
         """Record spending for a specific phase."""
-        self.phase_spend[phase] = self.phase_spend.get(phase, 0.0) + amount
+        with _spend_lock:
+            # A shallow model copy may replace the public dict but share private state.
+            if self.phase_spend is not self._spend_view:
+                self._spend_view = self.phase_spend
+                self._unrounded = self._unrounded.copy()
+            total = _add(self._phase_total(phase), amount)
+            spent = _as_float(total)
+            self.phase_spend[phase] = spent
+            if isinstance(total, Fraction) and _exact(spent) != total:
+                self._unrounded[phase] = (spent, total)
+            else:
+                self._unrounded.pop(phase, None)
 
     def check_phase_budget(self, phase: str, total_budget: float) -> bool:
         """Check if phase has budget remaining under its cap.
@@ -281,9 +354,9 @@ class PhaseBudget(BaseModel):
         """
         if phase not in self.phase_caps:
             return True  # Uncapped phase
-        cap_amount = self.phase_caps[phase] * total_budget
-        spent = self.phase_spend.get(phase, 0.0)
-        return spent < cap_amount
+        fraction, budget = _amounts(self.phase_caps[phase], total_budget)
+        with _spend_lock:
+            return self._phase_total(phase) < fraction * budget
 
     def phase_summary(self) -> dict[str, dict[str, float]]:
         """Return {phase: {spent, cap_fraction, remaining_fraction}} for tracked phases."""
