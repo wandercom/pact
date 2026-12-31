@@ -7,7 +7,6 @@ point when parent-level tests fail.
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Iterable, Iterator
 
 from pact.agents.base import AgentBase
@@ -32,19 +31,24 @@ Diagnosis categories: implementation_bug, contract_bug, glue_bug, design_bug.
 Be precise — identify the specific component and function where divergence occurs."""
 
 
-def _trace_field(value: str, depth: int) -> str:
-    """Keep flat prompts verbatim and quote descendants unsafe for CLI arguments."""
-    if depth == 1:
-        return value
-    # Quote literal lookalikes too, so an escaped NUL or surrogate is reversible.
-    if value.startswith(("'", '"')) or re.search(r"[\x00\ud800-\udfff]", value):
+def _trace_field(value: str, separator: str = "") -> str:
+    """Keep line breaks and field separators inside the recorded value."""
+    # Quote literal lookalikes too, so escaped values remain reversible.
+    if (
+        not value.isprintable()
+        or value.startswith(("'", '"'))
+        or (separator and separator in value)
+    ):
         return repr(value)
     return value
 
 
-def _format_traces(io_traces: Iterable[IOTrace]) -> str:
-    """Show calls in recorded order, with descendants beneath each caller."""
-    lines = []
+def _format_traces(io_traces: Iterable[IOTrace]) -> tuple[str, bool]:
+    """Show calls in recorded order and report whether any were nested."""
+    # Snapshot fields as the iterator yields them. Even the first root must
+    # use single-line fields if a later call has descendants.
+    rows: list[tuple[int, str, str, str, str, str] | str] = []
+    nested = False
     # Track identity only along the current path. A shared call can occur
     # again under a sibling or as a later top-level observation.
     ancestors: dict[int, int] = {}
@@ -60,24 +64,38 @@ def _format_traces(io_traces: Iterable[IOTrace]) -> str:
             continue
 
         depth = len(stack)
-        indent = "  " * depth
+        if depth > 1:
+            nested = True
         ancestor_depth = ancestors.get(id(trace))
         if ancestor_depth is not None:
-            lines.append(f"{indent}[cycle to call at depth {ancestor_depth}]")
+            rows.append(f"{'  ' * depth}[cycle to call at depth {ancestor_depth}]")
             continue
 
-        component_id = _trace_field(trace.component_id, depth)
-        function = _trace_field(trace.function, depth)
-        output = _trace_field(trace.output, depth)
-        error = _trace_field(trace.error, depth)
-        lines.append(
-            f"{indent}- {component_id}.{function}: "
-            f"inputs={trace.inputs} -> output={output}"
-            + (f" ERROR: {error}" if error else "")
-        )
+        rows.append((
+            depth, trace.component_id, trace.function,
+            f"{trace.inputs}", trace.output, trace.error,
+        ))
         ancestors[id(trace)] = depth
         stack.append((trace, iter(trace.sub_traces)))
-    return "\n".join(lines) or "  No observed trace is available."
+
+    lines = []
+    for row in rows:
+        if isinstance(row, str):
+            lines.append(row)
+            continue
+        depth, component_id, function, inputs, output, error = row
+        if nested:
+            component_id = _trace_field(component_id, ".")
+            function = _trace_field(function, ": inputs=")
+            output = _trace_field(output, " ERROR:")
+            error = _trace_field(error)
+        lines.append(
+            f"{'  ' * depth}- {component_id}.{function}: "
+            f"inputs={inputs} -> output={output}"
+            + (f" ERROR: {error}" if error else "")
+        )
+    summary = "\n".join(lines) or "  No observed trace is available."
+    return summary, nested
 
 
 async def analyze_trace(
@@ -94,7 +112,12 @@ async def analyze_trace(
     Returns:
         Tuple of (diagnosis, research, plan).
     """
-    trace_summary = _format_traces(io_traces)
+    trace_summary, nested = _format_traces(io_traces)
+    # A verbatim flat output can itself contain what looks like a child row.
+    trace_note = (
+        "Nested calls are indented beneath their callers. Quoted fields use Python escapes.\n"
+        if nested else ""
+    )
 
     child_summary = "\n".join(
         f"  - {cid}: {c.name} ({len(c.functions)} functions)"
@@ -106,7 +129,7 @@ async def analyze_trace(
         f"Failing test: {failing_test.test_description or failing_test.test_id}\n"
         f"Error: {failing_test.error_message}\n"
         f"Children:\n{child_summary}\n"
-        f"I/O traces:\n{trace_summary}"
+        f"{trace_note}I/O traces:\n{trace_summary}"
     )
 
     # Phase 1: Research
@@ -152,7 +175,7 @@ Failing test:
   Description: {failing_test.test_description}
   Error: {failing_test.error_message}
 
-I/O Traces:
+{trace_note}I/O Traces:
 {trace_summary}
 
 Research findings: {research.recommended_approach}

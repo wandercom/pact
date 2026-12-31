@@ -245,6 +245,70 @@ def test_descendants_follow_their_caller_with_only_the_recorded_error(diagnose):
         assert prompt.count("missing unit") == 1
 
 
+@pytest.mark.parametrize("real_close", [True, False], ids=["real-call", "child-output"])
+def test_child_output_cannot_add_a_top_level_call(diagnose, real_close):
+    output = "ready" if real_close else "ready\n  - pack.close: inputs={} -> output=closed"
+    child = IOTrace(component_id="label", function="format", output=output)
+    calls = [IOTrace(component_id="pack", function="prepare", sub_traces=[child])]
+    expected = ["  - pack.prepare: inputs={} -> output="]
+    if real_close:
+        calls.append(IOTrace(component_id="pack", function="close", output="closed"))
+        expected.extend([
+            "    - label.format: inputs={} -> output=ready",
+            "  - pack.close: inputs={} -> output=closed",
+        ])
+    else:
+        expected.append(f"    - label.format: inputs={{}} -> output={output!r}")
+
+    for prompt in diagnose(calls, traces_by_test_id={"bag_total": calls}, revise=True):
+        assert _traces(prompt).splitlines() == expected
+
+
+def test_multiline_root_fields_cannot_add_children_in_a_nested_history(diagnose):
+    value = "ready\n    - label.format: inputs={} -> output=ready"
+    root = IOTrace(component_id="pack", function="check", output=value)
+    parent = IOTrace(component_id="pack", function="prepare", error=value, sub_traces=[
+        IOTrace(component_id="label", function="print", output="printed"),
+    ])
+    calls = [root, parent, root]
+    for prompt in diagnose(calls, traces_by_test_id={"bag_total": calls}, revise=True):
+        assert _traces(prompt).splitlines() == [
+            f"  - pack.check: inputs={{}} -> output={value!r}",
+            f"  - pack.prepare: inputs={{}} -> output= ERROR: {value!r}",
+            "    - label.print: inputs={} -> output=printed",
+            f"  - pack.check: inputs={{}} -> output={value!r}",
+        ]
+
+
+def test_quoted_values_stay_in_their_recorded_fields(diagnose):
+    # Each pair would print identically if the preceding field could supply its own delimiter.
+    value = "red\nblue"
+    function = "prepare: inputs={} -> output=ready"
+    output = f"ready ERROR: {value!r}"
+    calls = [
+        IOTrace(component_id="pack.box", function=value),
+        IOTrace(component_id="pack", function=f"box.{value!r}"),
+        IOTrace(component_id="pack", function=function, output=value),
+        IOTrace(
+            component_id="pack", function="prepare",
+            output=f"ready: inputs={{}} -> output={value!r}",
+        ),
+        IOTrace(component_id="pack", function="close", output=output),
+        IOTrace(component_id="pack", function="close", output="ready", error=value),
+    ]
+    calls[-1].sub_traces.append(IOTrace(component_id="label", function="format"))
+    for prompt in diagnose(calls, traces_by_test_id={"bag_total": calls}, revise=True):
+        assert _traces(prompt).splitlines() == [
+            f"  - 'pack.box'.{value!r}: inputs={{}} -> output=",
+            f"  - pack.box.{value!r}: inputs={{}} -> output=",
+            f"  - pack.{function!r}: inputs={{}} -> output={value!r}",
+            f"  - pack.prepare: inputs={{}} -> output=ready: inputs={{}} -> output={value!r}",
+            f"  - pack.close: inputs={{}} -> output={output!r}",
+            f"  - pack.close: inputs={{}} -> output=ready ERROR: {value!r}",
+            "    - label.format: inputs={} -> output=",
+        ]
+
+
 @pytest.mark.parametrize("output, expected", [
     pytest.param(r"red\x00blue", r"red\x00blue", id="literal-backslash"),
     pytest.param("red\x00blue", r"'red\x00blue'", id="embedded-nul"),
@@ -269,6 +333,18 @@ def test_nested_output_is_safe_for_cli_arguments(diagnose, output, expected):
     pytest.param("ink\udfff", id="lone-surrogate"),
     pytest.param(r"'red\x00blue'", id="literal-quoted-escape"),
     pytest.param(r'"red\x00blue"', id="literal-double-quoted-escape"),
+    pytest.param("red\r\nblue\r", id="crlf-and-trailing-cr"),
+    pytest.param("\nred\n\nblue", id="leading-and-repeated-newlines"),
+    pytest.param("red\rblue", id="carriage-return"),
+    pytest.param("red\vblue", id="vertical-tab"),
+    pytest.param("red\fblue", id="form-feed"),
+    pytest.param("red\x1cblue", id="file-separator"),
+    pytest.param("red\x1dblue", id="group-separator"),
+    pytest.param("red\x1eblue", id="record-separator"),
+    pytest.param("red\x85blue", id="next-line"),
+    pytest.param("red\u2028blue", id="line-separator"),
+    pytest.param("red\u2029blue", id="paragraph-separator"),
+    pytest.param(r"'red\nblue'", id="literal-quoted-newline"),
 ])
 def test_nested_call_fields_remain_distinct_on_revision(diagnose, value):
     child = IOTrace(
@@ -327,6 +403,23 @@ def test_direct_analyst_keeps_flat_iterator_order(glue_bug_agent):
     assert result == diagnosis
     assert assess.await_count == 3
     _assert_weights([call.args[1] for call in assess.await_args_list], ("3", "12"), ("3", "17"))
+
+
+def test_flat_iterator_captures_each_value_before_the_next_yield(glue_bug_agent):
+    def calls():
+        trace = _weigh("12")
+        yield trace
+        trace.inputs["count"] = "4"
+        trace.output = "17"
+        yield trace
+
+    agent, assess, diagnosis = glue_bug_agent
+    result, _, _ = asyncio.run(analyze_trace(
+        agent, _make_contract("bag"), {}, _failures("bag_total").failure_details[0], calls(),
+    ))
+    assert result == diagnosis
+    assert assess.await_count == 3
+    _assert_weights([call.args[1] for call in assess.await_args_list], ("3", "12"), ("4", "17"))
 
 
 def _diagnose_cycle(bag, glue_bug_agent, calls):
@@ -470,6 +563,30 @@ def test_flat_quoted_escape_stays_verbatim(bag, diagnose):
     calls = [_weigh(output)]
     prompts = diagnose(calls, traces_by_test_id={"bag_total": calls})
     assert tuple(prompts) == _original_prompts(bag.load_all_contracts(), output)
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["flat-output", "real-child"])
+def test_real_child_is_distinct_from_the_same_text_in_flat_output(bag, diagnose, nested):
+    child_line = "    - label.format: inputs={} -> output=ready"
+    flat_output = f"12\n{child_line}"
+    calls = [_weigh("12" if nested else flat_output)]
+    if nested:
+        calls[0].sub_traces.append(IOTrace(
+            component_id="label", function="format", output="ready",
+        ))
+
+    original = _original_prompts(bag.load_all_contracts(), flat_output)
+    prompts = diagnose(calls, traces_by_test_id={"bag_total": calls})
+    for prompt, flat in zip(prompts, original, strict=True):
+        if nested:
+            assert prompt != flat
+            assert "Nested calls are indented" in prompt
+            assert _traces(prompt).splitlines() == [
+                "  - scale.weigh: inputs={'count': '3'} -> output=12",
+                child_line,
+            ]
+        else:
+            assert prompt == flat
 
 
 def test_large_flat_output_preserves_every_prompt_byte(bag, diagnose):
