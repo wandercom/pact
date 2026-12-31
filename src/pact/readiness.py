@@ -274,6 +274,12 @@ def default_build_spec() -> BuildSpec:
     return BuildSpec()
 
 
+def _reject_json_constant(token: str) -> None:
+    # Python accepts NaN and ±Infinity as JSON extensions. In YAML they
+    # are plain words, so leave them to the field-aware YAML loader.
+    raise ValueError(f"{token} is not a JSON number")
+
+
 class _Exponent(str):
     """A bare exponent whose spelling may be significant in a text field."""
 
@@ -391,10 +397,10 @@ def load_build_spec(path: str | Path) -> BuildSpec:
         data = json.loads(
             text,
             parse_float=lambda token: _Exponent(token) if "e" in token.lower() else float(token),
-            parse_constant=_Exponent,
+            parse_constant=_reject_json_constant,
         )
         is_json = True
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:
         if suffix == ".json":
             raise BuildSpecError(f"Unable to parse JSON build spec {path}: {exc}") from exc
         try:

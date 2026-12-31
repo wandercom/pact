@@ -85,6 +85,50 @@ def test_json_rate_and_label(project, tmp_path, capsys):
         assert shown["metadata"]["label"] == "1e-5"
 
 
+@pytest.mark.parametrize("token,expected", [
+    ("NaN", "NaN"),
+    ("Infinity", "Infinity"),
+    ("-Infinity", "-Infinity"),
+    ('"NaN"', "NaN"),
+    ("1.25", 1.25),
+    ('["Infinity",1e-5]', ["Infinity", 0.00001]),
+])
+def test_tracked_yaml_metadata_label(project, capsys, token, expected):
+    tracked = project / "build_spec.yaml"
+    raw = ('{"task":"Sort","metadata":{"label":%s}}' % token).encode()
+    tracked.write_bytes(raw)
+    assert _show(project, capsys)["metadata"] == {"label": expected}
+    _apply(project, tracked, capsys)
+    assert (project / "task.md").read_bytes() == b"Sort"
+    assert tracked.read_bytes() == raw
+    assert _show(project, capsys)["metadata"] == {"label": expected}
+
+
+def test_yaml_constants_and_nested_exponents(project, capsys):
+    tracked = project / "build_spec.yaml"
+    raw = (
+        br'{"metadata":{"labels":[NaN,154e003,{"other":-Infinity}]},"task":"Sort \ud83d\udcda",'
+        br'"config":{"custom":[Infinity,1.0e+3],"register_check_rate":1e-5}}'
+    )
+    tracked.write_bytes(raw)
+    shown = _show(project, capsys)
+    assert shown["metadata"]["labels"] == ["NaN", "154e003", {"other": "-Infinity"}]
+    assert shown["task"] == "Sort 📚"
+    assert shown["config"]["custom"] == ["Infinity", 1000.0]
+    _apply(project, tracked, capsys)
+    assert tracked.read_bytes() == raw
+    assert yaml.safe_load((project / "pact.yaml").read_bytes())["custom"] == ["Infinity", 1000.0]
+    _check_rate(project, shown)
+
+
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+def test_tracked_yaml_rejects_nonfinite_rate(project, token):
+    tracked = project / "build_spec.yaml"
+    tracked.write_text('{"metadata":{"label":NaN},"config":{"register_check_rate":%s}}' % token)
+    with pytest.raises(BuildSpecError, match="Expected a finite number"):
+        load_build_spec(tracked)
+
+
 @pytest.mark.parametrize("directory", ["154e003", '"154e003"'])
 def test_ledger_directory_and_rate(project, tmp_path, monkeypatch, capsys, directory):
     monkeypatch.chdir(tmp_path)
