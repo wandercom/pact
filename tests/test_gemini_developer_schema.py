@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
-from pydantic import BaseModel, Field, RootModel, WithJsonSchema
+from pydantic import BaseModel, Field, RootModel, WithJsonSchema, create_model
 
 from pact.agents.base import AgentBase
 from pact.backends.openai import _schemas
@@ -27,6 +27,17 @@ from tests.test_structured_backend_boundaries import _accepts
 
 class Metadata(BaseModel):
     extra: Annotated[dict[str, Any], WithJsonSchema({"type": "object"})]
+
+
+class Labels(BaseModel):
+    extra: Annotated[
+        dict[str, str],
+        WithJsonSchema({"type": "object", "additional_properties": {"type": "string"}}),
+    ]
+
+
+class CanonicalLabels(BaseModel):
+    extra: dict[str, str]
 
 
 def _record_extra(budget, model):
@@ -70,10 +81,12 @@ class TestSchemaSelection:
         ({"type": "object", "properties": {}}, "response_json_schema"),
         ({"type": "object", "additionalProperties": {}}, "response_json_schema"),
         ({"type": "object", "additional_properties": {}}, "response_json_schema"),
+        ({"type": "object", "additional_properties": True}, "response_json_schema"),
         ({"type": "object", "unevaluatedProperties": {}}, "response_json_schema"),
         ({"patternProperties": {"^blue": {"type": "integer"}}}, "response_json_schema"),
         ({"type": "object", "additionalProperties": False}, "response_schema"),
         ({"type": "object", "additional_properties": False}, "response_schema"),
+        ({"type": "object", "additional_properties": None}, "response_schema"),
         ({"type": "object", "unevaluatedProperties": False}, "response_schema"),
         ({"type": "object", "properties": None}, "response_schema"),
     ])
@@ -86,8 +99,82 @@ class TestSchemaSelection:
         result, _, _ = _assess(budget, schema=Record)
 
         config = schema_client.await_args.kwargs["config"]
-        assert getattr(config, field) == json.loads(json.dumps(Record.model_json_schema()))
+        expected = json.loads(json.dumps(Record.model_json_schema()))
+        if field == "response_json_schema" and "additional_properties" in shape:
+            prop = expected["properties"]["extra"]
+            prop["additionalProperties"] = prop.pop("additional_properties")
+        assert getattr(config, field) == expected
         assert result.extra == extra
+
+    @pytest.mark.parametrize("model", [Labels, CanonicalLabels])
+    @pytest.mark.parametrize("nested", [False, True], ids=["direct", "referenced"])
+    def test_string_map_rejects_list_values(self, schema_client, budget, model, nested):
+        invalid = {"extra": {"Color?": ["blue"]}}
+        valid = {"extra": {"Color?": "blue"}}
+        if nested:
+            model = create_model("Record", labels=(model, ...))
+            invalid, valid = {"labels": invalid}, {"labels": valid}
+        schema_client.side_effect = [_reply(json.dumps(invalid)), _reply(json.dumps(valid))]
+        result, _, _ = _assess(budget, schema=model)
+
+        assert schema_client.await_count == 2
+        for call in schema_client.await_args_list:
+            config = call.kwargs["config"]
+            assert not hasattr(config, "response_schema")
+            schema = config.response_json_schema
+            assert not _accepts(schema, invalid)
+            assert _accepts(schema, valid)
+            assert all("additional_properties" not in node for node in _schemas(schema))
+        assert result.model_dump() == valid
+
+    def test_legacy_client_keeps_sdk_map_spelling(self, generate_content, budget):
+        generate_content.return_value = _reply('{"extra":{"Color?":"blue"}}')
+        result, _, _ = _assess(budget, schema=Labels)
+
+        config = generate_content.await_args.kwargs["config"]
+        assert not hasattr(config, "response_json_schema")
+        assert config.response_schema == Labels.model_json_schema()
+        assert result.extra == {"Color?": "blue"}
+
+    def test_explicit_json_schema_keyword_takes_precedence(self, schema_client, budget):
+        class Record(BaseModel):
+            extra: dict[str, str] = Field(json_schema_extra={"additional_properties": True})
+
+        cached = Record.model_json_schema()
+        schema_client.return_value = _reply('{"extra":{"Color?":"blue"}}')
+        with patch.object(Record, "model_json_schema", return_value=cached):
+            _assess(budget, schema=Record)
+
+        schema = schema_client.await_args.kwargs["config"].response_json_schema
+        assert schema["properties"] == CanonicalLabels.model_json_schema()["properties"]
+        assert cached == Record.model_json_schema()
+
+    def test_nested_map_keywords_and_literal_keys(self, schema_client, budget):
+        example = {"additional_properties": {"Color?": "blue"}}
+        shape = {
+            "type": "object",
+            "additional_properties": {
+                "type": "object", "additional_properties": {"type": "string"},
+            },
+            "examples": [example],
+        }
+        closed = {"type": "object", "additional_properties": False}
+
+        class Record(BaseModel):
+            additional_properties: Annotated[dict[str, dict[str, str]], WithJsonSchema(shape)]
+            fixed: Annotated[dict[str, Any], WithJsonSchema(closed)]
+
+        data = {"additional_properties": example, "fixed": {}}
+        schema_client.return_value = _reply(json.dumps(data))
+        result, _, _ = _assess(budget, schema=Record)
+
+        schema = schema_client.await_args.kwargs["config"].response_json_schema
+        assert schema["properties"]["additional_properties"]["examples"] == [example]
+        assert _accepts(schema, data)
+        bad = {"additional_properties": {"Color?": ["blue"]}}
+        assert not _accepts(schema, {**data, "additional_properties": bad})
+        assert not _accepts(schema, {**data, "fixed": {"unexpected": 1}})
+        assert result.model_dump() == data
 
     def test_deep_examples_remain_literal_data(self, schema_client, budget):
         example: Any = {"$ref": "literal", "default": 0}
@@ -213,6 +300,22 @@ def _schema(request, before=(0, 0)):
         if "$ref" in node:
             assert all(key.startswith("$") for key in node), node
     return schema
+
+
+def test_sdk_map_spelling_in_developer_request(developer_api, budget):
+    replies, requests = developer_api
+    data = {"extra": {"Color?": "blue"}}
+    replies.append(_response(data))
+
+    result, _, _ = _assess(budget, "Choose a color", schema=Labels)
+
+    (request,) = requests
+    schema = _schema(request)
+    assert _accepts(schema, data)
+    assert not _accepts(schema, {"extra": {"Color?": ["blue"]}})
+    assert schema["properties"]["extra"]["additionalProperties"] == {"type": "string"}
+    assert "additional_properties" not in schema["properties"]["extra"]
+    assert result.model_dump() == data
 
 
 @pytest.mark.parametrize("nested", [False, True], ids=["direct", "referenced"])

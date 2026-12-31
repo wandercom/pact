@@ -135,10 +135,24 @@ def _mapping_schema(schema: dict) -> dict | None:
         # Copy cached schemas and visit custom tuples as the arrays sent on the wire.
         wire: dict = json.loads(json.dumps(schema))
         nodes = list(_schemas(wire))
+        if not any(_is_open_mapping(node) for node in nodes):
+            return None
+
+        # Raw JSON Schema needs the canonical keyword, even for closed siblings.
+        for node in nodes:
+            value_schema = node.get("additional_properties")
+            if not isinstance(value_schema, (bool, dict)):
+                continue
+            del node["additional_properties"]
+            if "additionalProperties" in node:
+                continue
+            node["additionalProperties"] = value_schema
+            # _schemas only visits canonical keywords. Queue newly exposed
+            # value schemas for the same treatment, including nested refs.
+            if isinstance(value_schema, dict):
+                nodes.extend(_schemas(value_schema))
     except (AttributeError, TypeError, ValueError, RecursionError):
         # Leave SDK-specific forms such as properties=None to response_schema.
-        return None
-    if not any(_is_open_mapping(node) for node in nodes):
         return None
 
     for node in nodes:
