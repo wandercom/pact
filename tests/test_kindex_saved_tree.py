@@ -72,6 +72,7 @@ class TestPublishSavedTree:
         {"children": [{"id": "unrelated"}]},
         {"id": "summary"},
         {"name": "Overview"},
+        {"description": "Overview"},
     ])
     def test_saved_tree_ignores_extra_root_fields(self, mock_store, extra):
         tree = {
@@ -105,6 +106,60 @@ class TestPublishSavedTree:
         count = ki.publish_decomposition(json.dumps(tree), tags=["pact", "test-project"])
 
         _assert_components(mock_store, {"orchard": "Grows fruit", "basket": "Holds fruit"})
+        assert count == 2
+
+    def test_unnamed_nested_leaf_keeps_its_description(self, mock_store):
+        tree = {"description": "Grows fruit", "nodes": {"orchard": {"count": 2}}}
+
+        count = ki.publish_decomposition(json.dumps(tree), tags=["pact", "test-project"])
+
+        _assert_components(mock_store, {"?": "Grows fruit"})
+        assert count == 1
+
+    @pytest.mark.parametrize(("component_id", "expected"), [
+        ("orchard", {"orchard": "Holds fruit"}),
+        ("basket", {"orchard": "Grows fruit", "basket": "Holds fruit"}),
+    ])
+    def test_saved_root_must_identify_itself(self, mock_store, component_id, expected):
+        tree = {
+            "name": "orchard",
+            "description": "Grows fruit",
+            "root_id": "orchard",
+            "nodes": {
+                "orchard": {
+                    "component_id": component_id,
+                    "name": "Basket",
+                    "description": "Holds fruit",
+                },
+            },
+            "children": [{"id": "basket", "description": "Holds fruit"}],
+        }
+
+        tree_json = json.dumps(tree, separators=(",", ":"))
+        count = ki.publish_decomposition(tree_json, tags=["pact", "test-project"])
+
+        _assert_components(mock_store, expected)
+        assert count == len(expected)
+
+    @pytest.mark.parametrize(("child_key", "description"), [
+        ("basket", "Stores fruit"),
+        ("Basket", "Grows fruit"),
+    ])
+    def test_saved_child_key_must_match_its_id(self, mock_store, child_key, description):
+        tree = _make_tree([("orchard", "", [child_key]), (child_key, "orchard", [])])
+        tree.nodes["orchard"].description = "Stores fruit"
+        tree.nodes[child_key].component_id = "basket"
+        tree.nodes[child_key].description = "Holds fruit"
+        data = {
+            **tree.model_dump(mode="json"),
+            "name": "orchard",
+            "description": "Grows fruit",
+            "children": [{"id": "basket", "description": "Holds fruit"}],
+        }
+
+        count = ki.publish_decomposition(json.dumps(data), tags=["pact", "test-project"])
+
+        _assert_components(mock_store, {"orchard": description, "basket": "Holds fruit"})
         assert count == 2
 
     def test_publishes_root_intermediate_and_leaves_once(self, tmp_project, mock_store):

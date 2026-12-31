@@ -208,16 +208,18 @@ def publish_decomposition(tree_json: str, tags: list[str] | None = None) -> int:
                 yield from _walk_nested(child)
 
         saved = "root_id" in data or "nodes" in data
-        if saved and ("id" in data or "name" in data or "children" in data):
-            # Both formats allow extra fields. Only a real saved root takes
-            # precedence over a nested component with unrelated metadata.
+        if saved and any(key in data for key in ("id", "name", "description", "children")):
+            # Both formats allow extra fields. Prefer the saved table only
+            # when it contains the root and is indexed by component ID.
             from pydantic import ValidationError
 
             from pact.schemas import DecompositionTree
 
             try:
                 tree = DecompositionTree.model_validate(data)
-                saved = tree.root_id in tree.nodes
+                saved = tree.root_id in tree.nodes and all(
+                    key == node.component_id for key, node in tree.nodes.items()
+                )
             except ValidationError:
                 saved = False
 
