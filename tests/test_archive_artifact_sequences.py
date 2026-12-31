@@ -182,13 +182,29 @@ def test_moved_relative_link_is_a_session(tmp_path):
     assert project.load_previous_context() == {}
 
 
-def test_unreadable_latest_does_not_restore_old_context(tmp_path):
+@pytest.fixture
+def unreadable_session(tmp_path):
     base = tmp_path / "archive"
     (base / "old").mkdir(parents=True)
     (base / "old/task.md").write_bytes(b"# Old\n")
     os.utime(base / "old", (1, 1))
-    (base / "new").mkdir()
-    (base / "new/task.md").write_bytes(b"\xff")
+    new = base / "new"
+    new.mkdir()
+    (new / "task.md").write_bytes(b"\xff")
+    # Start "new" before "old" so making it latest requires an explicit mtime.
+    os.utime(new, (0, 0))
+    return new
+
+
+def test_older_unreadable_session_keeps_latest_context(unreadable_session):
+    base = unreadable_session.parent
+    assert [s["slug"] for s in list_archived_sessions(base)] == ["old", "new"]
+    assert load_archived_artifacts(base) == {"task.md": "# Old\n"}
+
+
+def test_unreadable_latest_does_not_restore_old_context(unreadable_session):
+    base = unreadable_session.parent
+    os.utime(unreadable_session, (2, 2))
     assert [s["slug"] for s in list_archived_sessions(base)] == ["new", "old"]
     assert load_archived_artifacts(base) == {}
 
