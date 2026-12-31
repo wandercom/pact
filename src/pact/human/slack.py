@@ -43,19 +43,19 @@ class SlackNotifier:
             logger.debug("Slack not configured — skipping notification")
             return False
 
-        if not self._webhook_url:
-            target_channel = channel or self._channel
-            if not target_channel:
-                logger.debug("Slack channel not configured — skipping notification")
-                return False
-            result = await self.post_message(target_channel, message)
-            return result.get("ok") is True
-
         try:
             import httpx
         except ImportError:
             logger.warning("httpx not installed — skipping Slack notification")
             return False
+
+        if not self._webhook_url:
+            target_channel = channel or self._channel
+            if not target_channel:
+                logger.warning("Slack channel not configured — skipping notification")
+                return False
+            result = await self.post_message(target_channel, message)
+            return result.get("ok") is True
 
         payload: dict = {"text": message}
         if channel:

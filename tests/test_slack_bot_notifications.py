@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -41,6 +42,26 @@ def _bot_text(mock_post, channel):
     payload = call_args.kwargs["json"]
     assert payload["channel"] == channel
     return payload["text"]
+
+
+@pytest.mark.parametrize("webhook_url, channel", [
+    pytest.param("", "CEDAR", id="bot"),
+    pytest.param(WEBHOOK_URL, "CEDAR", id="webhook"),
+    pytest.param("", "", id="bot-without-channel"),
+])
+def test_missing_httpx_warns_once(webhook_url, channel, monkeypatch, caplog):
+    monkeypatch.delenv("CF_SLACK_WEBHOOK", raising=False)
+    monkeypatch.setitem(sys.modules, "httpx", None)
+    s = SlackNotifier(
+        webhook_url=webhook_url, bot_token="xoxb-test-token", channel=channel,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = asyncio.run(s.notify_decomposition_complete("Lantern", 4))
+
+    assert result is False
+    warning = "httpx not installed — skipping Slack notification"
+    assert caplog.record_tuples == [("pact.human.slack", logging.WARNING, warning)]
 
 
 class TestBotNotifications:
@@ -93,6 +114,24 @@ class TestBotNotifications:
 
         assert _bot_text(mock_post, "MAPLE") == "Lantern"
         assert result is True
+
+    def test_bot_without_default_channel(self, monkeypatch, mock_post, caplog):
+        monkeypatch.delenv("CF_SLACK_WEBHOOK", raising=False)
+        s = SlackNotifier(bot_token="xoxb-test-token")
+
+        with caplog.at_level(logging.WARNING):
+            assert asyncio.run(s.notify("Lantern")) is False
+            mock_post.assert_not_called()
+            warning = "Slack channel not configured — skipping notification"
+            assert caplog.record_tuples == [
+                ("pact.human.slack", logging.WARNING, warning),
+            ]
+
+            caplog.clear()
+            assert asyncio.run(s.notify("Lantern", channel="MAPLE")) is True
+
+        assert _bot_text(mock_post, "MAPLE") == "Lantern"
+        assert caplog.records == []
 
     def test_bot_rejection_does_not_fall_back_to_webhook(self, notifier, mock_post):
         mock_post.return_value.json.return_value = {
