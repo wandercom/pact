@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from unittest.mock import AsyncMock, patch
+
 import pytest
 
 from pact.health import (
@@ -11,6 +14,10 @@ from pact.health import (
     check_health,
     health_policy,
 )
+from pact.schemas import GateResult
+from tests.test_approval_user_model import _scheduler
+from tests.test_arbiter_human_gate import _arbiter_scheduler, _response
+from tests.test_project import tmp_project as tmp_project
 
 
 @pytest.fixture
@@ -150,3 +157,83 @@ class TestHealthPhaseRules:
             HealthCondition.budget_velocity,
             HealthCondition.register_drift,
         }
+
+
+def _assert_critical_ratio(snapshot):
+    assert snapshot["_overall_status"] == "critical"
+    assert any(
+        finding.startswith("[output_planning_ratio]")
+        for finding in snapshot["_critical_findings"]
+    )
+
+
+class TestSchedulerHealthPauses:
+    @pytest.mark.parametrize("passed", [True, False], ids=["retry", "failure"])
+    def test_decompose_retry_keeps_gate_outcome(self, tmp_project, passed):
+        scheduler = _scheduler(tmp_project)
+        scheduler.project_config.plan_only = False
+        state = tmp_project.create_run()
+        state.phase = "decompose"
+        state.phase_cycles = 1
+        # Diagnosis returned to decomposition with generation from the first attempt.
+        state.health_snapshot = HealthMetrics(
+            planning_tokens=1000,
+            generation_tokens=500,
+            contracts_produced=1,
+            tests_produced=1,
+        ).to_dict()
+        tmp_project.save_state(state)
+
+        async def decompose(*args, **kwargs):
+            scheduler.budget.record_tokens(3000, 1000)
+            reason = "ok" if passed else "missing contract"
+            return GateResult(passed=passed, reason=reason)
+
+        with (
+            patch.object(scheduler, "_make_agent", return_value=AsyncMock()),
+            patch("pact.scheduler.decompose_and_contract", decompose),
+        ):
+            asyncio.run(scheduler.run_once())
+
+        saved = tmp_project.load_state()
+        snapshot = saved.health_snapshot
+        assert snapshot["planning_tokens"] == 5000
+        assert snapshot["generation_tokens"] == 500
+        _assert_critical_ratio(snapshot)
+        if passed:
+            assert saved.status == "active"
+            assert saved.phase == "preflight"
+        else:
+            assert saved.status == "failed"
+            assert saved.pause_reason == "Contract validation failed: missing contract"
+
+    @pytest.mark.parametrize("phase", ["contract", "preflight"])
+    def test_saved_ratio_does_not_block_retry(self, phase, saved_metrics):
+        decision = health_policy(saved_metrics.to_dict(), phase=phase)
+        assert decision.action == "continue"
+        assert HealthCondition.output_planning_ratio in {
+            f.condition for f in decision.report.critical_findings
+        }
+
+    def test_arbiter_keeps_human_review_reason(self, tmp_project, saved_metrics):
+        scheduler = _arbiter_scheduler(tmp_project)
+        state = tmp_project.load_state()
+        state.health_snapshot = saved_metrics.to_dict()
+        tmp_project.save_state(state)
+
+        with _response({"HUMAN_GATE": "required"}, 200):
+            asyncio.run(scheduler.run_once())
+
+        saved = tmp_project.load_state()
+        assert saved.status == "paused"
+        assert saved.pause_reason == (
+            "Arbiter requires human review — see arbiter_gate.json"
+        )
+        _assert_critical_ratio(saved.health_snapshot)
+
+    @pytest.mark.parametrize("phase", ["", "implement", "diagnose"])
+    def test_existing_ratio_pauses_still_apply(self, phase):
+        decision = health_policy(
+            {"planning_tokens": 2000, "generation_tokens": 200}, phase=phase
+        )
+        assert decision.action == "pause"

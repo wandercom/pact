@@ -928,10 +928,14 @@ def should_abort(report: HealthReport) -> bool:
     if report.phase in {"retrospective", "complete"}:
         return False
 
+    # Health runs after phase gates. A cumulative ratio from earlier attempts
+    # must not block a decomposition retry or replace a gate's decision.
+    ratio_can_pause = not report.phase or report.phase in {"implement", "diagnose"}
+
     for f in report.critical_findings:
         if f.condition == HealthCondition.gain_outweighs_cost:
             return True
-        if f.condition == HealthCondition.output_planning_ratio:
+        if f.condition == HealthCondition.output_planning_ratio and ratio_can_pause:
             return True
         if f.condition == HealthCondition.variance_reaches_target:
             return True
