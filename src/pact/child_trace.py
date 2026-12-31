@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import inspect
+import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable, Coroutine, Generator
 from functools import partial, wraps
-from itertools import chain
+from itertools import islice
 from reprlib import recursive_repr
-from types import CoroutineType
+from types import CoroutineType, FunctionType, MethodType
 from typing import Any, TypeVar, cast
+from weakref import getweakrefcount
 
 from pact.schemas import IOTrace
 
@@ -19,6 +21,8 @@ _SCALARS = (str, bytes, bytearray, bool, int, float, complex, range, type(None))
 
 def _type_name(value: object) -> str:
     """Bypass metaclass hooks and formatting on str subclasses."""
+    if type(value) is _TracedCoroutine:
+        return "coroutine"
     name = type.__dict__["__name__"].__get__(type(value))
     return str.__str__(name)
 
@@ -75,14 +79,78 @@ def _finish(
         trace.error = f"{kind}: {message}" if message else kind
 
 
-async def _await_result(trace: IOTrace, started: float, pending: Awaitable[Any]) -> Any:
-    try:
-        result = await pending
-    except BaseException as exc:
-        _finish(trace, started, error=exc)
-        raise
-    _finish(trace, started, result)
-    return result
+class _AwaitIterator(Generator[Any, Any, Any]):
+    """Expose iteration only through the coroutine's __await__ method."""
+
+    def __init__(self, job: _TracedCoroutine) -> None:
+        self._job = job
+
+    def send(self, value: Any, /) -> Any:
+        return self._job.send(value)
+
+    def throw(self, *args: Any) -> Any:
+        return self._job.throw(*args)
+
+    def close(self) -> None:
+        self._job.close()
+
+
+class _TracedCoroutine(Coroutine[Any, Any, Any]):
+    """Forward even a throw or close that arrives before the first send."""
+
+    def __init__(
+        self, trace: IOTrace, started: float, pending: CoroutineType | _TracedCoroutine,
+    ) -> None:
+        self._trace: IOTrace | None = trace
+        self._started = started
+        self._pending = pending
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._pending, name)
+
+    @property
+    def __class__(self) -> type:
+        # Preserve inspect.iscoroutine for parents that dispatch on the result.
+        return self._pending.__class__
+
+    def __await__(self) -> Generator[Any, Any, Any]:
+        if self._pending.cr_await is not None:
+            raise RuntimeError("coroutine is being awaited already")
+        return _AwaitIterator(self)
+
+    def _complete(self, result: Any = None, *, error: BaseException | None = None) -> None:
+        if self._trace is not None:
+            _finish(self._trace, self._started, result, error=error)
+            self._trace = None
+
+    def _step(self, operation: Callable[..., Any], *args: Any) -> Any:
+        try:
+            return operation(*args)
+        except StopIteration as done:
+            self._complete(done.value)
+            raise
+        except BaseException as exc:
+            # A rejected send can leave the coroutine available for a retry.
+            if self._pending.cr_frame is None:
+                self._complete(error=exc)
+            raise
+
+    def send(self, value: Any, /) -> Any:
+        return self._step(self._pending.send, value)
+
+    def throw(self, *args: Any) -> Any:
+        return self._step(self._pending.throw, *args)
+
+    def close(self) -> None:
+        self._step(self._pending.close)
+        self._complete(error=GeneratorExit())
+
+
+def _native_async(func: object) -> bool:
+    """Only an async def guarantees a fresh coroutine on every invocation."""
+    if type(func) is MethodType:
+        func = func.__func__
+    return type(func) is FunctionType and bool(func.__code__.co_flags & inspect.CO_COROUTINE)
 
 
 def _wraps_async(func: object) -> bool:
@@ -110,8 +178,9 @@ class ChildTraceRecorder:
 
     Use ``add = recorder.wrap("tiles", tiles.add)`` and read ``recorder.traces``
     after the test. Async calls reserve their position at invocation and
-    record the outcome when awaited. A coroutine returned as data by a
-    synchronous child is recorded at return and passed through unchanged.
+    record the outcome when awaited. Shared coroutines and coroutines returned
+    as data are recorded at return and passed through unchanged. On interpreters
+    without reference counts, assume synchronous forwarders may share their jobs.
     """
 
     def __init__(self) -> None:
@@ -125,49 +194,62 @@ class ChildTraceRecorder:
             partials.append(target)
             target = target.func
         name = getattr(target, "__name__", _type_name(target))
-        is_async = inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(
-            type(target).__call__
-        )
+        call = type(target).__call__
+        is_async = inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(call)
         trace_async = is_async or _wraps_async(target)
+        # A partial subclass can override __call__ and cache the target's result.
+        native_async = all(type(p) is partial for p in partials) and (
+            _native_async(target) or _native_async(call)
+        )
 
-        def inputs(
-            *args: Any, **kwargs: Any,
-        ) -> tuple[dict[str, str], set[CoroutineType]]:
+        def inputs(*args: Any, **kwargs: Any) -> dict[str, str]:
             for frozen in partials:
                 args = frozen.args + args
                 kwargs = frozen.keywords | kwargs
             try:
-                bound = inspect.signature(target).bind_partial(*args, **kwargs)
+                signature = inspect.signature(target)
+                # Bind omitted positional-only defaults positionally. Otherwise
+                # inspect can consume a later same-named keyword meant for **kwargs.
+                defaults = []
+                if kwargs:
+                    for param in islice(signature.parameters.values(), len(args), None):
+                        if param.kind != param.POSITIONAL_ONLY or param.default is param.empty:
+                            break
+                        defaults.append(param.default)
+                bound = signature.bind_partial(*args, *defaults, **kwargs)
+                bound.apply_defaults()
+                values = bound.arguments
             except Exception:
                 # Dynamic signature metadata can fail independently of the child.
                 values = {"args": args, "kwargs": kwargs}
-            else:
-                bound.apply_defaults()
-                values = bound.arguments
-            snapshot = {key: _text(value) for key, value in values.items()}
-            # Include defaults, frozen arguments and individual variadic arguments.
-            jobs = {
-                value for value in chain(args, kwargs.values(), values.values())
-                if type(value) is CoroutineType
-            }
-            return snapshot, jobs
+            return {key: _text(value) for key, value in values.items()}
 
         @wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             # Signature lookup itself can run Python and let another call finish.
             trace = IOTrace(component_id=component_id, function=name)
             self.traces.append(trace)
-            trace.inputs, jobs = inputs(*args, **kwargs)
+            trace.inputs = inputs(*args, **kwargs)
             started = time.perf_counter()
             try:
                 # Even async functions validate their arguments at invocation.
-                result = func(*args, **kwargs)
+                if trace_async and not native_async and hasattr(sys, "getrefcount"):
+                    # Forwarders can borrow from any container or cache. CPython
+                    # counts the new local and getrefcount's argument. Check at
+                    # return, before a debugger can copy the local.
+                    owned = sys.getrefcount(result := func(*args, **kwargs)) == 2
+                else:
+                    result = func(*args, **kwargs)
+                    owned = native_async
             except BaseException as exc:
                 _finish(trace, started, error=exc)
                 raise
-            # Even an async forwarder can pass a caller's own coroutine back.
-            if trace_async and type(result) is CoroutineType and result not in jobs:
-                return _await_result(trace, started, result)
+            # Preserve shared jobs (including weak caches) so gather deduplicates them.
+            if (
+                owned and (type(result) is CoroutineType or type(result) is _TracedCoroutine)
+                and not getweakrefcount(result)
+            ):
+                return _TracedCoroutine(trace, started, result)
             _finish(trace, started, result)
             return result
 

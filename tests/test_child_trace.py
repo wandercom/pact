@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache, partial, update_wrapper, wraps
 from unittest.mock import MagicMock
+from weakref import WeakValueDictionary
 
 import pytest
 
@@ -67,6 +69,46 @@ class TestChildTrace:
         wrapped = recorder.wrap("tint", name)
         assert asyncio.run(wrapped(7)) == "indigo"
 
+        (trace,) = recorder.traces
+        _check_trace(trace, "tint", "name", {"shade": "7"}, "indigo")
+
+    def test_parent_can_await_a_child_directly(self):
+        async def name(shade):
+            await asyncio.sleep(0)
+            return {7: "indigo"}[shade]
+
+        recorder = ChildTraceRecorder()
+        wrapped = recorder.wrap("tint", name)
+
+        async def parent():
+            return await wrapped(7)
+
+        assert asyncio.run(parent()) == "indigo"
+        (trace,) = recorder.traces
+        _check_trace(trace, "tint", "name", {"shade": "7"}, "indigo")
+
+    def test_second_awaiter_cannot_replace_the_first_awaiters_result(self):
+        async def name(shade):
+            await asyncio.sleep(0)
+            return {7: "indigo"}[shade]
+
+        recorder = ChildTraceRecorder()
+        wrapped = recorder.wrap("tint", name)
+
+        async def collect():
+            job = wrapped(7)
+
+            async def wait():
+                return await job
+
+            first, second = await asyncio.gather(wait(), wait(), return_exceptions=True)
+            assert first == "indigo"
+            assert isinstance(second, RuntimeError)
+            assert "being awaited" in str(second)
+            with pytest.raises(RuntimeError, match="cannot reuse"):
+                await job
+
+        asyncio.run(collect())
         (trace,) = recorder.traces
         _check_trace(trace, "tint", "name", {"shade": "7"}, "indigo")
 
@@ -249,6 +291,65 @@ class TestChildTraceBoundaries:
         (trace,) = recorder.traces
         _check_trace(trace, "tint", "resolve", {"job": "<coroutine>"}, "indigo")
 
+    def test_marked_child_returns_the_same_job_from_a_mapping(self):
+        @inspect.markcoroutinefunction
+        def pick(jobs):
+            return jobs["blue"]
+
+        recorder = ChildTraceRecorder()
+        wrapped = recorder.wrap("tint", pick)
+
+        async def collect():
+            jobs = {"blue": asyncio.sleep(0, result="indigo")}
+            first = wrapped(jobs)
+            second = wrapped(jobs)
+            results = await asyncio.gather(first, second, return_exceptions=True)
+            assert results == ["indigo", "indigo"]
+            assert first is second is jobs["blue"]
+
+        asyncio.run(collect())
+        first, second = recorder.traces
+        for trace in (first, second):
+            _check_trace(
+                trace, "tint", "pick", {"jobs": "{'blue': <coroutine>}"}, "<coroutine>",
+            )
+
+    @pytest.mark.parametrize("cache_type", [None, dict, WeakValueDictionary])
+    def test_forwarder_can_share_a_job_between_calls(self, cache_type):
+        async def name(shade):
+            await asyncio.sleep(0)
+            return {7: "indigo"}[shade]
+
+        jobs = cache_type() if cache_type else None
+
+        @wraps(name)
+        def forward(shade):
+            if jobs is None:
+                return name(shade)
+            job = jobs.get(shade)
+            if job is None:
+                job = jobs[shade] = name(shade)
+            return job
+
+        recorder = ChildTraceRecorder()
+        wrapped = recorder.wrap("tint", forward)
+
+        async def collect():
+            first = wrapped(7)
+            second = wrapped(7)
+            results = await asyncio.gather(first, second, return_exceptions=True)
+            assert results == ["indigo", "indigo"]
+            if jobs is not None:
+                assert first is second is jobs[7]
+            else:
+                assert first is not second
+
+        asyncio.run(collect())
+        first, second = recorder.traces
+        for trace in (first, second):
+            output = "<coroutine>" if jobs is not None else "indigo"
+            _check_trace(trace, "tint", "name", {"shade": "7"}, output)
+
     def test_cached_coroutine_keeps_its_identity(self):
         @cache
         async def name(shade):
@@ -261,6 +362,52 @@ class TestChildTraceBoundaries:
         assert result is job
         (trace,) = recorder.traces
         _check_trace(trace, "tint", "name", {"shade": "7"}, "<coroutine>")
+
+    def test_partial_can_override_call_to_reuse_a_job(self):
+        async def name(shade):
+            await asyncio.sleep(0)
+            return {7: "indigo"}[shade]
+
+        class Shared(partial):
+            job = None
+
+            def __call__(self):
+                if self.job is None:
+                    self.job = super().__call__()
+                return self.job
+
+        recorder = ChildTraceRecorder()
+        shared = Shared(name, 7)
+        wrapped = recorder.wrap("tint", shared)
+
+        async def collect():
+            first = wrapped()
+            second = wrapped()
+            results = await asyncio.gather(first, second, return_exceptions=True)
+            assert results == ["indigo", "indigo"]
+            assert first is second is shared.job
+
+        asyncio.run(collect())
+        first, second = recorder.traces
+        for trace in (first, second):
+            _check_trace(trace, "tint", "name", {"shade": "7"}, "<coroutine>")
+
+    def test_returning_another_traced_job_preserves_its_identity_and_snapshot(self):
+        async def name(shade):
+            return {7: "indigo"}[shade]
+
+        @inspect.markcoroutinefunction
+        def echo(job):
+            return job
+
+        recorder = ChildTraceRecorder()
+        pending = recorder.wrap("tint", name)(7)
+        result = recorder.wrap("glaze", echo)(pending)
+        assert asyncio.run(result) == "indigo"
+        assert result is pending
+        first, second = recorder.traces
+        _check_trace(first, "tint", "name", {"shade": "7"}, "indigo")
+        _check_trace(second, "glaze", "echo", {"job": "<coroutine>"}, "<coroutine>")
 
     def test_sync_return_does_not_reread_consumed_callable(self):
         error = ValueError("empty queue")
@@ -386,6 +533,104 @@ class TestChildTraceBoundaries:
         assert str(caught.value) == str(original.value)
         (trace,) = recorder.traces
         _check_trace(trace, "tint", "name", {}, "", caught.value)
+
+    @pytest.mark.parametrize("start", [True, False])
+    def test_cancellation_closes_the_child_even_before_its_first_step(self, start):
+        calls = []
+
+        async def name(shade):
+            calls.append(shade)
+            await asyncio.sleep(0)
+            return "indigo"
+
+        recorder = ChildTraceRecorder()
+        wrapped = recorder.wrap("tint", name)
+
+        async def cancel():
+            task = asyncio.create_task(wrapped(7))
+            if start:
+                await asyncio.sleep(0)
+            task.cancel("stopped")
+            with pytest.raises(asyncio.CancelledError, match="stopped"):
+                await task
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            asyncio.run(cancel())
+        assert not [w for w in caught if "was never awaited" in str(w.message)]
+        assert calls == ([7] if start else [])
+        (trace,) = recorder.traces
+        _check_trace(trace, "tint", "name", {"shade": "7"}, "", "CancelledError")
+        assert "stopped" in trace.error
+
+    @pytest.mark.parametrize("use_iterator", [False, True])
+    def test_invalid_first_send_leaves_the_child_ready_to_await(self, use_iterator):
+        calls = []
+
+        async def name(shade):
+            calls.append(shade)
+            return "indigo"
+
+        recorder = ChildTraceRecorder()
+        pending = recorder.wrap("tint", name)(7)
+        try:
+            assert inspect.getcoroutinestate(pending) == inspect.CORO_CREATED
+            driver = pending.__await__() if use_iterator else pending
+            with pytest.raises(TypeError):
+                driver.send(3)
+            with pytest.raises(TypeError):
+                driver.send(value=None)
+            assert not calls
+            assert asyncio.run(pending) == "indigo"
+        finally:
+            pending.close()
+        assert calls == [7]
+        (trace,) = recorder.traces
+        _check_trace(trace, "tint", "name", {"shade": "7"}, "indigo")
+
+    def test_parent_can_distinguish_a_coroutine_from_an_iterable(self):
+        async def name(shade):
+            return {7: "indigo"}[shade]
+
+        recorder = ChildTraceRecorder()
+        pending = recorder.wrap("tint", name)(7)
+        try:
+            assert inspect.iscoroutine(pending)
+            with pytest.raises(TypeError):
+                iter(pending)
+            assert asyncio.run(pending) == "indigo"
+        finally:
+            pending.close()
+        (trace,) = recorder.traces
+        _check_trace(trace, "tint", "name", {"shade": "7"}, "indigo")
+
+    def test_wrapping_a_traced_child_records_both_completed_calls(self):
+        async def name(shade):
+            return {7: "indigo"}[shade]
+
+        inner = ChildTraceRecorder()
+        outer = ChildTraceRecorder()
+        wrapped = outer.wrap("glaze", inner.wrap("tint", name))
+        assert asyncio.run(wrapped(7)) == "indigo"
+        (first,) = inner.traces
+        (second,) = outer.traces
+        _check_trace(first, "tint", "name", {"shade": "7"}, "indigo")
+        _check_trace(second, "glaze", "name", {"shade": "7"}, "indigo")
+
+    @pytest.mark.parametrize("keyword", ["border", "margin"])
+    def test_positional_only_defaults_keep_same_named_keywords_in_options(self, keyword):
+        def add(width=2, margin=3, /, **options):
+            return width + margin, options
+
+        recorder = ChildTraceRecorder()
+        options = {keyword: 9}
+        result = recorder.wrap("tiles", add)(**options)
+        assert result == (5, options)
+        (trace,) = recorder.traces
+        _check_trace(
+            trace, "tiles", "add",
+            {"width": "2", "margin": "3", "options": str(options)}, str(result),
+        )
 
     def test_reserves_call_order_before_signature_lookup(self):
         def double(value):
