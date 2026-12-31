@@ -1,28 +1,27 @@
 """Fixed component IDs from Constrain must survive decomposition."""
 
-import inspect
+from typing import get_type_hints
 
+import pytest
+
+from pact import constrain_seeds
 from pact.boundary_register import contains_token
 from pact.constrain import get_seeded_component_names, load_constrain_artifacts
+from pact.constrain_seeds import validate_constrain_seeds
 from pact.schemas import ConstrainContext, DecompositionTree
 from tests.test_wavefront import _make_tree
 
 
-def _compare(ctx: ConstrainContext, tree: DecompositionTree):
-    from pact import constrain_seeds
-
-    # The standalone check is specified by its module and input types.
-    inputs = {ConstrainContext: ctx, DecompositionTree: tree}
-    checks = {}
-    for name, func in inspect.getmembers(constrain_seeds, inspect.isfunction):
-        if name.startswith("_") or func.__module__ != constrain_seeds.__name__:
-            continue
-        params = inspect.signature(func, eval_str=True).parameters
-        if {p.annotation for p in params.values()} == inputs.keys():
-            checks[func] = {key: inputs[p.annotation] for key, p in params.items()}
+def test_public_seed_validator():
+    checks = constrain_seeds.__all__
     assert len(checks) == 1, list(checks)
-    check, kwargs = checks.popitem()
-    return check(**kwargs)
+    assert checks == ["validate_constrain_seeds"]
+    assert validate_constrain_seeds.__module__ == constrain_seeds.__name__
+    assert get_type_hints(validate_constrain_seeds) == {
+        "ctx": ConstrainContext,
+        "tree": DecompositionTree,
+        "return": list[str],
+    }
 
 
 def _reported_ids(tmp_path, tree, *seeds):
@@ -35,7 +34,7 @@ def _reported_ids(tmp_path, tree, *seeds):
     # Match whole IDs without prescribing diagnostic wording or report order.
     fixed = set(seeds)
     reported = []
-    for issue in _compare(ctx, tree):
+    for issue in validate_constrain_seeds(ctx, tree):
         matches = [cid for cid in fixed if contains_token(str(issue), cid)]
         assert len(matches) == 1, issue
         reported.extend(matches)
@@ -78,6 +77,18 @@ def test_matching_index_with_mismatched_component_id(tmp_path):
     tree.nodes["sorter"].component_id = "mixer"
 
     assert _reported_ids(tmp_path, tree, "sorter") == ["sorter"]
+
+
+def test_mismatch_diagnostic_identifies_both_ids():
+    ctx = ConstrainContext(component_map={"components": [{"id": "sorter"}]})
+    tree = _make_tree([("sorter", "", [])])
+    tree.nodes["sorter"].component_id = "mixer"
+
+    (issue,) = validate_constrain_seeds(ctx, tree)
+    assert "mismatch" in issue
+    assert "missing" not in issue
+    assert contains_token(issue, "sorter")
+    assert contains_token(issue, "mixer")
 
 
 def test_nested_seed_beneath_added_routing_component(tmp_path):
@@ -147,4 +158,55 @@ def test_optional_component_map_absent(tmp_path):
     ctx = load_constrain_artifacts(tmp_path)
     tree = _make_tree([("reader", "", [])])
 
-    assert list(_compare(ctx, tree)) == []
+    assert list(validate_constrain_seeds(ctx, tree)) == []
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "id: 0",
+        "id: false",
+        "id: null",
+        "id: []",
+        "id: {}",
+        "id: ''",
+        "id: '   '",
+        "id: [reader]",
+        "id: 7",
+        "name: reader",
+        "reader",
+    ],
+)
+def test_invalid_component_is_reported_before_extraction(tmp_path, entry):
+    (tmp_path / "component_map.yaml").write_text(f"components:\n  - {entry}\n")
+    ctx = load_constrain_artifacts(tmp_path)
+    tree = _make_tree([("reader", "", [])])
+
+    (issue,) = validate_constrain_seeds(ctx, tree)
+    assert "component_map.yaml" in issue
+    assert "component[0]" in issue
+    assert "nonempty string" in issue
+
+
+@pytest.mark.parametrize("seed", ["0", "false", " Cedar "])
+def test_quoted_id_is_compared_verbatim(tmp_path, seed):
+    (tmp_path / "component_map.yaml").write_text(f"components:\n  - id: '{seed}'\n")
+    ctx = load_constrain_artifacts(tmp_path)
+    tree = _make_tree([("Cedar", "", [])])
+
+    (issue,) = validate_constrain_seeds(ctx, tree)
+    assert "missing" in issue
+    assert f"'{seed}'" in issue
+
+
+def test_invalid_entries_do_not_hide_valid_seeds(tmp_path):
+    (tmp_path / "component_map.yaml").write_text(
+        "components:\n  - id: '0'\n  - id: false\n  - id: 'false'\n  - id: 'false'\n"
+    )
+    ctx = load_constrain_artifacts(tmp_path)
+    tree = _make_tree([("0", "", [])])
+
+    issues = validate_constrain_seeds(ctx, tree)
+    assert len(issues) == 2
+    assert any("component[1]" in issue for issue in issues)
+    assert any("'false'" in issue and "missing" in issue for issue in issues)
