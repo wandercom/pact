@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
+
 import pytest
 
+from pact.adopt import _process_one_file, build_decomposition_tree
+from pact.codebase_analyzer import analyze_codebase
+from pact.schemas import ComponentContract
 from pact.schemas_testgen import CtagsSymbol, ToolIndex, TreeSitterSymbol
 from pact.tool_index import _walk_tree_sitter, render_tool_index_context
 
@@ -201,6 +207,62 @@ def test_file_scope_prefers_tree_sitter_only_for_matching_files():
     assert "- dim (in Lantern) [lantern.ts:L2]" in lantern.splitlines()
     assert "ctags" not in lantern
     assert port == "## Symbol Index (ctags)\n\n### interfaces\n- Port [port.ts:1]"
+
+
+@pytest.fixture
+def tray_index():
+    width = CtagsSymbol(
+        name="WIDTH", file_path="tray/v2.py", line_number=1, kind="variable",
+    )
+    return ToolIndex(symbols=[width])
+
+
+@pytest.mark.parametrize("path", ["tray/v1.py", "tray.v2.py"])
+def test_adoption_excludes_ctags_from_another_file(tmp_path, path, tray_index):
+    (tmp_path / "tray").mkdir()
+    (tmp_path / "tray/v2.py").write_text("WIDTH = 8\n")
+    (tmp_path / path).write_text(
+        "class Tray:\n    @classmethod\n    def build(cls):\n        return cls()\n"
+    )
+    root = _python_class(b"Tray", b"@classmethod", b"build")
+    tray_index.tree_sitter_symbols = _symbols(root, path)
+    with patch("pact.tool_index.build_tool_index", return_value=tray_index):
+        analysis = analyze_codebase(tmp_path)
+    tray, = [sf for sf in analysis.source_files if sf.functions]
+    tree = build_decomposition_tree(analysis)
+    project = MagicMock()
+    project.load_contract.return_value = None
+    budget = MagicMock()
+    budget.is_exceeded.side_effect = [False, True]  # Stop after the contract prompt.
+    agent = MagicMock()
+    contract = ComponentContract(component_id="tray", name="Tray", description="A tray")
+    agent.assess_cached = AsyncMock(return_value=(contract, 0, 0))
+
+    asyncio.run(_process_one_file(
+        tray, project=project, project_path=tmp_path, tree=tree,
+        agent=agent, language="python", budget_tracker=budget, analysis=analysis,
+    ))
+
+    prompt = agent.assess_cached.await_args.args[1]
+    assert "def build(cls):" in prompt
+    assert "WIDTH" not in prompt
+    if path == "tray/v1.py":
+        assert "- build (in Tray) [tray/v1.py:L3-4]" in prompt.splitlines()
+
+
+def test_partial_index_keeps_project_notes_on_a_dotted_module_miss(tray_index):
+    ctags = render_tool_index_context(tray_index, file_path="tray/v2.py")
+    assert ctags == "## Symbol Index (ctags)\n\n### variables\n- WIDTH [tray/v2.py:1]"
+
+    # A partial parse can leave no symbols at all for tray.v2.py.
+    tray_index.tree_sitter_symbols = [
+        TreeSitterSymbol(name="Meter", file_path="meter.py"),
+    ]
+    tray_index.kindex_context = "Measurements"
+
+    text = render_tool_index_context(tray_index, file_path="tray/v2.py")
+
+    assert text == "## Existing Project Knowledge\n\nMeasurements"
 
 
 @pytest.mark.parametrize("decorator", [None, b"@cache"])

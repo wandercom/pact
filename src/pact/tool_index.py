@@ -748,7 +748,13 @@ def render_tool_index_context(
             lines.append(f"\n... and {len(tool_index.tree_sitter_symbols) - max_symbols} more")
         sections.append("\n".join(lines))
 
-    elif tool_index.symbols:
+    # Adoption reconstructs .py paths from dotted module names. Keep the
+    # original tree-sitter priority on a miss, since tray.v2.py and tray/v2.py
+    # produce the same lookup even if only one file was indexed.
+    elif tool_index.symbols and (
+        not tool_index.tree_sitter_symbols
+        or (isinstance(file_path, str) and not file_path.endswith(".py"))
+    ):
         symbols = tool_index.symbols
         if file_path:
             symbols = tool_index.symbols_for_file(file_path)
