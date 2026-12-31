@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +17,7 @@ from pact.readiness import ReadinessProfile
 
 PRODUCTION_DIR = "production"
 REPORTS_DIR = "reports"
+FALLBACK_PACK = Path(".pact") / "production-validation"
 
 REQUIRED_FILES = {
     "manifest": "manifest.yaml",
@@ -54,6 +58,8 @@ SOURCE_FINGERPRINT_PATHS = (
     "contracts",
     "tests",
     "src",
+    "analysis.json",
+    "checklist.json",
 )
 
 
@@ -70,37 +76,182 @@ def production_dir(project_dir: str | Path, artifact_dir: str = PRODUCTION_DIR) 
     return root
 
 
+def _configured_pack(project: ProjectManager) -> Path:
+    config = project.config_path.resolve()
+    if not config.is_relative_to(project.project_dir):
+        raise ValueError("pact.yaml resolves outside the project directory")
+    if config.exists() and not config.is_file():
+        raise ValueError("pact.yaml must be a regular file")
+    try:
+        artifact_dir = project.load_config().production_artifact_dir
+        return production_dir(project.project_dir, artifact_dir)
+    except (AttributeError, TypeError) as exc:
+        raise ValueError(f"Invalid pact.yaml: {exc}") from exc
+
+
+def _report_path(root: Path, pack: Path) -> Path:
+    path = (pack / REPORTS_DIR / "validation.json").resolve()
+    if not path.is_relative_to(root):
+        raise ValueError("validation.json resolves outside the project directory")
+    if path.exists() and not path.is_file():
+        raise ValueError("validation.json must be a regular file")
+    return path
+
+
+def _resolve_source_link(hasher: Any, root: Path, link: Path, active: set[Path]) -> Path | None:
+    """Record every hop, including links in directory components of a target."""
+
+    if link in active:
+        raise RuntimeError(f"Symlink loop at {link}")
+    name = link.relative_to(root).as_posix()
+    destination = os.readlink(link)
+    hasher.update(os.fsencode(f"SYMLINK\0{name}\0{destination}\0"))
+
+    path = Path(destination)
+    target = link.parent
+    if path.is_absolute():
+        if not path.is_relative_to(root):
+            return None
+        target = root
+        path = path.relative_to(root)
+    for part in path.parts:
+        if part == "..":
+            if target == root:
+                return None
+            target = target.parent
+            continue
+        target = target / part
+        if target.is_symlink():
+            resolved = _resolve_source_link(hasher, root, target, active | {link})
+            if resolved is None:
+                return None
+            target = resolved
+    return target
+
+
 def _hash_path(hasher: Any, root: Path, path: Path) -> None:
     relative_path = path.relative_to(root).as_posix()
-    hasher.update(f"FILE\0{relative_path}\0".encode())
+    hasher.update(os.fsencode(f"FILE\0{relative_path}\0"))
+    digest = hashlib.sha256()
     with path.open("rb") as source:
         while chunk := source.read(1024 * 1024):
-            hasher.update(chunk)
+            digest.update(chunk)
+    hasher.update(digest.digest())
+
+
+def _matches_destination(info: os.stat_result, destinations: set[Path]) -> bool:
+    """Compare after the source lookup so a concurrent first save is visible."""
+
+    for destination in destinations:
+        try:
+            if os.path.samestat(info, destination.stat()):
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def _source_snapshot(root: Path, pack: Path) -> tuple[str, list[str]]:
+    """Hash inputs and flag unsafe links before validation runs its file scans."""
+
+    # A failed validation can leave a fallback report behind when the pack returns.
+    reports = {_report_path(root, pack), _report_path(root, root / FALLBACK_PACK)}
+    manifest = (pack / REQUIRED_FILES["manifest"]).resolve()
+    outputs = reports | {manifest} if manifest.is_relative_to(root) else reports
+
+    # Saving a report can create missing ancestors, but a link to an ancestor
+    # containing inputs must still record whether those inputs are reachable.
+    report_dirs = {
+        parent for report in reports for parent in report.parents if parent.is_relative_to(root)
+    }
+
+    # Visit each physical directory once, including when src points back to root.
+    # Link records are independent of whether their targets were already visited.
+    hasher = hashlib.sha256()
+    unsafe: list[str] = []
+    visited = set()
+    report_aliases: list[tuple[str, tuple[int, int]]] = []
+    input_dirs: set[Path] = set()
+    hashed: set[Path] = set()
+    pending = [root / name for name in reversed(SOURCE_FINGERPRINT_PATHS)]
+    while pending:
+        path = pending.pop()
+        name = path.relative_to(root).as_posix()
+        try:
+            linked = path.is_symlink()
+            if linked:
+                input_dirs.add(path.parent)
+                target = _resolve_source_link(hasher, root, path, set())
+                if target is None:
+                    unsafe.append(f"{name} resolves outside the project directory")
+                    continue
+                hasher.update(os.fsencode(f"TARGET\0{target.relative_to(root).as_posix()}\0"))
+            else:
+                target = path
+            try:
+                info = path.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                # A dangling link can name a future output with different casing.
+                # Record presence only after we can check filesystem identity.
+                continue
+            identity = (info.st_dev, info.st_ino)
+            regular = stat.S_ISREG(info.st_mode)
+            if target in outputs or (regular and _matches_destination(info, outputs)):
+                if name in {"analysis.json", "checklist.json"}:
+                    unsafe.append(f"{name} points to a generated production output")
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                if linked or name in SOURCE_FINGERPRINT_PATHS:
+                    if _matches_destination(info, report_dirs):
+                        report_aliases.append((name, identity))
+                    else:
+                        hasher.update(os.fsencode(f"DIRECTORY\0{name}\0"))
+                if identity not in visited:
+                    visited.add(identity)
+                    pending.extend(sorted(target.iterdir(), reverse=True))
+            elif regular:
+                input_dirs.add(target.parent)
+                if linked:
+                    hasher.update(os.fsencode(f"FILE_TARGET\0{name}\0"))
+                if target not in hashed:
+                    _hash_path(hasher, root, target)
+                    hashed.add(target)
+            else:
+                unsafe.append(f"{name} is not a regular file or directory")
+        except (OSError, RuntimeError) as exc:
+            # A chain of links with no terminal file or directory cannot be
+            # handled by the visited-directory set. Keep its link record.
+            if isinstance(exc, RuntimeError) or exc.errno == errno.ELOOP:
+                unsafe.append(f"Could not resolve {name}: {exc}")
+                continue
+            raise ValueError(f"Could not read {name}: {exc}") from exc
+
+    # A different alias may have supplied the inputs, even with different
+    # casing. Match their ancestors by identity, independently of visit order.
+    if report_aliases:
+        ancestors = set()
+        for directory in input_dirs:
+            while directory not in ancestors:
+                ancestors.add(directory)
+                if directory == root:
+                    break
+                directory = directory.parent
+        input_ids = set()
+        for directory in ancestors:
+            info = directory.stat()
+            input_ids.add((info.st_dev, info.st_ino))
+        for name, identity in report_aliases:
+            if identity in input_ids:
+                hasher.update(os.fsencode(f"DIRECTORY\0{name}\0"))
+    return hasher.hexdigest(), unsafe
 
 
 def compute_source_fingerprint(project_dir: str | Path) -> str:
     """Compute a stable hash for the source and Pact artifacts an attestation covers."""
 
-    root = Path(project_dir).resolve()
-    hasher = hashlib.sha256()
-    for relative_path in SOURCE_FINGERPRINT_PATHS:
-        path = root / relative_path
-        if not path.exists():
-            hasher.update(f"MISSING\0{relative_path}\0".encode())
-            continue
-        if path.is_symlink():
-            hasher.update(f"SYMLINK\0{relative_path}\0".encode())
-            continue
-        if path.is_file() and not path.is_symlink():
-            _hash_path(hasher, root, path)
-            continue
-        if path.is_dir() and not path.is_symlink():
-            for child in sorted(path.rglob("*")):
-                if child.is_symlink():
-                    hasher.update(f"SYMLINK\0{child.relative_to(root).as_posix()}\0".encode())
-                elif child.is_file():
-                    _hash_path(hasher, root, child)
-    return hasher.hexdigest()
+    project = ProjectManager(project_dir)
+    fingerprint, _ = _source_snapshot(project.project_dir, _configured_pack(project))
+    return fingerprint
 
 
 def _yaml_text(data: dict[str, Any]) -> str:
