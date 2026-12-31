@@ -19,8 +19,11 @@ suffixes handle collisions.
 
 from __future__ import annotations
 
+import fcntl
+import os
 import re
-from contextlib import suppress
+import stat
+from contextlib import ExitStack, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import TypedDict
@@ -104,19 +107,43 @@ def extract_slug(path: Path) -> str:
     return ""
 
 
-def _unique_dir(parent: Path, slug: str) -> Path:
+def _ensure_parent(parent: Path) -> None:
+    while True:
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+            return
+        except FileExistsError:
+            # mkdir saw an existing path, but cleanup may have removed it
+            # before pathlib could confirm that it was a directory.
+            try:
+                mode = parent.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(mode) or parent.is_dir():
+                return
+            raise
+        except FileNotFoundError:
+            # An ancestor disappeared during recursive creation.
+            continue
+
+
+def _unique_dir(parent: Path, slug: str, *, parent_fd: int | None = None) -> Path:
     """Reserve a fresh subdirectory: parent/slug, parent/slug-2, ..."""
     suffix = 1
     while True:
         candidate = parent / (slug if suffix == 1 else f"{slug}-{suffix}")
         try:
-            candidate.mkdir()
+            if parent_fd is None:
+                candidate.mkdir()
+            else:
+                os.mkdir(candidate.name, dir_fd=parent_fd)
             return candidate
         except FileExistsError:
             suffix += 1
         except FileNotFoundError:
-            # Cleanup may have removed the parent. Retry the same name.
-            parent.mkdir(parents=True, exist_ok=True)
+            if parent_fd is not None:
+                raise  # The caller must reopen the parent.
+            _ensure_parent(parent)
 
 
 def archive_artifacts(
@@ -161,23 +188,55 @@ def archive_artifacts(
         mtime = max(p.stat().st_mtime for p in existing)
         slug = datetime.fromtimestamp(mtime).strftime("%Y%m%d-%H%M%S")
 
-    archive_base.mkdir(parents=True, exist_ok=True)
-    subdir = _unique_dir(archive_base, slug)
+    while True:
+        _ensure_parent(archive_base)
+        with ExitStack() as stack:
+            # Pin the parent before mkdir. A replacement tree at the same
+            # path must never redirect our claim, moves, or rollback.
+            try:
+                parent_fd = os.open(archive_base, os.O_RDONLY | os.O_DIRECTORY)
+                stack.callback(os.close, parent_fd)
+                subdir = _unique_dir(archive_base, slug, parent_fd=parent_fd)
+            except FileNotFoundError:
+                continue
 
-    archived: list[tuple[Path, Path]] = []
-    for path in existing:
-        dest = subdir / path.name
-        try:
-            path.rename(dest)
-        except OSError:
-            if not archived:
-                # rmdir only removes an empty reservation. Keep the move error.
-                with suppress(OSError):
-                    subdir.rmdir()
-            raise
-        archived.append((path, dest))
+            # clear_state holds this same lock while removing the archive.
+            # Take it after mkdir so independent writers can race for a name.
+            if archive_base.parts[-2:] == (".pact", "archive"):
+                from pact.project import ProjectManager
 
-    return subdir, archived
+                project = ProjectManager(archive_base.parent.parent)
+                stack.enter_context(project._file_lock("state"))
+
+            # Cleanup may have recycled the name before we acquired the lock.
+            # Serialize validation and moves even for standalone archive roots.
+            try:
+                fcntl.flock(parent_fd, fcntl.LOCK_EX)
+                fd = os.open(
+                    subdir.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=parent_fd,
+                )
+                stack.callback(os.close, fd)
+                if os.listdir(fd) or not os.path.samestat(os.fstat(fd), subdir.lstat()):
+                    continue
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+
+            archived: list[tuple[Path, Path]] = []
+            for path in existing:
+                try:
+                    os.rename(path, path.name, dst_dir_fd=fd)
+                except OSError:
+                    if not archived:
+                        # Never remove a replacement or hide the move error.
+                        with suppress(OSError):
+                            current = os.lstat(subdir.name, dir_fd=parent_fd)
+                            if os.path.samestat(os.fstat(fd), current):
+                                os.rmdir(subdir.name, dir_fd=parent_fd)
+                    raise
+                archived.append((path, subdir / path.name))
+
+            return subdir, archived
 
 
 class _ArchivedSession(TypedDict):
@@ -192,6 +251,14 @@ def _entries(directory: Path) -> list[Path]:
         return list(directory.iterdir())
     except FileNotFoundError:
         return []
+
+
+def _is_file(entry: Path) -> bool:
+    try:
+        return entry.is_file()
+    except OSError:
+        # A symlink may point through a directory we cannot traverse.
+        return False
 
 
 def list_archived_sessions(archive_base: Path) -> list[_ArchivedSession]:
@@ -209,7 +276,7 @@ def list_archived_sessions(archive_base: Path) -> list[_ArchivedSession]:
             # Even a relative symlink that no longer resolves is an archived entry.
             if not entries:
                 continue
-            files = [f.name for f in entries if f.is_file()]
+            files = [f.name for f in entries if _is_file(f)]
             mtime = d.stat().st_mtime_ns
         except FileNotFoundError:
             continue
@@ -244,7 +311,7 @@ def load_archived_artifacts(archive_base: Path, slug: str | None = None) -> dict
 
     artifacts = {}
     for f in _entries(subdir):
-        if f.is_file():
+        if _is_file(f):
             try:
                 artifacts[f.name] = f.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):

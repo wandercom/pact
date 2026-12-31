@@ -25,6 +25,11 @@ def _snapshot(root):
     }
 
 
+def _mkdir_target(base, path, kwargs):
+    # Session mkdir may use a name relative to the open archive directory.
+    return base / path if kwargs.get("dir_fd") is not None else Path(path)
+
+
 def _race(tmp_path, monkeypatch, headings, expected, remove_parent=False, occupied=()):
     base = tmp_path / "archive"
     sources = [tmp_path / name for name in ("a", "b")]
@@ -40,7 +45,7 @@ def _race(tmp_path, monkeypatch, headings, expected, remove_parent=False, occupi
     results = {}
 
     def interleave(path, *args, **kwargs):
-        candidate = Path(path)
+        candidate = _mkdir_target(base, path, kwargs)
         if candidate.parent == base and candidate.name not in occupied and len(claims) < 2:
             claims.append(candidate.name)
             if len(claims) == 1:
@@ -379,3 +384,139 @@ def test_artifact_sequences(tmp_path, capsys, seed):
         _check_reads(project, sessions, capsys)
         if action == "read":
             assert _snapshot(root) == before
+
+
+def test_recycled_claim_keeps_both_writers(tmp_path, monkeypatch):
+    base = tmp_path / ".pact" / "archive"
+    other = tmp_path / "other"
+    other.mkdir()
+    (tmp_path / "task.md").write_text(SHARED)
+    body = "# Shared\nBody B\n"
+    (other / "task.md").write_text(body)
+    mkdir = os.mkdir
+    winner = []
+
+    def recycle(path, *args, **kwargs):
+        mkdir(path, *args, **kwargs)
+        if _mkdir_target(base, path, kwargs) == base / "shared":
+            monkeypatch.setattr(os, "mkdir", mkdir)
+            ProjectManager(tmp_path).clear_state()
+            winner.append(archive_artifacts(other, ["task.md"], base))
+
+    monkeypatch.setattr(os, "mkdir", recycle)
+    result = archive_artifacts(tmp_path, ["task.md"], base)
+    first = base / "shared"
+    second = base / "shared-2"
+    assert winner == [(first, [(other / "task.md", first / "task.md")])]
+    assert result == (second, [(tmp_path / "task.md", second / "task.md")])
+    assert (first / "task.md").read_text() == body
+    assert (second / "task.md").read_text() == SHARED
+
+
+def test_lost_claim_does_not_adopt_an_empty_replacement(tmp_path, monkeypatch):
+    base = tmp_path / "archive"
+    shared = base / "shared"
+    task = tmp_path / "task.md"
+    task.write_text(SHARED)
+    mkdir = os.mkdir
+
+    def recycle(path, *args, **kwargs):
+        mkdir(path, *args, **kwargs)
+        if _mkdir_target(base, path, kwargs) == shared:
+            monkeypatch.setattr(os, "mkdir", mkdir)
+            shared.rmdir()
+            base.rmdir()
+            shared.mkdir(parents=True)
+            task.unlink()
+
+    monkeypatch.setattr(os, "mkdir", recycle)
+    with pytest.raises(FileNotFoundError):
+        archive_artifacts(tmp_path, ["task.md"], base)
+    assert _snapshot(base) == {Path("shared"): None}
+
+
+def test_failed_move_preserves_replacement(tmp_path, monkeypatch):
+    base = tmp_path / "archive"
+    shared = base / "shared"
+    task = tmp_path / "task.md"
+    task.write_text(SHARED)
+
+    def replace_claim(source, dest, *args, **kwargs):
+        shared.rmdir()
+        shared.mkdir()
+        raise FileNotFoundError("lost source")
+
+    monkeypatch.setattr(os, "rename", replace_claim)
+    with pytest.raises(FileNotFoundError, match="lost source"):
+        archive_artifacts(tmp_path, ["task.md"], base)
+    assert _snapshot(base) == {Path("shared"): None}
+    assert task.read_text() == SHARED
+
+
+def test_parent_disappears_during_recovery(tmp_path, monkeypatch):
+    base = tmp_path / "archive"
+    (tmp_path / "task.md").write_text(SHARED)
+    mkdir = os.mkdir
+    events = []
+
+    def race(path, *args, **kwargs):
+        if _mkdir_target(base, path, kwargs) == base / "shared" and not events:
+            base.rmdir()
+            events.append("removed")
+        elif path == base and events == ["removed"]:
+            mkdir(base)
+            try:
+                mkdir(path, *args, **kwargs)
+            finally:
+                base.rmdir()
+                events.append("recycled")
+        return mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", race)
+    archive_artifacts(tmp_path, ["task.md"], base)
+    assert events == ["removed", "recycled"]
+    assert (base / "shared" / "task.md").read_text() == SHARED
+
+
+def test_parent_file_conflict(tmp_path):
+    base = tmp_path / "archive"
+    base.write_text("occupied")
+    (tmp_path / "task.md").write_text(SHARED)
+    with pytest.raises(FileExistsError):
+        archive_artifacts(tmp_path, ["task.md"], base)
+    assert base.read_text() == "occupied"
+
+
+def test_inaccessible_link_keeps_latest_session(reserved_archive, monkeypatch):
+    link = reserved_archive / "shared-2" / "task.md"
+    link.symlink_to("private/brief.md")
+    stat = os.stat
+
+    def deny_target(path, *args, **kwargs):
+        if path == link and kwargs.get("follow_symlinks", True):
+            raise PermissionError(path)
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", deny_target)
+    sessions = list_archived_sessions(reserved_archive)
+    assert [s["slug"] for s in sessions] == ["shared-2", "shared"]
+    assert sessions[0]["files"] == []
+    assert load_archived_artifacts(reserved_archive) == {}
+    assert load_archived_artifacts(reserved_archive, "shared-2") == {}
+    assert link.is_symlink()
+
+
+def test_manifest_uses_separate_audit_root(tmp_path):
+    root = tmp_path / "project"
+    audit = tmp_path / "audit"
+    root.mkdir()
+    (root / "task.md").write_bytes(b"project")
+    (audit / "contracts").mkdir(parents=True)
+    (audit / "contracts" / "task.md").write_bytes(b"audit")
+    (audit / ".hidden").write_bytes(b"hidden")
+    project = ProjectManager(root, audit_dir=audit)
+    before = _snapshot(tmp_path)
+    assert compute_artifact_manifest(project) == {
+        "contracts/task.md": hashlib.sha256(b"audit").hexdigest(),
+    }
+    assert _snapshot(tmp_path) == before
