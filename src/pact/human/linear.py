@@ -6,10 +6,15 @@ Updates issue status as components progress.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import sqlite3
+from collections import deque
+from contextlib import closing
 from pathlib import Path
+from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +37,7 @@ class LinearClient:
         team_id: str = "",
         parent_id: str = "",
         labels: list[str] | None = None,
+        issue_id: str = "",
     ) -> dict:
         """Create a Linear issue. Returns {id, identifier, url}."""
         if not self.configured:
@@ -63,6 +69,10 @@ class LinearClient:
                 "description": description,
             }
         }
+        # Linear IssueCreateInput.id is a client-supplied UUID. Keep it in
+        # the typed input so GraphQL rejects an unsupported field before execution.
+        if issue_id:
+            variables["input"]["id"] = issue_id
         if team_id:
             variables["input"]["teamId"] = team_id
         if parent_id:
@@ -79,12 +89,52 @@ class LinearClient:
             )
             data = resp.json()
 
-        result = data.get("data", {}).get("issueCreate", {}).get("issue", {})
+        payload = ((data or {}).get("data") or {}).get("issueCreate") or {}
+        result = payload.get("issue") or {}
+        if issue_id and (not result.get("id") or payload.get("success") is False):
+            errors = (data or {}).get("errors") or []
+            # An error resolving a nested field can follow a committed write.
+            refused = payload.get("success") is False or bool(errors)
+            for error in errors:
+                message = str(error).lower()
+                if len(error.get("path") or []) > 1 or any(
+                    term in message for term in ("duplicate", "already exists", "unique", "conflict")
+                ):
+                    refused = False
+            return {"id": "", "errors": errors, "refused": refused}
         return {
             "id": result.get("id", ""),
             "identifier": result.get("identifier", ""),
             "url": result.get("url", ""),
         }
+
+    async def lookup_issue(self, issue_id: str) -> dict | None:
+        """Only an explicit null issue without errors confirms absence."""
+        import httpx
+
+        query = """
+        query LookupIssue($id: String!) {
+            issue(id: $id) {
+                id
+                title
+                team { id }
+                parent { id }
+            }
+        }
+        """
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                self._base_url,
+                json={"query": query, "variables": {"id": issue_id}},
+                headers={
+                    "Authorization": self._api_key,
+                    "Content-Type": "application/json",
+                },
+            )
+            data = resp.json()
+        if data.get("errors"):
+            raise ValueError("Linear issue lookup failed")
+        return data["data"]["issue"]
 
     async def get_issue(self, issue_id: str) -> dict:
         """Get a Linear issue by ID. Returns {id, title, description, state, comments}."""
@@ -338,24 +388,132 @@ class LinearClient:
         """
 
         # Note: status must be a state ID in Linear's API
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(
-                self._base_url,
-                json={
-                    "query": mutation,
-                    "variables": {
-                        "id": issue_id,
-                        "input": {"stateId": status},
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    self._base_url,
+                    json={
+                        "query": mutation,
+                        "variables": {
+                            "id": issue_id,
+                            "input": {"stateId": status},
+                        },
                     },
-                },
-                headers={
-                    "Authorization": self._api_key,
-                    "Content-Type": "application/json",
-                },
-            )
-            data = resp.json()
+                    headers={
+                        "Authorization": self._api_key,
+                        "Content-Type": "application/json",
+                    },
+                )
+                data = resp.json()
+            return data["data"]["issueUpdate"]["success"] is True
+        except Exception:
+            logger.debug("Failed to update Linear issue %s", issue_id)
+            return False
 
-        return data.get("data", {}).get("issueUpdate", {}).get("success", False)
+
+def _issue_plan(tree_path: Path, team_id: str) -> tuple[Path, dict]:
+    """Resolve listing edges before following any recorded parent chains."""
+    tree = json.loads(tree_path.read_text())
+    nodes = tree["nodes"]
+    root = tree["root_id"]
+    listed_by = {}
+    for node_id, node in nodes.items():
+        for child in node.get("children", []):
+            listed_by.setdefault(child, node_id)
+
+    plan = {}
+    queue = deque([root])
+    while queue:
+        key = queue.popleft()
+        if key in plan:
+            continue
+        node = nodes.get(key)
+        if node is None:
+            plan[key] = None
+            continue
+        parent = None
+        if key != root:
+            parent = node.get("parent_id")
+            if parent is None or (parent == "" and "" not in nodes):
+                parent = listed_by.get(key)
+            if parent is None:
+                plan[key] = None
+                continue
+            queue.append(parent)
+        plan[key] = (parent, f"[CF] {node.get('name', key)}", node.get("description", ""))
+        queue.extend(node.get("children", []))
+
+    project = tree_path.resolve().parent
+    if project.name == "decomposition":
+        project = project.parent
+    if project.name == ".pact":
+        project = project.parent
+    task_path = project / "task.md"
+    task = task_path.read_text() if task_path.exists() else ""
+    # Only task and effective issue content participate, never progress or results.
+    content = json.dumps([team_id, task, plan], sort_keys=True)
+    digest = hashlib.sha256(content.encode()).hexdigest()
+    return project / ".pact" / "linear" / f"{digest}.sqlite3", plan
+
+
+def _confirmed(db: sqlite3.Connection) -> dict[str, str]:
+    return dict(db.execute("SELECT component, issue FROM issues WHERE issue IS NOT NULL"))
+
+
+def load_linear_issue_map(tree_path: Path, team_id: str) -> dict[str, str]:
+    path, _ = _issue_plan(tree_path, team_id)
+    if not path.exists():
+        return {}
+    with closing(sqlite3.connect(path)) as db:
+        return _confirmed(db)
+
+
+async def _attempt_issue(
+    client: LinearClient,
+    identity: str,
+    team_id: str,
+    title: str,
+    description: str,
+    parent_id: str,
+    pending: bool,
+    last: bool,
+) -> tuple[str, bool]:
+    """Return a confirmed ID and whether another create is safe."""
+    async def reconcile() -> tuple[str, bool]:
+        try:
+            issue = await client.lookup_issue(identity)
+            if issue is None:
+                return "", True
+            parent = issue["parent"]
+            if (
+                issue["id"] == identity
+                and issue["team"]["id"] == team_id
+                and issue["title"] == title
+                and (parent["id"] if parent is not None else "") == parent_id
+            ):
+                return identity, False
+        except Exception:
+            logger.debug("Could not reconcile Linear issue %s", identity)
+        return "", False
+
+    if pending:
+        found, absent = await reconcile()
+        if not absent:
+            return found, False
+
+    try:
+        result = await client.create_issue(
+            title=title, description=description, team_id=team_id,
+            parent_id=parent_id, issue_id=identity,
+        )
+        issue_id = result.get("id")
+        if isinstance(issue_id, str) and issue_id.strip():
+            return issue_id, False
+        if result.get("refused") and not last:
+            return "", True
+    except Exception:
+        logger.debug("Lost create reply for Linear issue %s", identity)
+    return await reconcile()
 
 
 async def sync_tree_to_linear(
@@ -363,35 +521,63 @@ async def sync_tree_to_linear(
     tree_path: Path,
     team_id: str,
 ) -> dict[str, str]:
-    """Create Linear issues mirroring the decomposition tree.
-
-    Returns:
-        Dict of component_id -> linear_issue_id.
-    """
+    """Reserve IDs before sending creates and checkpoint each confirmation."""
     if not client.configured:
         return {}
 
-    tree_data = json.loads(tree_path.read_text())
-    nodes = tree_data.get("nodes", {})
-    issue_map: dict[str, str] = {}
-
-    # Create issues in topological order (roots first)
-    root_id = tree_data.get("root_id", "")
-
-    async def create_subtree(node_id: str, parent_issue_id: str = "") -> None:
-        node = nodes.get(node_id, {})
-        result = await client.create_issue(
-            title=f"[CF] {node.get('name', node_id)}",
-            description=node.get("description", ""),
-            team_id=team_id,
-            parent_id=parent_issue_id,
+    path, plan = _issue_plan(tree_path, team_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS issues ("
+            "component TEXT PRIMARY KEY, identity TEXT NOT NULL, issue TEXT)"
         )
-        issue_map[node_id] = result["id"]
+        confirmed = _confirmed(db)
+        ready = deque()
+        retries = deque()
+        waiting: dict[str, list[str]] = {}
+        for key, spec in plan.items():
+            if spec is None or key in confirmed:
+                continue
+            parent = spec[0]
+            if parent is None or parent in confirmed:
+                ready.append(key)
+            else:
+                waiting.setdefault(parent, []).append(key)
 
-        for child_id in node.get("children", []):
-            await create_subtree(child_id, result["id"])
+        while ready or retries:
+            retry = not ready
+            key = retries.popleft() if retry else ready.popleft()
+            parent, title, description = plan[key]
+            parent_id = confirmed[parent] if parent is not None else ""
+            # Serialize only reservation, never the network round trip.
+            with db:
+                inserted = db.execute(
+                    "INSERT OR IGNORE INTO issues(component, identity) VALUES (?, ?)",
+                    (key, str(uuid4())),
+                ).rowcount
+                identity, issue_id = db.execute(
+                    "SELECT identity, issue FROM issues WHERE component = ?", (key,),
+                ).fetchone()
+            if issue_id is None:
+                issue_id, safe = await _attempt_issue(
+                    client, identity, team_id, title, description, parent_id,
+                    pending=not inserted and not retry, last=retry,
+                )
+                if not issue_id and safe and not retry:
+                    retries.append(key)
+                    continue
+                if not issue_id:
+                    continue
+                with db:
+                    db.execute(
+                        "UPDATE issues SET issue = ? WHERE component = ?",
+                        (issue_id, key),
+                    )
+            confirmed[key] = issue_id
+            ready.extend(waiting.pop(key, []))
 
-    if root_id:
-        await create_subtree(root_id)
-
-    return issue_map
+        confirmed = _confirmed(db)
+        for key in plan.keys() - confirmed.keys():
+            logger.warning("Unresolved Linear issue for component %r", key)
+        return confirmed

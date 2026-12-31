@@ -88,6 +88,26 @@ class EventBus:
         # Issue map for Linear: component_id -> linear_issue_id
         self._linear_issue_map: dict[str, str] = {}
 
+    def _linear_tree_path(self) -> Path:
+        from pact.project import ProjectManager
+
+        path = ProjectManager(self._project_dir).tree_path
+        if path.exists():
+            return path
+        return self._project_dir / ".pact" / "decomposition" / "tree.json"
+
+    def _linear_issue_id(self, component_id: str) -> str:
+        from pact.human.linear import load_linear_issue_map
+
+        if not self.linear.configured:
+            return ""
+        if self._linear_team_id:
+            path = self._linear_tree_path()
+            self._linear_issue_map = (
+                load_linear_issue_map(path, self._linear_team_id) if path.exists() else {}
+            )
+        return self._linear_issue_map.get(component_id, "")
+
     async def emit(self, event: PactEvent) -> None:
         """Dispatch to all configured integrations. Never raises."""
         handlers = {
@@ -132,7 +152,7 @@ class EventBus:
         # Linear: sync tree after decomposition
         if self.linear.configured and event.detail == "decompose" and self._linear_team_id:
             from pact.human.linear import sync_tree_to_linear
-            tree_path = self._project_dir / ".pact" / "decomposition" / "tree.json"
+            tree_path = self._linear_tree_path()
             if tree_path.exists():
                 self._linear_issue_map = await sync_tree_to_linear(
                     self.linear, tree_path, self._linear_team_id,
@@ -156,8 +176,8 @@ class EventBus:
             )
 
         # Linear: update issue to Done + post structured comment
-        if self.linear.configured and event.component_id in self._linear_issue_map:
-            issue_id = self._linear_issue_map[event.component_id]
+        issue_id = self._linear_issue_id(event.component_id)
+        if issue_id:
             await self.linear.update_issue_status(issue_id, "Done")
 
             # Post structured comment with test results
@@ -185,8 +205,8 @@ class EventBus:
             )
 
         # Linear: add failure comment + keep in progress
-        if self.linear.configured and event.component_id in self._linear_issue_map:
-            issue_id = self._linear_issue_map[event.component_id]
+        issue_id = self._linear_issue_id(event.component_id)
+        if issue_id:
             await self.linear.update_issue_status(issue_id, "In Progress")
 
             # Post failure details
