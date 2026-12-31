@@ -7,7 +7,9 @@ import stat
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from io import TextIOWrapper
 from pathlib import Path
+from tokenize import detect_encoding
 from typing import Literal
 
 import yaml
@@ -20,7 +22,7 @@ _VISIBLE_NAMES = _VISIBLE_TEST_FILES + ("interface.json",)
 _Version = tuple[FileFingerprint, int]
 _Reason = Literal[
     "missing_plan", "empty_plan", "invalid_component_id", "missing", "not_file",
-    "blank", "unreadable", "symlink", "unverified_link", "changed",
+    "blank", "unreadable", "symlink", "unverified_link", "aliased_directory", "changed",
 ]
 
 
@@ -28,7 +30,7 @@ _Reason = Literal[
 class PlannedEvidenceFinding:
     """A coverage problem without file contents or exception text."""
     component_id: str | None
-    kind: Literal["plan", "contracts", "contract_tests", "goodhart_tests"]
+    kind: Literal["plan", "config", "contracts", "contract_tests", "goodhart_tests"]
     reason: _Reason
 
 
@@ -40,6 +42,10 @@ class _Problem(Exception):
         self.reason = reason
 
 
+def _identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
+
+
 def _version(info: os.stat_result) -> _Version:
     # A link added during the check invalidates an earlier visible-only count.
     return _fingerprint(info), info.st_nlink
@@ -47,7 +53,7 @@ def _version(info: os.stat_result) -> _Version:
 
 @contextmanager
 def _open_checked(
-    name: str | Path, parent: int | None = None, *, directory: bool = False,
+    name: str, parent: int | None, *, kind: Literal["file", "directory", "ancestor"] = "file",
 ) -> Iterator[int]:
     """Pin an entry without following links and check its identity across the read."""
     info = None
@@ -55,22 +61,24 @@ def _open_checked(
         info = os.lstat(name, dir_fd=parent)
         if stat.S_ISLNK(info.st_mode):
             raise _Problem("symlink")
-        expected_type = stat.S_ISDIR if directory else stat.S_ISREG
+        expected_type = stat.S_ISREG if kind == "file" else stat.S_ISDIR
         if not expected_type(info.st_mode):
             raise _Problem("not_file")
 
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-        if directory:
+        if kind != "file":
             flags |= os.O_DIRECTORY
         fd = os.open(name, flags, dir_fd=parent)
         try:
-            expected = _version(info)
-            if _version(os.fstat(fd)) != expected:
+            # Unrelated changes in a shared ancestor such as /tmp are harmless.
+            stamp = _identity if kind == "ancestor" else _version
+            expected = stamp(info)
+            if stamp(os.fstat(fd)) != expected:
                 raise _Problem("changed")
             yield fd
             if (
-                _version(os.fstat(fd)) != expected
-                or _version(os.lstat(name, dir_fd=parent)) != expected
+                stamp(os.fstat(fd)) != expected
+                or stamp(os.lstat(name, dir_fd=parent)) != expected
             ):
                 raise _Problem("changed")
         finally:
@@ -82,31 +90,66 @@ def _open_checked(
 
 
 @contextmanager
-def _directory(root: int, *parts: str) -> Iterator[int]:
+def _open_root(path: Path) -> Iterator[int]:
     # O_NOFOLLOW protects only the last segment of each open.
     with ExitStack() as stack:
-        fd = root
-        for name in parts:
-            fd = stack.enter_context(_open_checked(name, fd, directory=True))
-        yield fd
+        parent = None
+        for name in path.parts[:-1]:
+            parent = stack.enter_context(_open_checked(name, parent, kind="ancestor"))
+        with _open_checked(path.parts[-1], parent, kind="directory") as root:
+            yield root
 
 
-def _test_extension(project: ProjectManager, root: int) -> str:
-    # ProjectManager.language reads pact.yaml in the code project. In a
-    # single-repo project, use the already open audit root for that read too.
-    config = project.config_path
-    local = project.project_dir == project.audit_root
-    try:
-        with _open_checked(config.name if local else config, root if local else None) as fd:
+class _EvidenceDirectories:
+    """Remember every directory entry across components and the verification pass."""
+
+    def __init__(self) -> None:
+        self.versions: dict[tuple[int, int, str], _Version] = {}
+        self.owners: dict[tuple[int, int], str] = {}
+
+    @contextmanager
+    def open(self, root: int, *parts: str, cid: str | None = None) -> Iterator[int]:
+        with ExitStack() as stack:
+            fd = root
+            info = os.fstat(fd)
+            for name in parts:
+                key = (info.st_dev, info.st_ino, name)
+                fd = stack.enter_context(_open_checked(name, fd, kind="directory"))
+                info = os.fstat(fd)
+                current = _version(info)
+                if self.versions.setdefault(key, current) != current:
+                    raise _Problem("changed")
+            # Check the actual directory, including aliases on case-folding volumes.
+            if cid is not None and self.owners.setdefault(_identity(info), cid) != cid:
+                raise _Problem("aliased_directory")
+            yield fd
+
+
+@contextmanager
+def _test_extension(project: ProjectManager, root: int) -> Iterator[str]:
+    """Keep the code project's language selection stable through both passes."""
+    with ExitStack() as stack:
+        try:
+            parent = root
+            if project.project_dir != project.audit_root:
+                parent = stack.enter_context(_open_root(project.project_dir))
+            fd = stack.enter_context(_open_checked(project.config_path.name, parent))
+        except _Problem as exc:
+            if exc.reason != "missing":
+                raise
+            yield ".py"
+            return
+
+        try:
             with open(fd, encoding="utf-8", closefd=False) as stream:
-                raw = yaml.safe_load(stream) or {}
-    except _Problem as exc:
-        if exc.reason != "missing":
-            raise
-        return ".py"
-    if not isinstance(raw, dict):
-        raise _Problem("unreadable")
-    return ".test.ts" if raw.get("language") == "typescript" else ".py"
+                raw = yaml.safe_load(stream)
+        except (ValueError, yaml.YAMLError, RecursionError) as exc:
+            raise _Problem("unreadable") from exc
+        if raw is None:
+            raw = {}
+        if not isinstance(raw, dict) or not isinstance(raw.get("language", "python"), str):
+            raise _Problem("unreadable")
+        yield ".test.ts" if raw.get("language") == "typescript" else ".py"
 
 
 def _visible_links(root: int) -> set[_Version]:
@@ -131,7 +174,7 @@ def _visible_links(root: int) -> set[_Version]:
 
 def _check_components(
     root: int, tree: DecompositionTree, extension: str,
-    check_file: Callable[[str, int, str], None],
+    directories: _EvidenceDirectories, check_file: Callable[[str, int, str], None],
 ) -> list[PlannedEvidenceFinding]:
     findings = []
     for cid in tree.nodes:
@@ -144,7 +187,7 @@ def _check_components(
             continue
 
         try:
-            with _directory(root, "contracts", *path.parts) as contracts:
+            with directories.open(root, "contracts", *path.parts, cid=cid) as contracts:
                 check_file(cid, contracts, "interface.json")
         except _Problem as exc:
             findings.append(PlannedEvidenceFinding(cid, "contracts", exc.reason))
@@ -153,13 +196,13 @@ def _check_components(
         hidden: _Reason | None = None
         try:
             # Both suites must belong to this same open component directory.
-            with _directory(root, "tests", *path.parts) as tests:
+            with directories.open(root, "tests", *path.parts, cid=cid) as tests:
                 try:
                     check_file(cid, tests, f"contract_test{extension}")
                 except _Problem as exc:
                     visible = exc.reason
                 try:
-                    with _directory(tests, "goodhart") as goodhart:
+                    with directories.open(tests, "goodhart") as goodhart:
                         check_file(cid, goodhart, f"goodhart_test{extension}")
                 except _Problem as exc:
                     hidden = exc.reason
@@ -172,10 +215,29 @@ def _check_components(
     return findings
 
 
+def _check_text(fd: int, name: str) -> None:
+    """Decode the entire pinned file, including Python's optional coding declaration."""
+    try:
+        with open(fd, "rb", closefd=False) as source:
+            encoding = "utf-8"
+            if name.endswith(".py"):
+                encoding, _ = detect_encoding(source.readline)
+                source.seek(0)
+            blank = True
+            with TextIOWrapper(source, encoding=encoding) as stream:
+                while chunk := stream.read(64 * 1024):
+                    if not chunk.isspace():
+                        blank = False
+    except (SyntaxError, LookupError, UnicodeError) as exc:
+        raise _Problem("unreadable") from exc
+    if blank:
+        raise _Problem("blank")
+
+
 def _check_sources(
     project: ProjectManager, root: int, tree: DecompositionTree,
 ) -> list[PlannedEvidenceFinding]:
-    extension = _test_extension(project, root)
+    directories = _EvidenceDirectories()
     links: set[_Version] | None = None
     observed: dict[tuple[str, str], _Version] = {}
 
@@ -188,13 +250,7 @@ def _check_sources(
                     links = _visible_links(root)
                 if _version(info) not in links:
                     raise _Problem("unverified_link")
-            blank = True
-            with open(fd, encoding="utf-8", closefd=False) as stream:
-                while chunk := stream.read(64 * 1024):
-                    if not chunk.isspace():
-                        blank = False
-            if blank:
-                raise _Problem("blank")
+            _check_text(fd, name)
             observed[cid, name] = _version(info)
 
     # An earlier file can be edited in place during a later read without
@@ -208,24 +264,28 @@ def _check_sources(
         if _version(current) != observed[cid, name]:
             raise _Problem("changed")
 
-    findings = _check_components(root, tree, extension, read)
-    if findings:
-        return findings
-    if _test_extension(project, root) != extension:
-        raise _Problem("changed")
-    return _check_components(root, tree, extension, verify)
+    try:
+        with _test_extension(project, root) as extension:
+            for check_file in (read, verify):
+                findings = _check_components(root, tree, extension, directories, check_file)
+                if findings:
+                    return findings
+    except _Problem as exc:
+        return [PlannedEvidenceFinding(None, "config", exc.reason)]
+    return []
 
 
 def check_planned_evidence(project: ProjectManager) -> list[PlannedEvidenceFinding]:
     """Check contracts and both test sources for every tree key in plan order.
 
-    Plan-wide findings have no component ID. A clean list establishes file
-    coverage only. This check never executes tests or returns their contents.
+    Project-wide plan and config findings have no component ID. A clean list
+    establishes file coverage only. The checker never runs tests or returns
+    their contents.
     """
     try:
         with (
-            _open_checked(project.audit_root, directory=True) as root,
-            _directory(root, "decomposition") as decomposition,
+            _open_root(project.audit_root) as root,
+            _open_checked("decomposition", root, kind="directory") as decomposition,
             _open_checked("tree.json", decomposition) as plan,
         ):
             with open(plan, encoding="utf-8", closefd=False) as stream:
@@ -235,6 +295,6 @@ def check_planned_evidence(project: ProjectManager) -> list[PlannedEvidenceFindi
             return _check_sources(project, root, tree)
     except _Problem as exc:
         reason: _Reason = "missing_plan" if exc.reason == "missing" else exc.reason
-    except (ValueError, yaml.YAMLError, RecursionError):
+    except (ValueError, RecursionError):
         reason = "unreadable"
     return [PlannedEvidenceFinding(None, "plan", reason)]

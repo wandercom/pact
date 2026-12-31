@@ -458,3 +458,165 @@ def test_sources_without_metadata_are_neither_run_nor_disclosed(tmp_project, cap
     assert _snapshot(tmp_project.project_dir) == before
     captured = capsys.readouterr()
     assert "private_plum_sample" not in captured.out + captured.err + caplog.text
+
+
+@pytest.mark.parametrize("target", ["audit", "code"])
+def test_replaced_ancestor_cannot_redirect_reads(tmp_path, monkeypatch, target):
+    code = tmp_path / "code" / "project"
+    code.mkdir(parents=True)
+    project = ProjectManager(code, audit_dir=tmp_path / "audit" / "records")
+    project.config_path.write_text("language: python\n")
+    _plan(project, "reed")
+    _complete(project, "reed")
+
+    # ProjectManager resolves its paths at construction. Replace an ancestor
+    # afterwards, leaving the final directory and every file a regular entry.
+    ancestor = tmp_path / target
+    moved = ancestor.rename(tmp_path / "outside")
+    ancestor.symlink_to(moved, target_is_directory=True)
+    forbidden = "tree.json" if target == "audit" else "pact.yaml"
+
+    @contextmanager
+    def check_access(name, opening):
+        if opening:
+            assert name != forbidden
+        yield
+
+    before = _snapshot(tmp_path)
+    with monkeypatch.context() as patch:
+        _intercept(patch, check_access)
+        findings = _check(project)
+    assert any(_reason(item, r"symlink|symbolic link") for item in findings), findings
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("section,trigger", [("contracts", "tests"), ("tests", "contracts")])
+@pytest.mark.parametrize("nested", [False, True])
+def test_components_cannot_take_turns_supplying_evidence(
+    project, tmp_path, monkeypatch, section, trigger, nested,
+):
+    # With nested IDs even the top-level directory stays unchanged. Only
+    # checking the same component again can reveal the intervening move.
+    east, west = ("east/leaf", "west/leaf") if nested else ("east", "west")
+    _plan(project, east, west)
+    parent = project.audit_root / section
+    parked = tmp_path / "parked"
+    for cid in (east, west):
+        _complete(project, cid)
+        (parked / cid).parent.mkdir(parents=True, exist_ok=True)
+    current, waiting = (east, west) if section == "contracts" else (west, east)
+    (parent / waiting).rename(parked / waiting)
+    generation = 0
+
+    @contextmanager
+    def rotate(name, opening):
+        nonlocal current, waiting, generation
+        if opening and name == trigger:
+            # Swap between visits to the other section, including on recheck.
+            # File identities stay fixed, but the two components never coexist.
+            (parent / current).rename(parked / current)
+            (parked / waiting).rename(parent / waiting)
+            # Distinct timestamps even on filesystems with coarse clocks.
+            generation += 1
+            os.utime((parent / waiting).parent, (generation, generation))
+            current, waiting = waiting, current
+        yield
+
+    with monkeypatch.context() as patch:
+        _intercept(patch, rotate)
+        findings = _check(project)
+    assert any(_reason(item, CHANGED) or _reason(item, MISSING) for item in findings), findings
+
+
+@pytest.mark.parametrize("cid,alias", [("reed", "./reed"), ("bin/reed", "bin//reed/")])
+def test_distinct_plan_keys_cannot_share_one_directory(project, cid, alias):
+    _plan(project, cid, alias)
+    _complete(project, cid)
+    assert project.test_code_path(cid).samefile(project.test_code_path(alias))
+
+    findings = _check(project)
+    assert any(
+        alias in item and _reason(item, r"alias|duplicate|shared|invalid component")
+        for item in findings
+    ), findings
+    _plan(project, alias)
+    assert _check(project) == []
+
+
+def test_case_variants_follow_the_filesystem_directory_identity(project):
+    _plan(project, "reed", "Reed")
+    for cid in ("reed", "Reed"):
+        _complete(project, cid)
+    lower = project.test_code_path("reed").parent
+    upper = project.test_code_path("Reed").parent
+
+    findings = _check(project)
+    if lower.samefile(upper):
+        assert any(
+            _identifies(item, "Reed", "contract_tests") and _reason(item, r"alias")
+            for item in findings
+        ), findings
+    else:
+        assert findings == []
+
+
+def test_separate_component_directories_can_share_visible_source(project):
+    _plan(project, "east", "west")
+    for cid in ("east", "west"):
+        _complete(project, cid)
+    west = project.test_code_path("west")
+    west.unlink()
+    west.hardlink_to(project.test_code_path("east"))
+
+    assert _check(project) == []
+
+
+@pytest.mark.parametrize("kind", KINDS[1:])
+def test_python_source_encoding_from_second_line(spindle, kind):
+    source = _evidence(spindle, kind)
+    source.write_bytes(
+        b"#!/usr/bin/python3\n# -*- coding: latin-1 -*-\n"
+        b"def test_sample(): assert 'caf\xe9'\n"
+    )
+    assert _check(spindle) == []
+
+
+@pytest.mark.parametrize("kind", KINDS[1:])
+def test_unknown_python_source_encoding_is_unreadable(spindle, kind):
+    _evidence(spindle, kind).write_bytes(b"# coding: private-unknown\npass\n")
+    findings = _check(spindle)
+    _expect(findings, ("spindle", kind, UNREADABLE))
+    assert "private-unknown" not in str(findings)
+
+
+@pytest.mark.parametrize("config", ["language: [\n", "- python\n", "[]\n", "language: [python]\n"])
+def test_bad_project_config_does_not_blame_the_plan(project, config):
+    _plan(project, "reed")
+    _complete(project, "reed")
+    project.config_path.write_text(config)
+
+    finding, = _check(project)
+    assert _reason(finding, r"\bconfig\b")
+    assert _reason(finding, UNREADABLE)
+    assert not _reason(finding, PLAN)
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_split_project_reports_language_change_during_check(project, monkeypatch, restore):
+    _plan(project, "reed")
+    _complete(project, "reed")
+    project.config_path.write_text("language: python\n")
+
+    @contextmanager
+    def switch_language(name, opening):
+        if opening and name == "contract_test.py":
+            project.config_path.write_text("language: typescript\n")
+        if restore and opening and name == "goodhart_test.py":
+            project.config_path.write_text("language: python")
+        yield
+
+    with monkeypatch.context() as patch:
+        _intercept(patch, switch_language)
+        finding, = _check(project)
+    assert _reason(finding, r"\bconfig\b")
+    assert _reason(finding, CHANGED)
