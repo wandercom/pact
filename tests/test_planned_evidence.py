@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
-from pact.planned_evidence import PlannedEvidenceGap
+from pact.planned_evidence import PlannedEvidenceGap, check_planned_evidence
 from pact.project import ProjectManager
 from pact.schemas import DecompositionTree
 from pact.sync import sync_visible_tests
@@ -58,8 +58,18 @@ def _gaps(project: ProjectManager) -> list[tuple[str, str, str]]:
         kinds = {"contracts", "contract_tests", "goodhart_tests"} & {record.kind}
         reasons = {"missing", "not_file", "blank", "unreadable"} & {record.reason}
         assert len(components) == len(kinds) == len(reasons) == 1, record
+        cid = components.pop()
+        assert cid is not None
+        expected = {
+            "contracts": project.audit_root / "contracts" / cid / "interface.json",
+            "contract_tests": project.test_code_path(cid),
+            "goodhart_tests": project.goodhart_test_code_path(cid),
+        }[record.kind]
+        if record.kind != "contracts" and project.language == "rust":
+            expected = expected.with_suffix(".rs")
+        assert record.path == expected
         reason = "non-file" if record.reason == "not_file" else record.reason
-        gaps.append((components.pop(), record.kind, reason))
+        gaps.append((cid, record.kind, reason))
     return sorted(gaps)
 
 
@@ -108,6 +118,149 @@ def test_visible_suite_metadata_cannot_replace_executable(tmp_project: ProjectMa
     assert _gaps(tmp_project) == [("reed", "contract_tests", "missing")]
 
 
+@pytest.mark.parametrize("linked", [False, True], ids=["regular", "internal-link"])
+def test_config_preserves_missing_visible_test(tmp_project: ProjectManager, linked: bool):
+    _complete(tmp_project, "reed")
+    config = tmp_project.config_path
+    config.write_text("language: python\n")
+    if linked:
+        settings = config.rename(config.with_name("settings.yaml"))
+        config.symlink_to(settings.name)
+    visible = tmp_project.audit_root / "tests/reed/contract_test.py"
+    visible.unlink()
+    assert tmp_project.load_test_suite("reed") is not None
+
+    assert _report(tmp_project) == [
+        PlannedEvidenceGap("reed", "contract_tests", "missing", visible),
+    ]
+    tmp_project.save_test_suite(_make_suite("reed"))
+    assert _report(tmp_project) == []
+
+
+@pytest.mark.parametrize(("contents", "extension"), [
+    (None, ".py"),
+    ("", ".py"),
+    ("null\n", ".py"),
+    ("language: javascript\n", ".py"),
+    ("language: python\nlanguage: typescript\n", ".test.ts"),
+    ("language: rust\n", ".rs"),
+])
+def test_linked_config_selects_audit_tests(tmp_path: Path, contents: str | None, extension: str):
+    project = _project(tmp_path)
+    project.save_tree(_make_tree([("reed", "", [])]))
+    project.save_contract(_make_contract("reed"))
+    settings = project.project_dir / "settings.yaml"
+    if contents is not None:
+        settings.write_text(contents)
+    (project.project_dir / "current.yaml").symlink_to(settings)
+    project.config_path.symlink_to("tests/../current.yaml")
+
+    tests = project.audit_root / "tests/reed"
+    visible = tests / f"contract_test{extension}"
+    hidden = tests / "goodhart" / f"goodhart_test{extension}"
+    assert _report(project) == [
+        PlannedEvidenceGap("reed", "contract_tests", "missing", visible),
+        PlannedEvidenceGap("reed", "goodhart_tests", "missing", hidden),
+    ]
+
+
+@pytest.mark.parametrize("target", ["outside", "outside-and-back", "directory", "loop", "too-deep"])
+def test_invalid_config_link_is_not_opened(tmp_project: ProjectManager, target: str):
+    _complete(tmp_project, "reed")
+    config = tmp_project.config_path
+    settings = config.rename(config.with_name("settings.yaml"))
+    outside = tmp_project.project_dir.parent / "other.yaml"
+    if target == "outside":
+        outside.write_text("language: python\n")
+        config.symlink_to(outside)
+    elif target == "outside-and-back":
+        outside.symlink_to(settings)
+        config.symlink_to(outside)
+    elif target == "directory":
+        config.symlink_to("tests")
+    elif target == "too-deep":
+        for index in range(65):
+            link = config.with_name(f"link-{index}")
+            link.symlink_to(settings.name)
+            settings = link
+        config.symlink_to(settings.name)
+    else:
+        config.symlink_to(config.name)
+
+    with patch.object(tmp_project, "load_config") as load:
+        assert _report(tmp_project) == [
+            PlannedEvidenceGap(None, "project_config", "not_file", config),
+        ]
+    load.assert_not_called()
+
+
+def test_split_audit_rejects_redirected_project_root(tmp_path: Path):
+    project = _project(tmp_path)
+    _complete(project, "reed")
+    project.config_path.write_text("language: python\n")
+    moved = project.project_dir.rename(tmp_path / "moved")
+    project.project_dir.symlink_to(moved, target_is_directory=True)
+
+    with patch.object(project, "load_config") as load:
+        assert _report(project) == [
+            PlannedEvidenceGap(None, "project_config", "not_file", project.config_path),
+        ]
+    load.assert_not_called()
+
+
+def test_retargeted_config_invalidates_old_test_paths(tmp_project: ProjectManager):
+    _complete(tmp_project, "reed")
+    config = tmp_project.config_path
+    settings = config.rename(config.with_name("settings.yaml"))
+    config.symlink_to(settings.name)
+    other = config.with_name("other.yaml")
+    other.write_text("language: typescript\n")
+    load = tmp_project.load_config
+
+    def retarget_after_read():
+        result = load()
+        config.unlink()
+        config.symlink_to(other.name)
+        return result
+
+    with patch.object(tmp_project, "load_config", side_effect=retarget_after_read):
+        assert check_planned_evidence(tmp_project) == [
+            PlannedEvidenceGap(None, "project_config", "unreadable", config),
+        ]
+    assert _gaps(tmp_project) == [
+        ("reed", "contract_tests", "missing"),
+        ("reed", "goodhart_tests", "missing"),
+    ]
+
+
+@pytest.mark.parametrize("change", ["remove-plan", "replace-plan", "change-language"])
+def test_inputs_changed_during_evidence_lookup(tmp_project: ProjectManager, change: str):
+    _complete(tmp_project, "reed")
+    visible = tmp_project.test_code_path("reed")
+    plan = tmp_project.tree_path
+    config = tmp_project.config_path
+    lstat = Path.lstat
+
+    def change_during_lookup(path: Path):
+        if path == visible:
+            if change == "remove-plan":
+                plan.unlink()
+            elif change == "replace-plan":
+                tmp_project.save_tree(_make_tree([("wheel", "", [])]))
+            else:
+                config.write_text("language: typescript\n")
+        return lstat(path)
+
+    with patch.object(Path, "lstat", change_during_lookup):
+        gaps = check_planned_evidence(tmp_project)
+
+    if change == "change-language":
+        assert gaps == [PlannedEvidenceGap(None, "project_config", "unreadable", config)]
+    else:
+        reason = "missing" if change == "remove-plan" else "unreadable"
+        assert gaps == [PlannedEvidenceGap(None, "plan", reason, plan)]
+
+
 def test_blank_goodhart_test_with_complete_sibling(tmp_project: ProjectManager):
     _complete(tmp_project, "cart", "wheel", "axle")
     tmp_project.goodhart_test_code_path("wheel").write_text(" \t\n  \n")
@@ -128,6 +281,26 @@ def test_complementary_suites_leave_two_distinct_gaps(tmp_project: ProjectManage
     ]
 
 
+def test_one_executable_moved_between_checks_cannot_cover_both_kinds(tmp_project: ProjectManager):
+    _complete(tmp_project, "reed")
+    visible = tmp_project.test_code_path("reed")
+    hidden = tmp_project.goodhart_test_code_path("reed")
+    hidden.unlink()
+    lstat = Path.lstat
+
+    def move_before_hidden_lookup(path: Path):
+        if path == hidden and visible.exists():
+            visible.rename(hidden)
+        return lstat(path)
+
+    with patch.object(Path, "lstat", move_before_hidden_lookup):
+        gaps = check_planned_evidence(tmp_project)
+
+    assert hidden.is_file()
+    assert gaps == [PlannedEvidenceGap("reed", "contract_tests", "missing", visible)]
+    assert _report(tmp_project) == gaps
+
+
 def test_synced_copy_cannot_replace_missing_audit_test(tmp_path: Path):
     project = _project(tmp_path)
     _complete(project, "spool")
@@ -145,6 +318,8 @@ def test_complete_audit_evidence_before_sync(tmp_path: Path):
     assert not project.dev_test_code_path("spool").exists()
 
     assert _gaps(project) == []
+    project.goodhart_test_code_path("spool").unlink()
+    assert _gaps(project) == [("spool", "goodhart_tests", "missing")]
 
 
 @pytest.fixture(params=["fresh", "leftover-artifacts"])
@@ -201,6 +376,14 @@ def test_directory_in_place_of_artifact(tmp_project: ProjectManager, artifact):
     assert _gaps(tmp_project) == [("pin", kind, "non-file")]
 
 
+def test_link_in_place_of_artifact(tmp_project: ProjectManager, artifact):
+    kind, path = artifact
+    target = path.rename(path.with_name("other"))
+    path.symlink_to(target.name)
+
+    assert _gaps(tmp_project) == [("pin", kind, "non-file")]
+
+
 @pytest.mark.parametrize("content", ["", " \n\t"], ids=["empty", "whitespace"])
 def test_blank_artifact(tmp_project: ProjectManager, artifact, content):
     kind, path = artifact
@@ -216,10 +399,22 @@ def test_unreadable_artifact_is_not_dropped(tmp_project: ProjectManager, artifac
     assert _gaps(tmp_project) == [("pin", kind, "unreadable")]
 
 
+def test_unreadable_tail_after_nonblank_chunk(tmp_project: ProjectManager, artifact):
+    kind, path = artifact
+    prefix = b"x" * 65536
+    path.write_bytes(prefix + b" \n")
+    assert _report(tmp_project) == []
+
+    path.write_bytes(prefix + b"\xff")
+    assert _report(tmp_project) == [PlannedEvidenceGap("pin", kind, "unreadable", path)]
+
+
 def test_complete_plan_has_no_evidence_gaps(tmp_project: ProjectManager):
     _complete(tmp_project, "cart", "wheel", "axle")
 
     assert _gaps(tmp_project) == []
+    (tmp_project.audit_root / "contracts/axle/interface.json").unlink()
+    assert _gaps(tmp_project) == [("axle", "contracts", "missing")]
 
 
 def test_configured_executables_need_no_suite_metadata(tmp_project: ProjectManager):
@@ -231,6 +426,8 @@ def test_configured_executables_need_no_suite_metadata(tmp_project: ProjectManag
         path.write_text(TYPESCRIPT)
 
     assert _gaps(tmp_project) == []
+    tmp_project.test_code_path("lathe").unlink()
+    assert _gaps(tmp_project) == [("lathe", "contract_tests", "missing")]
 
 
 def test_rust_uses_both_executables_selected_in_the_audit_tree(tmp_path: Path):

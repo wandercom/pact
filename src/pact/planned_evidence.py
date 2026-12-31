@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,7 +11,8 @@ from typing import Literal
 
 import yaml
 
-from pact.project import ProjectManager, _fingerprint, open_implementation_file
+from pact.production_templates import _resolve_source_link
+from pact.project import FileFingerprint, ProjectManager, _fingerprint, open_implementation_file
 from pact.schemas import DecompositionTree
 
 
@@ -35,19 +38,44 @@ class PlannedEvidenceGap:
     path: Path
 
 
-def _file_problem(path: Path) -> GapReason | None:
+def _file_state(path: Path, *, config: bool = False) -> FileFingerprint | GapReason:
     try:
-        # A link in the audit tree must not substitute another component's files.
         if path.parent.resolve() != path.parent:
             return "not_file"
-        info = path.lstat()
+        if config and path.is_symlink():
+            # Only pact.yaml may link to a file. Check every hop as production
+            # does, then stat the original path so an unopenable chain fails.
+            target = _resolve_source_link(hashlib.sha256(), path.parent, path, set())
+            if target is None or (target.exists() and not target.is_file()):
+                return "not_file"
+            info = path.stat()
+        else:
+            info = path.lstat()
         if not stat.S_ISREG(info.st_mode):
             return "not_file"
-        with open_implementation_file(path, _fingerprint(info), "r") as source:
+        return _fingerprint(info)
+    except FileNotFoundError:
+        return "missing"
+    except NotADirectoryError:
+        return "missing" if config else "not_file"
+    except RuntimeError:  # Symlink loop.
+        return "not_file" if config else "unreadable"
+    except OSError as exc:
+        return "not_file" if exc.errno == errno.ELOOP else "unreadable"
+    except ValueError:
+        return "unreadable"
+
+
+def _file_problem(path: Path, state: FileFingerprint | GapReason) -> GapReason | None:
+    if isinstance(state, str):
+        return state
+    try:
+        with open_implementation_file(path, state, "r") as source:
+            blank = True
             while chunk := source.read(64 * 1024):
-                if not chunk.isspace():
-                    return None
-        return "blank"
+                # Keep decoding even after finding text, in case the tail is unreadable.
+                blank = blank and chunk.isspace()
+        return "blank" if blank else None
     except FileNotFoundError:
         return "missing"
     except NotADirectoryError:
@@ -98,7 +126,8 @@ def check_planned_evidence(project: ProjectManager) -> list[PlannedEvidenceGap]:
     This check neither executes tests nor assesses their results.
     """
     plan = project.tree_path
-    problem = _file_problem(plan)
+    plan_state = _file_state(plan)
+    problem = _file_problem(plan, plan_state)
     if problem:
         return [PlannedEvidenceGap(None, "plan", problem, plan)]
     try:
@@ -112,11 +141,13 @@ def check_planned_evidence(project: ProjectManager) -> list[PlannedEvidenceGap]:
 
     gaps: list[PlannedEvidenceGap] = []
     config = project.config_path
+    config_state = _file_state(config, config=True)
     test_ext = None
     try:
-        if config.is_symlink() or (config.exists() and not config.is_file()):
-            gaps.append(PlannedEvidenceGap(None, "project_config", "not_file", config))
+        if isinstance(config_state, str) and config_state != "missing":
+            gaps.append(PlannedEvidenceGap(None, "project_config", config_state, config))
         else:
+            # The project loader defaults to Python for absent configurations.
             test_ext = _TEST_EXTENSIONS[project.language]
     except (OSError, UnicodeError):
         gaps.append(PlannedEvidenceGap(None, "project_config", "unreadable", config))
@@ -126,9 +157,12 @@ def check_planned_evidence(project: ProjectManager) -> list[PlannedEvidenceGap]:
     # ProjectManager.contract_dir() would create a missing directory.
     contracts = project.audit_root / "contracts"
     invalid = _invalid_component_ids(tree, project.audit_root)
+    # Capture every identity before opening any evidence. A file moved between
+    # lookups cannot then count as both the visible and the hidden executable.
+    checks: list[tuple[str, EvidenceSource, Path, FileFingerprint | GapReason]] = []
     for component_id in sorted(tree.nodes):
         if component_id in invalid:
-            gaps.append(PlannedEvidenceGap(component_id, "plan", "invalid", plan))
+            checks.append((component_id, "plan", plan, "invalid"))
             continue
 
         paths: dict[EvidenceSource, Path] = {
@@ -139,7 +173,22 @@ def check_planned_evidence(project: ProjectManager) -> list[PlannedEvidenceGap]:
             paths["contract_tests"] = tests / f"contract_test{test_ext}"
             paths["goodhart_tests"] = tests / "goodhart" / f"goodhart_test{test_ext}"
         for kind, path in paths.items():
-            problem = _file_problem(path)
-            if problem:
-                gaps.append(PlannedEvidenceGap(component_id, kind, problem, path))
+            checks.append((component_id, kind, path, _file_state(path)))
+
+    for component_id, kind, path, state in checks:
+        problem = _file_problem(path, state)
+        if problem:
+            gaps.append(PlannedEvidenceGap(component_id, kind, problem, path))
+
+    # Avoid reporting coverage against a stale set of nodes or test filenames.
+    current_plan = _file_state(plan)
+    if current_plan != plan_state:
+        problem = current_plan if isinstance(current_plan, str) else "unreadable"
+        return [PlannedEvidenceGap(None, "plan", problem, plan)]
+    if test_ext is not None:
+        current_config = _file_state(config, config=True)
+        if current_config != config_state:
+            problem = "not_file" if current_config == "not_file" else "unreadable"
+            gaps = [gap for gap in gaps if gap.kind in ("plan", "contracts")]
+            gaps.insert(0, PlannedEvidenceGap(None, "project_config", problem, config))
     return gaps
