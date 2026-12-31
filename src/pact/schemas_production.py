@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from pact.readiness import ReadinessProfile
 
@@ -91,6 +92,39 @@ class ArchitectureLaws(BaseModel):
     laws: list[ArchitectureLaw] = Field(default_factory=list)
 
 
+# Leave the right operand available for chained comparisons such as x < y > z.
+_COMPARISON_RE = re.compile(r"[^\s<>.,;:!?(]\s+([<>])=?\s+(?=[^\s<>.,;:!?)]|\.\d)")
+
+
+def _comparison_signs(value: str) -> set[int]:
+    """Locate operators without borrowing an operand from another line."""
+    signs: set[int] = set()
+    offset = 0
+    for line in value.splitlines(keepends=True):
+        signs.update(offset + match.start(1) for match in _COMPARISON_RE.finditer(line))
+        offset += len(line)
+    return signs
+
+
+def _validate_gate_text(value: str, info: ValidationInfo) -> str:
+    if value.strip().casefold() in {"", "todo", "tbd", "fixme", "na", "n/a", "placeholder"}:
+        raise ValueError("Text is blank or contains only a placeholder.")
+    if "<" not in value or ">" not in value:
+        return value
+
+    signs = _comparison_signs(value) if info.field_name in {"description", "rule"} else set()
+    # Check each pair independently, including prompts around comparisons.
+    openings: list[int] = []
+    for index, char in enumerate(value):
+        if char == "<":
+            openings.append(index)
+        elif char == ">" and openings:
+            start = openings.pop()
+            if index > start + 1 and (start not in signs or index not in signs):
+                raise ValueError("Text contains an angle-bracketed placeholder.")
+    return value
+
+
 class PreflightRule(BaseModel):
     """A pre-committed implementation constraint or fallback."""
 
@@ -98,6 +132,8 @@ class PreflightRule(BaseModel):
     rule: str
     trigger: str = ""
     action: str = ""
+
+    _validate_text = field_validator("id", "rule")(_validate_gate_text)
 
 
 class ProductionPreflight(BaseModel):
@@ -130,12 +166,14 @@ class GateItem(BaseModel):
     justification: str = ""
     review_ref: str = ""
 
+    _validate_text = field_validator("id", "category", "description")(_validate_gate_text)
+
 
 class ProductionGate(BaseModel):
     """The machine-checkable production-readiness gate."""
 
     version: str = "1"
-    items: list[GateItem] = Field(default_factory=list)
+    items: list[GateItem] = Field(..., min_length=1)
 
 
 class NaRecord(BaseModel):
