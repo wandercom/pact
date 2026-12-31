@@ -485,10 +485,16 @@ class ProjectManager:
         either the old or the new file — never a partial write.
         """
         path.parent.mkdir(parents=True, exist_ok=True)
-        # Concurrent contract writers must never share a staging file.
-        tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+        # Apply the existing access bits at creation, before writing any data.
         try:
-            tmp.write_text(text)
+            mode = path.stat().st_mode & 0o777
+        except FileNotFoundError:
+            mode = 0o666
+        tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
             os.replace(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
@@ -651,7 +657,9 @@ class ProjectManager:
                 recorded = results.model_dump(mode="json", exclude=absent)
                 recorded["_pact_observation_fields_preserved"] = True
                 document["nodes"][component_id]["test_results"] = recorded
-        self.tree_path.write_text(json.dumps(document, indent=2, ensure_ascii=False))
+        self._atomic_write_text(self.tree_path, json.dumps(document, indent=2, ensure_ascii=False))
+        # Keep the last saved membership available before any contracts exist.
+        self._atomic_write_text(self._decomp_dir / "component_ids.json", json.dumps(list(tree.nodes)))
 
     def load_tree(self) -> DecompositionTree | None:
         if not self.tree_path.exists():
@@ -748,15 +756,23 @@ class ProjectManager:
         try:
             tree = self.load_tree() if self.tree_path.is_file() else None
         except (OSError, ValueError):
-            # Contract directories still identify components during a tree rewrite.
             tree = None
         if tree is not None:
             contracts.known_ids.update(tree.nodes)
+        else:
+            try:
+                ids = json.loads((self._decomp_dir / "component_ids.json").read_text())
+            except (OSError, ValueError):
+                ids = []
+            if isinstance(ids, list):
+                contracts.known_ids.update(cid for cid in ids if isinstance(cid, str))
         if not self._visible_contracts_dir.exists():
             return contracts
         for d in self._visible_contracts_dir.iterdir():
             if d.is_dir():
-                contracts.known_ids.add(d.name)
+                # Certification can create empty directories for unrelated names.
+                if (d / "interface.json").exists() or any((d / "history").glob("*.json")):
+                    contracts.known_ids.add(d.name)
                 c = self.load_contract(d.name)
                 if c:
                     contracts[d.name] = c

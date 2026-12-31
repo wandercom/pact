@@ -8,13 +8,16 @@ import io
 import json
 import os
 import random
+import stat
 from pathlib import Path
 
 import pytest
 
 from pact.access_graph import generate_access_graph, save_access_graph
+from pact.certification import verify_artifact_hashes
 from pact.contracts import validate_all_contracts, validate_contract_incremental
 from pact.project import ProjectManager
+from pact.schemas import CertificationArtifact
 from tests.test_external_deps import _make_contract, _make_suite, _make_tree
 from tests.test_project import tmp_project as tmp_project
 
@@ -296,6 +299,82 @@ def test_exact_self_reference_cannot_be_reassigned(two_props):
     _edit(two_props, "paper_moon", ["paper_moon"])
     for graph in _graphs(two_props):
         _assert_edges(graph, TWO_PROP_EDGES)
+
+
+def test_case_only_self_reference_cannot_be_reassigned(two_props):
+    _edit(two_props, "paper_moon", ["PAPER_MOON"])
+    for graph in _graphs(two_props):
+        _assert_edges(graph, TWO_PROP_EDGES)
+    contracts = two_props.load_all_contracts()
+    errors = validate_contract_incremental(contracts["paper_moon"], contracts)
+    assert any("circular" in e.lower() for e in errors), errors
+    assert not _validate(two_props).passed
+
+
+@pytest.mark.parametrize("via_fall", [False, True])
+def test_full_validation_rejects_resolved_cycle(show, via_fall):
+    _edit(show, "rise", ["moon_paper"])
+    _edit(show, "paper_moon", ["FALL" if via_fall else "RISE"])
+    if via_fall:
+        _edit(show, "fall", ["RISE"])
+    gate = _validate(show)
+    assert not gate.passed
+    assert any(
+        "cycle" in e.lower() and "rise" in e and "paper_moon" in e
+        for e in gate.details
+    ), gate.details
+    contracts = show.load_all_contracts()
+    errors = validate_contract_incremental(contracts["rise"], contracts)
+    assert any("circular" in e.lower() for e in errors), errors
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_tree_only_target_reserved_before_first_contract_save(tmp_project, missing):
+    project = tmp_project
+    _save_show(project, ["rise", "moon_paper"], rise=["paper_moon"])
+    project.save_tree(_make_tree("show", "rise", "moon_paper", "paper_moon"))
+    assert not (project.project_dir / "contracts" / "paper_moon").exists()
+    expected = {("show", "rise"), ("show", "moon_paper")}
+    _assert_edges(generate_access_graph(project), expected)
+    if missing:
+        project.tree_path.unlink()
+    else:
+        project.tree_path.write_text('{"nodes":')
+    reader = ProjectManager(project.project_dir)
+    for graph in _graphs(reader):
+        _assert_edges(graph, expected)
+    contracts = reader.load_all_contracts()
+    errors = validate_contract_incremental(contracts["rise"], contracts)
+    assert any("rise" in e and "paper_moon" in e and "no contract" in e for e in errors)
+
+
+def test_certification_directory_does_not_reserve_external_name(show):
+    _edit(show, "rise", ["paper_moon", "theater.curtain"])
+    cert = CertificationArtifact(contract_hashes={"theater.curtain": "old"})
+    assert verify_artifact_hashes(cert, show)
+    reader = ProjectManager(show.project_dir)
+    _assert_valid(reader, "rise")
+    for graph in _graphs(reader):
+        _assert_edges(graph, SHOW_EDGES)
+
+
+def test_replacement_keeps_private_interface_mode(tmp_project, monkeypatch):
+    path = tmp_project.contract_dir("rise") / "interface.json"
+    contract = _make_contract("rise")
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as f:
+        f.write(contract.model_dump_json())
+    replace = os.replace
+    staged_modes = []
+
+    def observe(source, destination):
+        if destination == path:
+            staged_modes.append(stat.S_IMODE(Path(source).stat().st_mode))
+        return replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", observe)
+    tmp_project.save_contract(contract)
+    assert staged_modes == [0o600]
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 def test_unchanged_contract_save_publishes_complete_interface(two_props, monkeypatch):

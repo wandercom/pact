@@ -10,6 +10,7 @@ import ast
 import logging
 import re
 from collections.abc import Collection
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 from pact.schemas import (
@@ -394,6 +395,9 @@ def normalize_dependency_name(
 
     lower = raw.lower()
     candidates = {cid for cid in known_ids if cid != requester and cid.lower() == lower}
+    if not candidates and requester is not None and requester.lower() == lower:
+        # A case-only self-reference cannot fall through to a different word order.
+        return requester
     if not candidates:
         # Keep repeated words and empty segments significant.
         parts = sorted(lower.split("_"))
@@ -500,6 +504,13 @@ def validate_all_contracts(
                     f"but has no contract"
                 )
 
+    # Contract dependencies can form cycles even when the tree is acyclic.
+    try:
+        TopologicalSorter(dependencies).prepare()
+    except CycleError as exc:
+        cycle = " -> ".join(reversed(exc.args[1]))
+        all_errors.append(f"Contract dependency cycle detected: {cycle}")
+
     # Boundary register — hard errors (never assume an identifier)
     all_errors.extend(validate_boundary_register(contracts, project_dir, tree))
 
@@ -543,18 +554,27 @@ def validate_contract_incremental(
     # 2. Contract completeness
     errors.extend(validate_contract_completeness(contract))
 
-    # Resolve both sides of a possible cycle, even before this contract is saved.
+    # Resolve against the proposed contract, even before it is saved.
     cid = contract.component_id
     known_ids = known_component_ids(existing_contracts) | {cid}
-    for target in resolved_dependencies(cid, contract, known_ids, errors):
-        if target == cid:
-            errors.append(f"Circular dependency: '{cid}' <-> '{cid}'")
-            continue
-        dep = existing_contracts.get(target)
-        if dep is None:
+    targets = resolved_dependencies(cid, contract, known_ids, errors)
+    for target in targets:
+        if target != cid and target not in existing_contracts:
             errors.append(f"Contract '{cid}' depends on '{target}' which has no contract")
-        elif cid in resolved_dependencies(target, dep, known_ids):
-            errors.append(f"Circular dependency: '{cid}' <-> '{target}'")
+
+    # Only report cycles that lead back to the contract being validated.
+    pending = [(cid, target) for target in targets]
+    visited = set()
+    while pending:
+        source, target = pending.pop()
+        if target == cid:
+            errors.append(f"Circular dependency: '{source}' depends on '{cid}'")
+            continue
+        if target in visited or target not in existing_contracts:
+            continue
+        visited.add(target)
+        deps = resolved_dependencies(target, existing_contracts[target], known_ids)
+        pending.extend((target, dep) for dep in deps)
 
     return errors
 
