@@ -113,20 +113,20 @@ def _valid_text(value: Any) -> bool:
     return True
 
 
-def _advocate_findings(text: str, titles: list[str]) -> str:
-    """Collect titles separately so a process error cannot hide findings."""
+def _advocate_findings(text: str, titles: list[str]) -> tuple[str, str]:
+    """Collect all titles and return the diagnostic and optional title preview."""
     data = json.loads(
         text, object_pairs_hook=_unique_object, parse_constant=_invalid_constant,
     )
     if not isinstance(data, dict):
-        return "advocate JSON report must be an object"
+        return "advocate JSON report must be an object", ""
     errors = []
     personas = data.get("persona_reports", [])
     if not isinstance(personas, list):
         errors.append("Invalid Advocate persona_reports list")
         personas = []
     if "persona_reports" not in data and "findings" not in data:
-        return "Missing Advocate findings or persona_reports"
+        return "Missing Advocate findings or persona_reports", ""
 
     blocking = []
     count = 0
@@ -177,13 +177,13 @@ def _advocate_findings(text: str, titles: list[str]) -> str:
     total = data.get("total_findings", count)
     if type(total) is not int or total != count:
         errors.append("Invalid Advocate total_findings")
+    preview = ""
     if blocking:
-        preview = ", ".join(blocking[:3])
-        suffix = "..." if len(blocking) > 3 else ""
-        errors.append(
-            f"{len(blocking)} blocking Advocate finding(s): {preview}{suffix}"
-        )
-    return "; ".join(dict.fromkeys(errors))
+        errors.append(f"{len(blocking)} blocking Advocate finding(s)")
+        preview = ": " + ", ".join(blocking[:3])
+        if len(blocking) > 3:
+            preview += "..."
+    return "; ".join(dict.fromkeys(errors)), preview
 
 
 def _save(path: Path, text: str) -> None:
@@ -191,7 +191,27 @@ def _save(path: Path, text: str) -> None:
         raise OSError("incomplete write")
 
 
-def _publish(path: Path, destination: Path, target: Path, text: str) -> None:
+def _save_report(path: Path, report: dict[str, Any]) -> None:
+    def serialize() -> str:
+        text = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
+        # Escape surrogate bytes from POSIX paths while keeping Unicode compact.
+        return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+    advocate = report["advocate"]
+    preview = advocate.pop("_preview", "")
+    if preview:
+        message = advocate["message"]
+        advocate["message"] += preview
+        try:
+            _save(path, serialize())
+            return
+        except OSError:
+            # Retry the private write without duplicating finding_titles.
+            advocate["message"] = message
+    _save(path, serialize())
+
+
+def _replace(path: Path, destination: Path, target: Path) -> None:
     """Replace only after the entire UTF-8 file has been closed successfully."""
     try:
         collision = destination.samefile(target)
@@ -199,19 +219,21 @@ def _publish(path: Path, destination: Path, target: Path, text: str) -> None:
         collision = False
     if destination == target or collision:
         raise OSError("refusing to overwrite the review target")
-    _save(path, text)
     path.replace(destination)
 
 
 def _copy_public(private: Path, name: str, target: Path, text: str) -> None:
     """Legacy names are best-effort snapshots, never inputs to a review."""
     try:
-        _publish(private / "copy", private.parent / name, target, text)
+        _save(private / "copy", text)
+        _replace(private / "copy", private.parent / name, target)
     except OSError:
         pass
 
 
-def _collect_advocate(private: Path, target: Path, result: dict[str, Any]) -> str:
+def _collect_advocate(
+    private: Path, target: Path, result: dict[str, Any],
+) -> tuple[str, str]:
     # Extensionless private reports stay out of Advocate's directory scan.
     artifact = private / "a"
     titles: list[str] = []
@@ -221,12 +243,12 @@ def _collect_advocate(private: Path, target: Path, result: dict[str, Any]) -> st
         result["artifact"] = str(artifact)
         text = raw.decode("utf-8")
         _copy_public(private, "advocate.json", target, text)
-        error = _advocate_findings(text, titles)
+        return _advocate_findings(text, titles)
     except FileNotFoundError:
         error = "Missing report: advocate did not write a JSON report"
     except (OSError, ValueError, RecursionError, OverflowError) as exc:
         error = f"advocate wrote an unreadable JSON report: {exc}"
-    return error
+    return error, ""
 
 
 def _run(
@@ -276,8 +298,10 @@ def _run(
     message = " ".join(lines[-3:]) if code else ""
     result = _result(status="failed", command=command, returncode=code)
     if name == "advocate":
-        error = _collect_advocate(private, target, result)
-        message = message or error
+        error, preview = _collect_advocate(private, target, result)
+        if not message:
+            message = error
+            result["_preview"] = preview
         if not code and not error:
             result["status"] = "passed"
     else:
@@ -420,10 +444,8 @@ def run_reviews(
     if not requested_statuses:
         report["message"] = "No reviewers requested"
     try:
-        text = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
-        # Escape surrogate bytes from POSIX paths while keeping Unicode compact.
-        text = text.encode("utf-8", "backslashreplace").decode("utf-8")
-        _publish(private / "r", review_dir / "review.json", target_path, text)
+        _save_report(private / "r", report)
+        _replace(private / "r", review_dir / "review.json", target_path)
     except (OSError, ValueError) as exc:
         report["ok"] = False
         report["message"] = f"Could not publish review.json: {exc}"

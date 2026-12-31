@@ -573,6 +573,81 @@ with patch("pact.review.shutil.which", return_value="advocate"), \
         assert titles[-1] in (folder / "review.json").read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("title", [
+    "Broken boundary",
+    "Missing validation: " + "x" * 1800,
+    "y" + "\n" * 920,
+    "界" * 620,
+], ids=["short", "long", "escaped", "multibyte"])
+def test_blocking_title_retry(title):
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        folder = Path(directory).resolve()
+        lines = _isolated(folder, r'''
+from subprocess import CompletedProcess
+
+def advocate(command, **kwargs):
+    path = Path(command[command.index("--output") + 1])
+    path.write_text(data, encoding="utf-8")
+    return CompletedProcess(command, 0, "", "")
+
+with patch("pact.review.shutil.which", return_value="advocate"), \
+     patch("pact.review.subprocess.run", side_effect=advocate):
+    finding = {"severity": "high", "title": json.loads(sys.argv[3])}
+    blocked = json.dumps({"persona_reports": [{"findings": [finding]}]},
+                         ensure_ascii=False, separators=(",", ":"))
+    for data in ('{"findings":[]}', blocked):
+        result = run_reviews(folder, output_dir=folder, run_simulacrum=False)
+        print(json.dumps(result))
+        saved = (folder / "review.json").read_text(encoding="utf-8")
+        print(json.dumps(json.loads(saved)))
+''', 4096, json.dumps(title))
+        first, saved_first, retry, saved_retry = map(json.loads, lines)
+        assert first["ok"] is True
+        assert saved_first == first
+        assert retry["ok"] is False
+        result = _check(retry, "advocate", "failed", 0, "1 blocking Advocate finding")
+        assert result["finding_titles"] == [title]
+        assert saved_retry == retry
+        assert title in _printed(retry)
+        if title == "Broken boundary":
+            assert title in result["message"]
+        else:
+            assert title not in result["message"]
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_short_report_write(tmp_path, reviewer, publications, monkeypatch, persistent):
+    first = run_reviews(tmp_path, output_dir=tmp_path, run_simulacrum=False)
+    assert first["ok"] is True
+    title = 'café: "quoted"\n'
+    finding = {"severity": " Critical ", "title": title}
+    reviewer.data = json.dumps({
+        "findings": [finding, None],
+        "persona_reports": [{"findings": [finding] * 3}],
+    })
+    write = Path.write_text
+
+    def short_write(path, text, *args, **kwargs):
+        if '"schema_version"' in text:
+            message = json.loads(text)["advocate"]["message"]
+            if persistent or title in message:
+                text = text[:len(text) // 2]
+        return write(path, text, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", short_write)
+    retry = run_reviews(tmp_path, output_dir=tmp_path, run_simulacrum=False)
+    assert retry["ok"] is False
+    result = _check(retry, "advocate", "failed", 0, "4 blocking Advocate finding")
+    assert "Invalid Advocate finding" in result["message"]
+    assert result["finding_titles"] == [title] * 4
+    if persistent:
+        assert "Could not publish review.json" in retry["message"]
+        publications.check(first)
+    else:
+        assert title not in result["message"]
+        publications.check(first, retry)
+
+
 @pytest.mark.parametrize("limit", [4096, 16384])
 def test_response_size(tmp_path, limit):
     lines = _isolated(tmp_path, r'''
