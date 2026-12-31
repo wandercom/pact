@@ -176,9 +176,18 @@ class Selection:
         patterns += config.getoption("doctestglob", default=None) or ["test*.txt"]
         if config.getoption("doctestmodules", default=False):
             patterns.append("*.py")
+        # Project collectors can select files outside the built-in globs.
+        custom_collector = any(
+            hook.plugin_name not in ("python", "doctest")
+            for hook in config.pluginmanager.hook.pytest_collect_file.get_hookimpls()
+        )
+        support_files = ("__init__.py", "conftest.py", "contract_test_suite.json")
         files = [
             path for folder in folders for path in folder.iterdir()
-            if path.is_file() and any("/" in p or path.match(p) for p in patterns)
+            if path.is_file() and (
+                any("/" in p or path.match(p) for p in patterns)
+                or (custom_collector and path.name not in support_files)
+            )
         ]
         # Importing a nested conftest can itself fail collection.
         if not files and not any(
@@ -234,7 +243,10 @@ selection = Selection()
 # A directory argument preloads test*/conftest.py before pytest_ignore_collect.
 anchor = root
 if root.is_dir() and any(root.glob("test*/conftest.py")):
-    anchor = next((path for path in component.iterdir() if path.is_file()), component)
+    anchor = next(
+        (path for folder in sorted(folders) for path in folder.iterdir() if path.is_file()),
+        component,
+    )
 args = [str(anchor), "-v", "--tb=short", "--continue-on-collection-errors"]
 code = pytest.main(args, plugins=[selection])
 if selection.collected is None:
@@ -246,6 +258,7 @@ report.write_text("ran" if selection.collected else "empty")
 '''
 
 tests = Path("tests").absolute()
+shared_conftest = any((path / "conftest.py").is_file() for path in (tests, tests.parent))
 roots = {{Path(p).absolute() for p in {roots}}}
 status = 0
 ran = False
@@ -264,9 +277,14 @@ with TemporaryDirectory() as temp:
                 components.add(folder)
             if not names or names == ["contract_test_suite.json"]:
                 continue
-            # Nested suites (including goodhart/) share the component's fixtures.
+            # Ordinary suites can share session fixtures from a common conftest.
+            # Keep independent suites and component imports isolated.
             component = folder
-            while component != root and component.parent != tests and component not in components:
+            while component != root and component not in components:
+                if component.parent == tests and (
+                    not shared_conftest or (Path("src") / component.name).is_dir()
+                ):
+                    break
                 component = component.parent
             groups.setdefault(component, []).append(folder)
 

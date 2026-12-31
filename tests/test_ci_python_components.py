@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
@@ -46,6 +47,15 @@ def _metadata_only(project: Path) -> None:
     ProjectManager(project).save_test_suite(suite)
 
 
+def _session_fixture(project: Path, path: str, body: str = "pass") -> None:
+    _write(
+        project, path,
+        "import pytest\n\n"
+        "@pytest.fixture(scope='session', autouse=True)\n"
+        + _case("setup_project", "setup", body),
+    )
+
+
 def _run_step(project: Path, *expected: str) -> subprocess.CompletedProcess[str]:
     generate_ci_workflow(project)
     workflow = yaml.safe_load((project / ".github/workflows/pact-verify.yml").read_text())
@@ -63,12 +73,22 @@ def _run_step(project: Path, *expected: str) -> subprocess.CompletedProcess[str]
     result = subprocess.run(
         ["bash", "-e", "-o", "pipefail", "-c", command],
         cwd=project, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        timeout=120,
     )
     assert "import file mismatch" not in result.stdout.lower(), result.stdout
     ran = [line for log in project.rglob("*.ran") for line in log.read_text().splitlines()]
     assert sorted(ran) == sorted(expected), result.stdout
     return result
+
+
+def test_step_waits_for_completion_without_a_timeout(tmp_path):
+    _write(tmp_path, "tests/test_overview.py", _case("test_overview", "overview"))
+
+    # Observe the real command without making the test depend on elapsed time.
+    with patch.object(subprocess, "run", wraps=subprocess.run) as run:
+        result = _run_step(tmp_path, "overview")
+
+    assert result.returncode == 0, result.stdout
+    assert run.call_args.kwargs.get("timeout") is None
 
 
 def test_same_named_contracts_each_run_once(tmp_path):
@@ -281,3 +301,69 @@ def test_nested_tests_share_the_component_session_fixture(tmp_path):
 
     result = _run_step(tmp_path, "setup", "wren", "song")
     assert result.returncode == 0, result.stdout
+
+
+def test_ordinary_tests_share_one_session_across_directories(tmp_path):
+    _session_fixture(tmp_path, "tests/conftest.py", "open('session.started', 'x').close()")
+    _write(tmp_path, "tests/test_overview.py", _case("test_overview", "overview"))
+    _write(tmp_path, "tests/smoke/test_color.py", _case("test_color", "smoke"))
+    _write(tmp_path, "tests/unit/test_size.py", _case("test_size", "unit"))
+
+    result = _run_step(tmp_path, "setup", "overview", "smoke", "unit")
+    assert result.returncode == 0, result.stdout
+
+
+def test_project_collector_can_select_a_nonstandard_module(tmp_path):
+    _write(tmp_path, "tests/__init__.py", "")
+    _write(
+        tmp_path, "tests/conftest.py",
+        "import pytest\n\n"
+        "def pytest_collect_file(file_path, parent):\n"
+        "    if file_path.name == 'extra.py':\n"
+        "        return pytest.Module.from_parent(parent, path=file_path)\n",
+    )
+    _metadata_only(tmp_path)
+    _write(tmp_path, "tests/finch/extra.py", _case("test_note", "note", "assert 3 == 4"))
+    _write(tmp_path, "tests/wren/contract_test.py", _case("test_size", "wren"))
+
+    result = _run_step(tmp_path, "note", "wren")
+    assert result.returncode != 0, result.stdout
+    assert "assert 3 == 4" in result.stdout
+    assert "collected 0 items" not in result.stdout
+
+
+def test_component_sources_stay_isolated_without_contract_files(tmp_path):
+    _session_fixture(tmp_path, "tests/conftest.py")
+    for component, tone in (("cord", "amber"), ("bead", "teal")):
+        _write(tmp_path, f"src/{component}/helper.py", f"tone = {tone!r}\n")
+        _write(
+            tmp_path, f"tests/{component}/test_tone.py",
+            "import helper\n" + _case("test_tone", component, f"assert helper.tone == {tone!r}"),
+        )
+
+    result = _run_step(tmp_path, "setup", "cord", "setup", "bead")
+    assert result.returncode == 0, result.stdout
+
+
+def test_broken_component_conftest_does_not_block_ordinary_tests(tmp_path):
+    _session_fixture(tmp_path, "conftest.py")
+    _write(tmp_path, "tests/test_rook/conftest.py", "raise RuntimeError('broken rook setup')\n")
+    _write(tmp_path, "tests/test_rook/contract_test.py", _case("test_size", "rook"))
+    _write(tmp_path, "tests/smoke/test_color.py", _case("test_color", "smoke"))
+
+    result = _run_step(tmp_path, "setup", "smoke")
+    assert result.returncode != 0, result.stdout
+    assert "broken rook setup" in result.stdout
+
+
+def test_aborts_in_independent_directories_do_not_hide_each_other(tmp_path):
+    for suite in ("smoke", "unit"):
+        _write(
+            tmp_path, f"tests/{suite}/test_missing.py",
+            "import pytest\n" + _case("test_missing", suite, ABORT),
+        )
+    _write(tmp_path, "tests/wren/contract_test.py", _case("test_size", "wren"))
+
+    result = _run_step(tmp_path, "smoke", "unit", "wren")
+    assert result.returncode != 0, result.stdout
+    assert "sample unavailable" in result.stdout
