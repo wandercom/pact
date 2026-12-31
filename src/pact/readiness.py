@@ -19,14 +19,17 @@ import math
 import os
 import re
 import tempfile
-from dataclasses import is_dataclass
+from dataclasses import dataclass, is_dataclass
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, get_args, get_origin, get_type_hints
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import (
+    BaseModel, ConfigDict, Field, PrivateAttr, field_serializer, field_validator, model_validator,
+)
+from pydantic_core import to_jsonable_python
 
 
 class ReadinessLevel(StrEnum):
@@ -246,6 +249,27 @@ def resolve_readiness_profile(
     return ReadinessProfile.model_validate(raw)
 
 
+def _json_spec_keys(value: Any) -> Any:
+    """Keep text keys verbatim and qualify other keys only on JSON name conflicts."""
+    if isinstance(value, dict):
+        reserved = {key for key in value if isinstance(key, str)}
+        result = {}
+        for key, item in value.items():
+            name = key
+            if not isinstance(key, str):
+                name = next(iter(to_jsonable_python({key: None})))
+                if name in reserved:
+                    name = f"{type(key).__name__}:{name}"
+                    while name in reserved:
+                        name = ":" + name
+                reserved.add(name)
+            result[name] = _json_spec_keys(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_json_spec_keys(item) for item in value]
+    return value
+
+
 class BuildSpec(BaseModel):
     """AI-authored task/spec input accepted by Pact."""
 
@@ -259,6 +283,10 @@ class BuildSpec(BaseModel):
     readiness: ReadinessProfile = Field(default_factory=ReadinessProfile)
     config: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_serializer("config", "metadata", when_used="json")
+    def _serialize_mapping(self, value: dict[str, Any]) -> dict[str, Any]:
+        return _json_spec_keys(value)
 
     @field_validator("version")
     @classmethod
@@ -284,6 +312,18 @@ class _Exponent(str):
     """A bare exponent whose spelling may be significant in a text field."""
 
 
+@dataclass(frozen=True)
+class _ScalarKey:
+    """Delay Python key equality until the field's key type is known."""
+
+    tag: str
+    spelling: str
+    value: Any
+
+    def __repr__(self) -> str:
+        return f"{self.spelling!r} ({self.tag.removeprefix('tag:yaml.org,2002:')})"
+
+
 class _SpecLoader(yaml.SafeLoader):
     """Keep ambiguous YAML scalars distinguishable from quoted strings."""
 
@@ -306,6 +346,25 @@ class _SpecLoader(yaml.SafeLoader):
             return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
         return value
 
+    def construct_mapping(self, node, deep=False):
+        if not isinstance(node, yaml.MappingNode):
+            return super().construct_mapping(node, deep=deep)
+        self.flatten_mapping(node)
+        mapping = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if isinstance(key_node, yaml.ScalarNode):
+                key = _ScalarKey(key_node.tag, key_node.value, key)
+            try:
+                hash(key)
+            except TypeError as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping", node.start_mark,
+                    "found unhashable key", key_node.start_mark,
+                ) from exc
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
 
 class _ImplicitFloat(_Exponent):
     """An exponent YAML would normally resolve to a float."""
@@ -322,6 +381,8 @@ def _resolve_exponents(data: Any, *, is_json: bool) -> Any:
     memo: dict[tuple[int, Any], Any] = {}
 
     def resolve(value: Any, annotation: Any) -> Any:
+        if isinstance(value, _ScalarKey):
+            value = value.value
         if type(None) in get_args(annotation):
             annotation = get_args(annotation)[0]
         if isinstance(value, _Exponent):
@@ -350,7 +411,7 @@ def _resolve_exponents(data: Any, *, is_json: bool) -> Any:
         if key in memo:
             return memo[key]
         args = get_args(annotation)
-        if isinstance(value, dict):
+        if isinstance(value, (dict, set)):
             fields: dict[str, Any] = {}
             if annotation is BuildSpec:
                 fields = {**get_type_hints(BuildSpec), "config": ProjectConfig}
@@ -359,10 +420,19 @@ def _resolve_exponents(data: Any, *, is_json: bool) -> Any:
             elif is_dataclass(annotation) or (isinstance(annotation, type) and issubclass(annotation, BaseModel)):
                 fields = get_type_hints(annotation)
             key_type, item_type = args if get_origin(annotation) is dict else (Any, Any)
+            originals = {}
+            for name in value:
+                resolved = resolve(name, key_type)
+                if resolved in originals:
+                    raise ValueError(f"Conflicting mapping keys {originals[resolved]!r} and {name!r}")
+                originals[resolved] = name
+            if isinstance(value, set):
+                memo[key] = set(originals)
+                return memo[key]
             result = {}
             memo[key] = result
-            for name, item in value.items():
-                result[resolve(name, key_type)] = resolve(item, fields.get(name, item_type))
+            for resolved, name in originals.items():
+                result[resolved] = resolve(value[name], fields.get(resolved, item_type))
             return result
         if isinstance(value, list):
             item_type = args[0] if get_origin(annotation) is list else Any
@@ -420,7 +490,9 @@ def load_build_spec(path: str | Path) -> BuildSpec:
 def dump_build_spec(spec: BuildSpec) -> str:
     """Render a build spec as YAML."""
 
-    return yaml.safe_dump(spec.model_dump(mode="json"), sort_keys=False)
+    data = spec.model_dump(mode="json", exclude={"config", "metadata"})
+    data.update(config=spec.config, metadata=spec.metadata)
+    return yaml.safe_dump(data, sort_keys=False)
 
 
 def _atomic_write_text(path: Path, content: str | bytes) -> None:
