@@ -376,34 +376,44 @@ def _previous_outputs(output_dir: Path) -> dict[str, str]:
     return previous
 
 
-def _output_key(path: Path) -> tuple[int, int, str]:
+_OutputKey = tuple[int, int, str]
+
+
+def _output_key(path: Path) -> _OutputKey:
     # A case-only module rename can reuse the same directory on disk.
     parent = path.parent.stat()
     return parent.st_dev, parent.st_ino, path.name
 
 
-def _matches_output(path: Path, digest: str) -> bool:
-    return _regular_output(path) and hashlib.sha256(path.read_bytes()).hexdigest() == digest
+def _matches_output(path: Path, previous: dict[str, str], names: list[str]) -> bool:
+    if not _regular_output(path):
+        return False
+    # Older manifests can list several spellings, in any order, for one file.
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return any(previous[name] == digest for name in names)
 
 
 def _tracked_outputs(
     output_dir: Path, previous: dict[str, str],
-) -> dict[tuple[int, int, str], tuple[Path, str]]:
-    """Locate tracked files independently of missing siblings and case aliases."""
-    tracked: dict[tuple[int, int, str], tuple[Path, str]] = {}
+) -> tuple[dict[_OutputKey, list[str]], dict[str, Path]]:
+    """Group manifest names by directory identity and keep unresolved names separate."""
+    tracked: dict[_OutputKey, list[str]] = {}
+    unresolved: dict[str, Path] = {}
     filenames = {
         "contracts": ("interface.json",),
         "tests": ("test_suite.json", "contract_test.py", "contract_test.ts"),
     }
-    for name, digest in previous.items():
+    for name in previous:
         # Never follow arbitrary paths from a saved manifest.
         parts = Path(name).parts
         if len(parts) != 3 or parts[1] == ".." or parts[2] not in filenames.get(parts[0], ()):
             continue
         path = output_dir / name
         if _regular_output(path):
-            tracked[_output_key(path)] = (path, digest)
-    return tracked
+            tracked.setdefault(_output_key(path), []).append(name)
+        else:
+            unresolved[name] = path
+    return tracked, unresolved
 
 
 def _write_output(
@@ -432,14 +442,16 @@ def _write_output(
             raise RuntimeError("Test generation superseded by a newer run")
 
         previous = _previous_outputs(output_dir) if complete or files else {}
-        tracked = _tracked_outputs(output_dir, previous)
+        tracked, unresolved = _tracked_outputs(output_dir, previous)
+        replacing: dict[Path, list[str]] = {}
         for path in files:
             if path.parent.parent.is_symlink() or path.parent.is_symlink():
                 raise OSError(f"Refusing to write through a linked directory: {path.parent}")
             if path.is_symlink() or path.exists():
                 prior = tracked.pop(_output_key(path), None)
-                if prior is None or not _matches_output(*prior):
+                if prior is None or not _matches_output(path, previous, prior):
                     raise FileExistsError(f"Refusing to overwrite an unowned file: {path}")
+                replacing[path] = prior
 
         _atomic_write_text(output_dir / "analysis.json", analysis.model_dump_json(indent=2))
         _atomic_write_text(output_dir / "plan.json", plan.model_dump_json(indent=2))
@@ -452,19 +464,39 @@ def _write_output(
 
         manifest = output_dir / ".generated.json"
         written: dict[str, str] = {}
+        created: dict[_OutputKey, str] = {}
         try:
             for path, content in files.items():
                 _atomic_write_text(path, content)
                 name = str(path.relative_to(output_dir))
                 written[name] = hashlib.sha256(content.encode()).hexdigest()
+                if path in replacing:
+                    for alias in replacing[path]:
+                        del previous[alias]
+                else:
+                    # Two new spellings can share a directory created by this run.
+                    key = _output_key(path)
+                    if key in created:
+                        del written[created[key]]
+                    created[key] = name
         finally:
             # Record even partial writes for retries before retiring any prior files.
+            if created:
+                # A missing file's old spelling may only resolve after creation.
+                for name, path in unresolved.items():
+                    try:
+                        if _regular_output(path) and _output_key(path) in created:
+                            del previous[name]
+                    except OSError:
+                        # Keep unverified records without masking a failed write.
+                        continue
             if complete or written:
                 _atomic_write_text(manifest, json.dumps(previous | written, indent=2))
 
         if complete and previous.keys() - written.keys():
-            for path, digest in tracked.values():
-                if _matches_output(path, digest):
+            for names in tracked.values():
+                path = output_dir / names[0]
+                if _matches_output(path, previous, names):
                     path.unlink(missing_ok=True)
             _atomic_write_text(manifest, json.dumps(written, indent=2))
 
