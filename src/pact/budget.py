@@ -382,6 +382,12 @@ class BudgetTracker:
         """Check if budget is exceeded without recording."""
         return _exact(self._project_spend) > _exact(self.per_project_cap)
 
+    def any_cap_exceeded(self) -> bool:
+        """Check both exact totals before a request without recording a charge."""
+        with _spend_lock:
+            self._maybe_reset_day()
+            return self.is_exceeded() or _exact(self._daily_spend) > _exact(self.daily_cap)
+
     @property
     def project_spend(self) -> float:
         spent = _exact(self._project_spend)
