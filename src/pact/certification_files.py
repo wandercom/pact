@@ -105,18 +105,31 @@ def _directory(
 
 
 @contextmanager
-def _regular_file(dir_fd: int, name: str) -> Iterator[BinaryIO | None]:
-    """Reject symlinks and special files, including replacements during open."""
+def _regular_file(
+    dir_fd: int, path: Path, *, require_regular: bool = False,
+) -> Iterator[BinaryIO | None]:
+    """Open only the basename under its checked parent. Keep the path for errors."""
     try:
-        info = os.lstat(name, dir_fd=dir_fd)
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-        fd = os.open(name, flags, dir_fd=dir_fd) if stat.S_ISREG(info.st_mode) else None
+        info = os.lstat(path.name, dir_fd=dir_fd)
     except OSError as exc:
         if exc.errno not in _ABSENT:
             raise
         yield None
         return
-    if fd is None:
+    if not stat.S_ISREG(info.st_mode):
+        if require_regular:
+            raise ValueError(f"{path} must be a regular file (symlinks are unsupported)")
+        yield None
+        return
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(path.name, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno not in _ABSENT:
+            raise
+        if require_regular:
+            raise OSError(f"File changed before reading: {path}") from exc
         yield None
         return
 
@@ -124,17 +137,17 @@ def _regular_file(dir_fd: int, name: str) -> Iterator[BinaryIO | None]:
         expected = _fingerprint(info)
         opened = os.fstat(fd)
         if not stat.S_ISREG(opened.st_mode) or _fingerprint(opened) != expected:
-            raise OSError(f"File changed before reading: {name}")
+            raise OSError(f"File changed before reading: {path}")
         with os.fdopen(fd, "rb", closefd=False) as stream:
             yield stream
         if _fingerprint(os.fstat(fd)) != expected:
-            raise OSError(f"File changed while reading: {name}")
+            raise OSError(f"File changed while reading: {path}")
     finally:
         os.close(fd)
 
 
-def _digest(dir_fd: int, name: str) -> str | None:
-    with _regular_file(dir_fd, name) as stream:
+def _digest(dir_fd: int, path: Path) -> str | None:
+    with _regular_file(dir_fd, path) as stream:
         if stream is None:
             return None
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -144,7 +157,7 @@ def _language(code_fd: int | None) -> str:
     # ProjectManager.language reopens pact.yaml by path. Take one no-follow
     # snapshot for both source discovery and the two executable names.
     if code_fd is not None:
-        with _regular_file(code_fd, "pact.yaml") as stream:
+        with _regular_file(code_fd, Path("pact.yaml"), require_regular=True) as stream:
             if stream is not None:
                 language = (yaml.safe_load(stream) or {}).get("language")
                 if isinstance(language, str):
@@ -189,10 +202,12 @@ def _implementation_files(
                         if _is_source_directory(name, language):
                             pending.append(directory / name)
                     elif _is_source_name(name, language):
-                        digest = _digest(fd, name)
+                        path = directory / name
+                        digest = _digest(fd, path)
                         if digest is not None:
-                            path = (directory / name).as_posix()
-                            yield CertificationFile(cid, "code", "implementation", path, digest)
+                            yield CertificationFile(
+                                cid, "code", "implementation", path.as_posix(), digest,
+                            )
 
 
 def _test_files(audit_fd: int, cid: str, language: str) -> Iterator[CertificationFile]:
@@ -208,7 +223,7 @@ def _test_files(audit_fd: int, cid: str, language: str) -> Iterator[Certificatio
         with _directory(path.parent, dir_fd=audit_fd) as fd:
             if fd is None:
                 continue
-            digest = _digest(fd, path.name)
+            digest = _digest(fd, path)
             if digest is not None:
                 yield CertificationFile(cid, "audit", kind, path.as_posix(), digest)
 
@@ -231,6 +246,8 @@ def collect_certification_files(
 
     A single string names one component. Blank, absolute or escaping IDs have
     all three inputs missing. Files are ordered by plan, then by relative path.
+    A missing pact.yaml defaults to Python. A symlink or other non-regular
+    configuration raises ValueError because the language cannot be determined.
     Read errors propagate instead of returning a partial inventory.
     """
     if isinstance(planned_component_ids, str):

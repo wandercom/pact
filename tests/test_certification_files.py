@@ -5,13 +5,13 @@ from __future__ import annotations
 import hashlib
 import inspect
 import io
-from importlib import import_module
+import os
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from pydantic_core import to_jsonable_python
 
+from pact import certification_files
 from pact.project import ProjectManager
 from pact.schemas import ContractTestSuite
 from tests.test_attempt_diff import _write
@@ -28,62 +28,41 @@ def _code(cid, name, data):
 
 
 def _visible(cid, data=VISIBLE, ext=".py"):
-    return cid, "audit", "visible", f"tests/{cid}/contract_test{ext}", data
+    return cid, "audit", "visible_test", f"tests/{cid}/contract_test{ext}", data
 
 
 def _goodhart(cid, data=GOODHART, ext=".py"):
-    return cid, "audit", "goodhart", f"tests/{cid}/goodhart/goodhart_test{ext}", data
+    return cid, "audit", "goodhart_test", f"tests/{cid}/goodhart/goodhart_test{ext}", data
 
 
-def _kind(label):
-    if label == "contract_test":
-        return "visible"
-    if label in ("visible_test", "goodhart_test"):
-        return label.removesuffix("_test")
-    return label
-
-
-def _inventory(project, planned):
-    # Only the module and the two inputs are specified for this standalone API.
-    module = import_module("pact.certification_files")
+def test_public_inventory_helper():
     helpers = [
-        func for name, func in inspect.getmembers(module, inspect.isfunction)
-        if not name.startswith("_") and func.__module__ == module.__name__
+        func for name, func in inspect.getmembers(certification_files, inspect.isfunction)
+        if not name.startswith("_") and func.__module__ == certification_files.__name__
         and len(inspect.signature(func).parameters) == 2
     ]
     assert len(helpers) == 1, helpers
-    collect, = helpers
-    roots = {project.project_dir, project.audit_root}
-    before = {root: _snapshot(root) for root in roots}
-    result = to_jsonable_python(collect(project, planned))
-    assert {root: _snapshot(root) for root in roots} == before
-
-    # Compare the contents independently of record class and collection order.
-    files, missing = result.values() if isinstance(result, dict) else result
-    if isinstance(missing, dict):
-        missing = [(cid, kind) for cid, kinds in missing.items() for kind in kinds]
-    pairs = []
-    for item in missing:
-        if isinstance(item, dict):
-            pairs.append((item["component_id"], _kind(item["kind"])))
-        else:
-            cid, kind = item
-            pairs.append((cid, _kind(kind)))
-    return files, sorted(pairs)
+    assert helpers[0] is certification_files.collect_certification_files
 
 
 def _check(project, planned, expected, missing=()):
-    files, absent = _inventory(project, planned)
+    roots = {project.project_dir, project.audit_root}
+    before = {root: _snapshot(root) for root in roots}
+    result = certification_files.collect_certification_files(project, planned)
+    assert {root: _snapshot(root) for root in roots} == before
+
+    absent = sorted((item.component_id, item.kind) for item in result.missing)
     assert absent == sorted(missing)
+    files = result.files
     assert len(files) == len(expected)
     for cid, owner, kind, path, data in expected:
-        matches = [item for item in files if path in item.values()]
+        matches = [item for item in files if item.path == path]
         assert len(matches) == 1, (path, files)
         entry, = matches
-        assert entry["component_id"] == cid
-        assert entry["owner"] == owner
-        assert _kind(entry["kind"]) == kind
-        assert hashlib.sha256(data).hexdigest() in entry.values()
+        assert entry.component_id == cid
+        assert entry.owner == owner
+        assert entry.kind == kind
+        assert entry.sha256 == hashlib.sha256(data).hexdigest()
 
 
 def _write_tests(project, cid):
@@ -101,12 +80,48 @@ def test_same_basename_keeps_both_paths_and_move_preserves_digest(tmp_path):
     _write(project.impl_src_dir("elm"), "color.py", b"silver")
     _write_tests(project, "elm")
     west = _code("cedar", "west/color.py", b"ash")
-    missing = [("cedar", "visible"), ("cedar", "goodhart")]
+    missing = [("cedar", "visible_test"), ("cedar", "goodhart_test")]
     _check(project, ["cedar"], [_code("cedar", "east/color.py", b"gold"), west], missing)
 
     (src / "north").mkdir()
     east.rename(src / "north/color.py")
     _check(project, ["cedar"], [_code("cedar", "north/color.py", b"gold"), west], missing)
+
+
+@pytest.mark.parametrize("path", [
+    "src/cedar/east/color.py",
+    "tests/cedar/contract_test.py",
+    "tests/cedar/goodhart/goodhart_test.py",
+])
+@pytest.mark.parametrize("stage", ["before", "while"])
+def test_file_change_reports_owner_relative_path(tmp_path, monkeypatch, path, stage):
+    project = ProjectManager(tmp_path / "code", audit_dir=tmp_path / "audit")
+    _write(project.project_dir, "src/cedar/west/color.py", b"ash")
+    root = project.project_dir if path.startswith("src/") else project.audit_root
+    target = _write(root, path, b"gold")
+    original = target.stat()
+    real_open = os.open
+    real_digest = hashlib.file_digest
+
+    def open_and_edit(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        if os.path.samestat(os.fstat(fd), original):
+            target.write_bytes(b"amber")
+        return fd
+
+    def digest_and_edit(stream, algorithm):
+        digest = real_digest(stream, algorithm)
+        if os.path.samestat(os.fstat(stream.fileno()), original):
+            target.write_bytes(b"amber")
+        return digest
+
+    if stage == "before":
+        monkeypatch.setattr(os, "open", open_and_edit)
+    else:
+        monkeypatch.setattr(hashlib, "file_digest", digest_and_edit)
+    with pytest.raises(OSError) as error:
+        certification_files.collect_certification_files(project, ["cedar"])
+    assert str(error.value) == f"File changed {stage} reading: {path}"
 
 
 @pytest.fixture
@@ -182,7 +197,7 @@ def test_missing_inputs_are_reported_per_planned_component(tmp_path):
 
     _check(project, ["cedar", "maple"], [
         _code("cedar", "core.py", CORE), _visible("maple"), _goodhart("maple"),
-    ], [("cedar", "visible"), ("cedar", "goodhart"), ("maple", "implementation")])
+    ], [("cedar", "visible_test"), ("cedar", "goodhart_test"), ("maple", "implementation")])
     assert not (tmp_path / "src/maple").exists()
 
 
@@ -190,14 +205,14 @@ def test_visible_metadata_cannot_replace_missing_executable(cedar):
     cedar.test_code_path("cedar").unlink()
     _check(cedar, ["cedar"], [
         _code("cedar", "core.py", CORE), _goodhart("cedar"),
-    ], [("cedar", "visible")])
+    ], [("cedar", "visible_test")])
 
 
 def test_goodhart_metadata_cannot_replace_missing_executable(cedar):
     cedar.goodhart_test_code_path("cedar").unlink()
     _check(cedar, ["cedar"], [
         _code("cedar", "core.py", CORE), _visible("cedar"),
-    ], [("cedar", "goodhart")])
+    ], [("cedar", "goodhart_test")])
 
 
 def test_empty_source_directory_is_missing_implementation(cedar):
@@ -257,7 +272,7 @@ def test_non_source_alone_cannot_supply_implementation(tmp_path, language, name)
     project.config_path.write_text(f"language: {language}\n")
     _write(project.impl_src_dir("birch"), name, b"sample")
     _check(project, ["birch"], [], [
-        ("birch", "implementation"), ("birch", "visible"), ("birch", "goodhart"),
+        ("birch", "implementation"), ("birch", "visible_test"), ("birch", "goodhart_test"),
     ])
 
 
@@ -267,21 +282,72 @@ def test_project_language_selects_source_extension(tmp_path, language, name):
     project.config_path.write_text(f"language: {language}\n")
     _write(project.impl_src_dir("birch"), name, b"// birch\r\n")
     _check(project, ["birch"], [_code("birch", name, b"// birch\r\n")], [
-        ("birch", "visible"), ("birch", "goodhart"),
+        ("birch", "visible_test"), ("birch", "goodhart_test"),
     ])
 
 
 def _guard_reads(guard, *targets):
     # Detect a read even if the resulting digest is later discarded.
     original = io.open
+    original_os_open = os.open
+    directories = {}
 
     def guarded(path, *args, **kwargs):
         if isinstance(path, (str, Path)):
             assert Path(path).resolve() not in targets
         return original(path, *args, **kwargs)
 
+    def guarded_os_open(path, flags, *args, dir_fd=None, **kwargs):
+        # The collector opens each segment relative to its parent descriptor.
+        candidate = Path(os.fsdecode(path))
+        if dir_fd is not None:
+            candidate = directories[dir_fd] / candidate
+        assert candidate.resolve() not in targets
+        fd = original_os_open(path, flags, *args, dir_fd=dir_fd, **kwargs)
+        if flags & os.O_DIRECTORY:
+            directories[fd] = candidate
+        return fd
+
     guard.setattr(io, "open", guarded)
     guard.setattr("builtins.open", guarded)
+    guard.setattr(os, "open", guarded_os_open)
+
+
+@pytest.mark.parametrize("location", ["internal", "external", "dangling"])
+def test_linked_config_is_rejected_without_reading_target(tmp_path, monkeypatch, location):
+    project = ProjectManager(tmp_path / "code")
+    _write(project.project_dir, "src/birch/index.ts", b"export const count = 4;\n")
+    root = project.project_dir if location == "internal" else tmp_path
+    target = root / "settings.yaml"
+    if location != "dangling":
+        target.write_text("language: typescript\n")
+    project.config_path.symlink_to(target)
+    before = _snapshot(tmp_path)
+
+    with monkeypatch.context() as guard:
+        _guard_reads(guard, target)
+        with pytest.raises(ValueError, match=r"pact\.yaml.*symlink"):
+            certification_files.collect_certification_files(project, ["birch"])
+    assert _snapshot(tmp_path) == before
+
+
+def test_config_replaced_by_link_before_open_cannot_default_to_python(tmp_path, monkeypatch):
+    project = ProjectManager(tmp_path / "code")
+    config = _write(project.project_dir, "pact.yaml", b"language: typescript\n")
+    target = _write(tmp_path, "settings.yaml", b"language: python\n")
+    real_open = os.open
+
+    def swap_on_open(name, flags, *args, **kwargs):
+        if name == config.name:
+            config.unlink()
+            config.symlink_to(target)
+            assert flags & os.O_NOFOLLOW
+        return real_open(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swap_on_open)
+    with pytest.raises(OSError, match=r"File changed before reading: pact\.yaml"):
+        certification_files.collect_certification_files(project, ["birch"])
+    assert config.readlink() == target
 
 
 def test_external_implementation_link_and_dangling_goodhart_link(tmp_path, monkeypatch):
@@ -297,7 +363,7 @@ def test_external_implementation_link_and_dangling_goodhart_link(tmp_path, monke
     with monkeypatch.context() as guard:
         _guard_reads(guard, target, dangling)
         _check(project, ["elm"], [_visible("elm")], [
-            ("elm", "implementation"), ("elm", "goodhart"),
+            ("elm", "implementation"), ("elm", "goodhart_test"),
         ])
     assert target.read_bytes() == b"outside"
     assert not dangling.exists()
@@ -322,12 +388,12 @@ def test_linked_directory_is_not_traversed(tmp_path, monkeypatch, name, child):
     with monkeypatch.context() as guard:
         _guard_reads(guard, outside / child)
         _check(project, ["elm"], [], [
-            ("elm", "implementation"), ("elm", "visible"), ("elm", "goodhart"),
+            ("elm", "implementation"), ("elm", "visible_test"), ("elm", "goodhart_test"),
         ])
     assert (outside / child).read_bytes() == b"outside"
 
 
-@pytest.mark.parametrize("kind", ["implementation", "visible", "goodhart"])
+@pytest.mark.parametrize("kind", ["implementation", "visible_test", "goodhart_test"])
 @pytest.mark.parametrize("replacement", ["directory", "internal_link"])
 def test_only_regular_files_count(cedar, kind, replacement):
     entries = [
@@ -354,7 +420,7 @@ def test_synced_copy_cannot_replace_missing_audit_executable(tmp_path):
 
     _check(project, ["cedar"], [
         _code("cedar", "core.py", CORE), _goodhart("cedar"),
-    ], [("cedar", "visible")])
+    ], [("cedar", "visible_test")])
 
 
 def test_inventory_does_not_run_tests_or_include_emission(cedar):
