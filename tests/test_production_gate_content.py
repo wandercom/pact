@@ -184,3 +184,30 @@ def test_preflight_preserves_comparisons_without_trigger_or_action(preflight):
 
     assert plan.contingencies[0].id == "  retry  "
     assert plan.contingencies[0].rule == "  If depth < 5 whenever demand > 8, retry once.  "
+
+
+@pytest.mark.parametrize("description", [
+    "Keep latency < 200 ms; verify queued -> ready.",
+    "Keep latency < 200 ms whenever throughput > baseline; record retries>0.",
+    "Keep (latency) < limits[0] while rates[1] > (baseline + 1).",
+])
+def test_gate_comparisons_do_not_create_prompts(ready, capsys, external_item, description):
+    external_item["description"] = description
+    _write_yaml(_pack(ready) / "done_gate.yaml", {"version": "1", "items": [external_item]})
+
+    _validate(ready, capsys, True)
+
+
+@pytest.mark.parametrize("rule", [
+    "Notify [ < owner | team > ] on failure.",
+    "Call contacts[ < owner | team > ].notify() on failure.",
+    "Verify <latency < limit > before release.",
+    "If depth < 5, verify queued -> ready and notify <owner>.",
+])
+def test_preflight_rejects_prompts_that_resemble_comparisons(ready, capsys, preflight, rule):
+    preflight["contingencies"][0]["rule"] = rule
+    _write_yaml(_pack(ready) / "preflight.yaml", preflight)
+
+    report = _validate(ready, capsys, False)
+
+    _assert_field_error(report, "preflight", "contingencies.0.rule")

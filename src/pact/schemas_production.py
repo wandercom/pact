@@ -96,31 +96,39 @@ def _validate_gate_text(value: str, info: ValidationInfo) -> str:
     text = value.strip()
     if not text or text.casefold() in {"todo", "tbd", "fixme", "na", "n/a", "placeholder"}:
         raise ValueError("Must not be blank or a placeholder.")
+    if "<" not in text or ">" not in text:
+        return value
 
-    # A prompt can itself contain comparisons. Pair each ">" with its own "<".
-    allow_comparisons = info.field_name in {"description", "rule"}
-    openings: list[bool] = []
-    previous_end = 0
-    for match in re.finditer(r"<>|[<>]=?", text):
-        if match[0] == "<>":
+    operators: set[int] = set()
+    if info.field_name in {"description", "rule"}:
+        # Require a word or number on each side. The lookahead lets chained
+        # comparisons share an operand, as in "low < value > high".
+        for match in re.finditer(r"(?<!\S)(\S+)\s+([<>]=?|->|=>)(?=\s+(\S+))", text):
+            left, _, right = match.groups()
+            if left[-1] in "([{" or right[0] in ")]}":
+                continue
+            if re.search(r"\w", left) and re.search(r"\w", right):
+                operators.add(match.start(2))
+
+    # Track a prompt separately so an inner comparison cannot consume its
+    # closing bracket, as in "<latency < limit > before release".
+    prompt_open = False
+    openings = 0
+    for match in re.finditer(r"<>|->|=>|[<>]", text):
+        sign = match[0]
+        if sign == "<>":
             continue
-        start, end = match.span()
-        # Both signs in "x < a whenever y >= b" stand between operands.
-        is_operator = (
-            allow_comparisons
-            and start > 0
-            and end < len(text)
-            and text[start - 1].isspace()
-            and text[end].isspace()
-            and not text[previous_end:start].isspace()
-        )
-        if text[start] == "<":
-            openings.append(is_operator)
+        is_operator = match.start() in operators
+        if sign == "<":
+            openings += 1
+            if not is_operator:
+                prompt_open = True
         elif openings:
-            opening_is_operator = openings.pop()
-            if not (opening_is_operator and is_operator):
+            if sign in {"->", "=>"} and (is_operator or not prompt_open):
+                continue
+            if prompt_open or not is_operator:
                 raise ValueError("Must not contain an angle-bracketed placeholder.")
-        previous_end = end
+            openings -= 1
     return value
 
 
