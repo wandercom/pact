@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -292,12 +293,157 @@ def test_escaped_newlines_do_not_shift_method_spans(tmp_path):
         b"class Grid:\n    def ij():\n        pass\n"
         b"# \\\n# end\n"
     )
-    module = _Node("module", _python_class("Grid", 3, _function("ij", 4)), text=source)
+    decoded = source.decode("unicode_escape").encode("utf-8")
+    module = _Node("module", _python_class("Grid", 4, _function("ij", 5)), text=decoded)
 
-    symbols = _parse_python(tmp_path, source, source, module)
+    symbols = _parse_python(tmp_path, source, decoded, module)
 
     assert _function_owners(symbols) == [("ij", "Grid", "class")]
     assert [(s.start_line, s.end_line) for s in symbols] == [(3, 5), (4, 5)]
+
+
+@pytest.mark.parametrize("header, newline, owners", [
+    (b"# coding: unicode_escape", b"\n", [("keep", "Grid", "class"), ("send", "", "")]),
+    (b"# coding=UNICODE-ESCAPE", b"\r\n", [("keep", "Grid", "class"), ("send", "", "")]),
+    (b"# coding: utf-8", b"\n", [("keep", "", ""), ("send", "Grid", "class")]),
+])
+def test_escaped_newlines_change_which_global_is_in_a_comment(tmp_path, header, newline, owners):
+    source = (
+        header + b"\nclass Grid:\n"
+        b"    # \\n    global send\n"
+        b"    # \\\n    global keep\n"
+        b"    def keep(self):\n        pass\n"
+        b"    @staticmethod\n    def send():\n        pass\n"
+    ).replace(b"\n", newline)
+    (tmp_path / "grid.py").write_bytes(source)
+
+    def parse(data):
+        # Only the declaration on its own line is visible to the parser.
+        declaration, = [
+            _declaration("global", number, line.split()[1].decode())
+            for number, line in enumerate(data.splitlines(), 1)
+            if line.startswith(b"    global ")
+        ]
+        grid = _python_class(
+            "Grid", 2, declaration,
+            _function("keep", 6),
+            _function("send", 9, decorator="staticmethod"),
+        )
+        return SimpleNamespace(root_node=_Node("module", grid, text=data))
+
+    with (
+        patch("pact.tool_index._HAS_TREE_SITTER", True),
+        patch("pact.tool_index._get_tree_sitter_language", return_value=object()),
+        patch("pact.tool_index.Parser", create=True) as parser,
+    ):
+        parser.return_value.parse.side_effect = parse
+        symbols = run_tree_sitter(tmp_path)
+
+    assert _function_owners(symbols) == owners
+    assert [(s.start_line, s.end_line) for s in symbols] == [(2, 10), (6, 7), (9, 10)]
+
+
+def test_escaped_newline_hides_global_and_joins_method_body(tmp_path):
+    source = (
+        b"# coding: unicode_escape\nclass Grid:\n"
+        b"    # \\\n    global keep\n"
+        b"    def keep(self):\\\n        pass\n"
+    )
+    decoded = source.decode("unicode_escape").encode("utf-8")
+    body = _Node("block", text="pass", line=4)
+    body.end_point = (3, len(decoded.splitlines()[3]))
+    grid = _python_class("Grid", 2, _function("keep", 4, body))
+
+    symbols = _parse_python(tmp_path, source, decoded, _Node("module", grid, text=decoded))
+
+    assert _function_owners(symbols) == [("keep", "Grid", "class")]
+    assert [(s.start_line, s.end_line) for s in symbols] == [(2, 6), (5, 6)]
+
+
+def test_method_ending_at_repeated_joins_keeps_its_last_token_line(tmp_path):
+    source = (
+        b"# coding: unicode_escape\nclass Grid:\n"
+        b"    # \\\n    global keep\n"
+        b"    def keep(self): return '\\u03c0'\\\n\\\n\n"
+        b"    def after(self):\n        pass\n"
+    )
+    decoded = source.decode("unicode_escape").encode("utf-8")
+    body = _Node("block", text="return 'π'", line=4)
+    body.end_point = (3, len(decoded.splitlines()[3]))
+    grid = _python_class("Grid", 2, _function("keep", 4, body), _function("after", 5))
+
+    symbols = _parse_python(tmp_path, source, decoded, _Node("module", grid, text=decoded))
+
+    assert _function_owners(symbols) == [("keep", "Grid", "class"), ("after", "Grid", "class")]
+    assert [(s.start_line, s.end_line) for s in symbols] == [(2, 9), (5, 5), (8, 9)]
+
+
+@pytest.mark.parametrize("codec, suffix", [
+    ("idna", b""),
+    ("unicode_escape", b"# \\x"),
+])
+def test_buffered_or_incomplete_decoding_keeps_original_lines(tmp_path, codec, suffix):
+    source = (
+        f"# coding: {codec}\r\n".encode()
+        + b"class Grid:\r\n    def keep(self):\r\n        pass\r\n" + suffix
+    )
+    module = _Node("module", _python_class("Grid", 2, _function("keep", 3)), text=source)
+
+    symbols = _parse_python(tmp_path, source, source, module)
+
+    assert _function_owners(symbols) == [("keep", "Grid", "class")]
+    assert [(s.start_line, s.end_line) for s in symbols] == [(2, 4), (3, 4)]
+
+
+def test_hz_continuation_keeps_global_in_comment(tmp_path):
+    source = (
+        b"# coding: HZ\r\nclass Grid:\r\n"
+        b"    # ~\r\n    global keep\r\n"
+        b"    def keep(self):\r\n        pass\r\n"
+    )
+    decoded = source.replace(b"\r\n", b"\n").decode("hz").encode("utf-8")
+    module = _Node("module", _python_class("Grid", 2, _function("keep", 4)), text=decoded)
+
+    symbols = _parse_python(tmp_path, source, decoded, module)
+
+    assert _function_owners(symbols) == [("keep", "Grid", "class")]
+    assert [(s.start_line, s.end_line) for s in symbols] == [(2, 6), (5, 6)]
+
+
+@pytest.mark.parametrize("codec, escape, newline", [
+    ("raw_unicode_escape", b"\\u000a", b"\r"),
+    ("utf-7", b"+AAo-", b"\n"),
+])
+def test_inserted_newline_exposes_nonlocal_without_shifting_definitions(
+    tmp_path, codec, escape, newline,
+):
+    source = newline.join([
+        f"# coding: {codec}".encode(),
+        b"def factory():",
+        b"    send = None",
+        b"    class Grid:",
+        b"        # " + escape + b"        nonlocal send",
+        b"        def keep(self):",
+        b"            pass",
+        b"        @staticmethod",
+        b"        def send():",
+        b"            pass",
+    ])
+    decoded = source.replace(newline, b"\n").decode(codec).encode("utf-8")
+    grid = _python_class(
+        "Grid", 4,
+        _declaration("nonlocal", 6, "send"),
+        _function("keep", 7),
+        _function("send", 10, decorator="staticmethod"),
+    )
+    module = _Node("module", _function("factory", 2, grid), text=decoded)
+
+    symbols = _parse_python(tmp_path, source, decoded, module)
+
+    assert _function_owners(symbols) == [
+        ("factory", "", ""), ("keep", "Grid", "class"), ("send", "", ""),
+    ]
+    assert [(s.start_line, s.end_line) for s in symbols] == [(2, 10), (4, 10), (6, 7), (9, 10)]
 
 
 def test_ordinary_method_in_exception_handler_belongs_to_class():

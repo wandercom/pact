@@ -22,6 +22,7 @@ import subprocess
 import tempfile
 import tokenize
 import unicodedata
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 
 from pact.schemas_testgen import (
@@ -410,25 +411,74 @@ def _python_source_encoding(source: bytes) -> str:
     return "utf-8"
 
 
-def _python_tree_source(source: bytes) -> tuple[bytes, str]:
-    """Give tree-sitter UTF-8 and tell the walker how to read the resulting nodes."""
+class _PythonLineMap:
+    """Track only the newlines a Python source codec inserts or consumes."""
+
+    def __init__(self) -> None:
+        self.inserted: list[int] = []
+        self.joined: list[tuple[int, int]] = []
+        self.row = self.column = 0
+
+    def record(self, line: bytes, decoded: bytes) -> None:
+        # A surviving physical newline advances both rows. Only extra breaks
+        # advance the parser's row without advancing the source line.
+        newline = line.endswith(b"\n")
+        preserved = newline and decoded.endswith(b"\n")
+        breaks = decoded.count(b"\n")
+        extra = breaks - int(preserved)
+        if extra:
+            self.inserted.extend(range(self.row + 1, self.row + extra + 1))
+        if breaks:
+            self.row += breaks
+            self.column = len(decoded) - decoded.rindex(b"\n") - 1
+        else:
+            self.column += len(decoded)
+        if newline and not preserved:
+            # A join can fall mid-row. Tree-sitter columns count UTF-8 bytes.
+            self.joined.append((self.row, self.column))
+
+    def source_line(self, point, *, end: bool = False) -> int:
+        # A token ending exactly at a join belongs to the preceding line.
+        count_joins = bisect_left if end else bisect_right
+        row = point[0]
+        return row + 1 + count_joins(self.joined, tuple(point)) - bisect_right(self.inserted, row)
+
+
+def _python_tree_source(source: bytes) -> tuple[bytes, str, _PythonLineMap | None]:
+    """Decode for tree-sitter and map its positions back to physical lines."""
     encoding = _python_source_encoding(source)
     if encoding in ("utf-8", "utf-8-sig"):
-        return source, "utf-8"
+        return source, "utf-8", None
     try:
+        # Python normalizes newlines before decoding line continuations.
+        # Preserve ordinary CRLF input when the codec leaves it intact.
+        raw = source
+        if b"\r" in source:
+            lf = source.replace(b"\r\n", b"\n")
+            if b"\r" in lf or codecs.lookup(encoding).name in ("unicode-escape", "hz"):
+                raw = lf.replace(b"\r", b"\n")
         decoder = codecs.getincrementaldecoder(encoding)()
         converted = bytearray()
-        lines = io.BytesIO(source)
+        line_map = _PythonLineMap()
+        lines = io.BytesIO(raw)
         for line in lines:
-            text = decoder.decode(line, final=lines.tell() == len(source))
-            # Escape codecs can insert or consume newlines and shift definition spans.
-            if text.count("\n") != line.count(b"\n"):
-                return source, encoding
-            converted.extend(text.encode("utf-8"))
+            text = decoder.decode(line, final=lines.tell() == len(raw))
+            if decoder.getstate()[0]:
+                # A buffered line (e.g. IDNA) is not a line continuation.
+                return source, encoding, None
+            data = text.encode("utf-8")
+            converted.extend(data)
+            line_map.record(line, data)
     except (LookupError, UnicodeError):
         # Incomplete files can still have individually decodable identifiers.
-        return source, encoding
-    return bytes(converted), "utf-8"
+        return source, encoding, None
+    return bytes(converted), "utf-8", line_map
+
+
+def _definition_lines(node, line_map: _PythonLineMap | None) -> tuple[int, int]:
+    if line_map is None:
+        return node.start_point[0] + 1, node.end_point[0] + 1
+    return line_map.source_line(node.start_point), line_map.source_line(node.end_point, end=True)
 
 
 def _identifier_text(node, encoding: str) -> str:
@@ -480,6 +530,7 @@ def _walk_tree_sitter(
     node, rel_path: str, symbols: list[TreeSitterSymbol],
     python_scope: tuple[str, set[str]] | None = None,
     encoding: str | None = None,
+    line_map: _PythonLineMap | None = None,
 ) -> None:
     """Recursively walk a tree-sitter AST and extract definitions."""
     if encoding is None:
@@ -529,11 +580,12 @@ def _walk_tree_sitter(
                         parent_kind = "impl"
                         break
 
+            start_line, end_line = _definition_lines(node, line_map)
             symbols.append(TreeSitterSymbol(
                 name=name,
                 file_path=rel_path,
-                start_line=node.start_point[0] + 1,
-                end_line=node.end_point[0] + 1,
+                start_line=start_line,
+                end_line=end_line,
                 kind="function_definition",
                 parent=parent_name,
                 parent_kind=parent_kind,
@@ -553,11 +605,12 @@ def _walk_tree_sitter(
             python_scope = (name, _python_external_names(node, name, encoding))
 
         if name:
+            start_line, end_line = _definition_lines(node, line_map)
             symbols.append(TreeSitterSymbol(
                 name=name,
                 file_path=rel_path,
-                start_line=node.start_point[0] + 1,
-                end_line=node.end_point[0] + 1,
+                start_line=start_line,
+                end_line=end_line,
                 kind=node.type if node.type in ("struct_item", "enum_item", "trait_item") else "class_definition",
             ))
 
@@ -579,7 +632,7 @@ def _walk_tree_sitter(
 
     # Recurse into children
     for child in node.children:
-        _walk_tree_sitter(child, rel_path, symbols, python_scope, encoding)
+        _walk_tree_sitter(child, rel_path, symbols, python_scope, encoding, line_map)
 
 
 def run_tree_sitter(root: Path, language: str = "python") -> list[TreeSitterSymbol]:
@@ -623,8 +676,9 @@ def run_tree_sitter(root: Path, language: str = "python") -> list[TreeSitterSymb
                 continue
 
             encoding = "utf-8"
+            line_map = None
             if language == "python":
-                source, encoding = _python_tree_source(source)
+                source, encoding, line_map = _python_tree_source(source)
 
             try:
                 tree = parser.parse(source)
@@ -636,7 +690,9 @@ def run_tree_sitter(root: Path, language: str = "python") -> list[TreeSitterSymb
             except ValueError:
                 rel_path = str(fpath)
 
-            _walk_tree_sitter(tree.root_node, rel_path, symbols, encoding=encoding)
+            _walk_tree_sitter(
+                tree.root_node, rel_path, symbols, encoding=encoding, line_map=line_map,
+            )
 
     logger.info("tree-sitter: %d symbols from %s", len(symbols), root)
     return symbols
