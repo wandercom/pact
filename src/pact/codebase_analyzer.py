@@ -11,6 +11,7 @@ import ast
 import logging
 import os
 import re
+import sys
 import textwrap
 import posixpath
 from pathlib import Path
@@ -78,8 +79,6 @@ def _resolve_file_list(
     - An existing **directory** → return ``None`` (caller should use as subtree root)
     - Otherwise → return ``None``
     """
-    import sys
-
     if value == "-":
         return [line.strip() for line in sys.stdin if line.strip()]
 
@@ -2135,14 +2134,49 @@ def _assign_risk_levels(
 # ── Main Orchestrator ──────────────────────────────────────────────
 
 
+def _read_index_config(path: Path) -> bytes:
+    """Read one snapshot, even when pact.yaml is a named pipe."""
+    import stat
+    import time
+
+    def opener(name: str, flags: int) -> int:
+        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
+
+    with open(path, "rb", buffering=0, opener=opener) as stream:
+        mode = os.fstat(stream.fileno()).st_mode
+        if stat.S_ISREG(mode):
+            return stream.read()
+        if not stat.S_ISFIFO(mode):
+            return b""
+
+        # A nonblocking FIFO returns b"" before a writer connects and at EOF,
+        # and None while a connected writer has no bytes ready. Never parse a
+        # stalled writer's partial document: a later key can still opt out.
+        data = bytearray()
+        last_read = time.monotonic()
+        while True:
+            chunk = stream.read(65536)
+            if chunk:
+                data.extend(chunk)
+                last_read = time.monotonic()
+                continue
+            if chunk == b"" and data:
+                return bytes(data)
+            if time.monotonic() - last_read >= 1:
+                if chunk is None:
+                    raise TimeoutError("Timed out reading pact.yaml from a named pipe")
+                return b""
+            time.sleep(0.01)
+
+
 def _tool_index_enabled(root: Path) -> bool:
     """Only a YAML boolean false in the analyzed project's pact.yaml opts out."""
     config_path = root / "pact.yaml"
-    if not config_path.is_file():
+    if not config_path.is_file() and not config_path.is_fifo():
         return True
 
     try:
-        data = config_path.read_bytes()
+        data = _read_index_config(config_path)
     except FileNotFoundError:
         # The config was removed between the file check and the open.
         return True
@@ -2155,7 +2189,8 @@ def _tool_index_enabled(root: Path) -> bool:
     # Honor an explicit byte order mark. Otherwise match load_project_config
     # first, since Shift-JIS bytes can also parse as UTF-8 with different keys.
     has_bom = data.startswith((codecs.BOM_UTF8, codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
-    encoding = locale.getpreferredencoding(False)
+    # Match open() without the EncodingWarning from getpreferredencoding().
+    encoding = "utf-8" if sys.flags.utf8_mode else locale.getencoding()
     try:
         config = yaml.safe_load(data if has_bom else data.decode(encoding))
     except (UnicodeDecodeError, yaml.YAMLError):

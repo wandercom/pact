@@ -4,20 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import fcntl
 import json
+import os
 import subprocess
 import sys
 import textwrap
+from concurrent.futures import ThreadPoolExecutor
+from functools import partialmethod
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
 
+import pact
 from pact.adopt import adopt_codebase
 from pact.codebase_analyzer import analyze_codebase
 from pact.schemas_testgen import CodebaseAnalysis, ToolIndex
 from pact.test_gen import run_test_gen
 from tests.test_test_gen_sequences import OUTPUT, _plan
+
+
+# Subprocesses must exercise the same Pact checkout that pytest imported.
+PACT_SRC = str(Path(pact.__file__).parents[1])
 
 
 @pytest.fixture
@@ -29,12 +38,12 @@ def index_builder(monkeypatch):
 
 @pytest.fixture
 def disabled_project(tmp_path: Path) -> Path:
-    (tmp_path / "pact.yaml").write_text("tool_index_enabled: false\n")
+    (tmp_path / "pact.yaml").write_text("tool_index_enabled: false\n", encoding="utf-8")
     return tmp_path
 
 
 def _saved_analysis(project: Path) -> CodebaseAnalysis:
-    return CodebaseAnalysis.model_validate_json((project / OUTPUT / "analysis.json").read_text())
+    return CodebaseAnalysis.model_validate_json((project / OUTPUT / "analysis.json").read_bytes())
 
 
 def test_disabled_index_preserves_python_coverage(disabled_project, index_builder):
@@ -63,15 +72,18 @@ def test_disabled_index_preserves_python_coverage(disabled_project, index_builde
     assert analysis.tool_index is None
 
 
-def test_disabled_typescript_adoption_respects_include(disabled_project, index_builder):
+def _check_typescript_adoption(disabled_project, index_builder):
     lib = disabled_project / "lib"
     lib.mkdir()
-    (lib / "compass.ts").write_text("export function turn(): number { return 90; }\n")
-    (disabled_project / "outside.ts").write_text("export function wait(): void {}\n")
+    (lib / "compass.ts").write_bytes(b"export function turn(): number { return 90; }\n")
+    (disabled_project / "outside.ts").write_bytes(b"export function wait(): void {}\n")
 
-    result = asyncio.run(adopt_codebase(
-        disabled_project, language="typescript", include=["lib"], dry_run=True,
-    ))
+    # Adoption writes an em dash in both .gitattributes and the dry-run state.
+    # Keep those writes independent of the host without changing config reads.
+    with patch.object(Path, "write_text", partialmethod(Path.write_text, encoding="utf-8")):
+        result = asyncio.run(adopt_codebase(
+            disabled_project, language="typescript", include=["lib"], dry_run=True,
+        ))
 
     assert result.dry_run
     assert result.total_functions == 1
@@ -86,6 +98,43 @@ def test_disabled_typescript_adoption_respects_include(disabled_project, index_b
     assert analysis.tool_index is None
 
 
+def test_disabled_typescript_adoption_respects_include(disabled_project, index_builder):
+    _check_typescript_adoption(disabled_project, index_builder)
+
+
+@pytest.mark.parametrize("utf8", ["1", "0"], ids=["utf8", "ascii"])
+def test_typescript_adoption_host_encoding(disabled_project, utf8):
+    # Exercise the same preview and assertions without changing pytest's locale.
+    root = Path(__file__).resolve().parents[1]
+    script = textwrap.dedent("""\
+        import codecs
+        from pathlib import Path
+        from unittest.mock import patch
+        from pact.schemas_testgen import ToolIndex
+        from tests.test_analyzer_index_opt_out import _check_typescript_adoption
+
+        index = ToolIndex(kindex_context="sample index")
+        with patch("pact.tool_index.build_tool_index", return_value=index) as builder:
+            _check_typescript_adoption(Path.cwd(), builder)
+        with open("pact.yaml") as config:
+            print(codecs.lookup(config.encoding).name)
+    """)
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        cwd=disabled_project,
+        env={
+            "LC_ALL": "en_US.US-ASCII",
+            "PYTHONCOERCECLOCALE": "0",
+            "PYTHONUTF8": utf8,
+            "PYTHONPATH": os.pathsep.join([PACT_SRC, str(root)]),
+        },
+        capture_output=True, encoding="utf-8",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == ("utf-8" if utf8 == "1" else "ascii")
+
+
 def test_disabled_test_gen_preview_plans_uncovered_function(disabled_project, index_builder):
     (disabled_project / "sort_jars.py").write_text("def sort_jars(jars): return sorted(jars)\n")
 
@@ -95,6 +144,9 @@ def test_disabled_test_gen_preview_plans_uncovered_function(disabled_project, in
     assert result.contracts_generated == result.tests_generated == 0
     assert _plan(disabled_project) == {"sort_jars": {"sort_jars"}}
     analysis = _saved_analysis(disabled_project)
+    source, = analysis.source_files
+    assert source.path == "sort_jars.py"
+    assert [func.name for func in source.functions] == ["sort_jars"]
     entry, = analysis.coverage.entries
     assert entry.file_path == "sort_jars.py"
     assert entry.function_name == "sort_jars"
@@ -138,7 +190,7 @@ def test_test_gen_reads_utf8_config_in_ascii_locale(tmp_path, setting, calls):
             "LC_ALL": "en_US.US-ASCII",
             "PYTHONCOERCECLOCALE": "0",
             "PYTHONUTF8": "0",
-            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+            "PYTHONPATH": PACT_SRC,
         },
         capture_output=True, text=True,
     )
@@ -152,9 +204,15 @@ def test_test_gen_reads_utf8_config_in_ascii_locale(tmp_path, setting, calls):
     assert _saved_analysis(project).tool_index == expected
 
 
+def _simulate_locale(monkeypatch, encoding):
+    # Simulate locale mode even if the test interpreter forces UTF-8.
+    monkeypatch.setattr("locale.getencoding", lambda: encoding)
+    if sys.flags.utf8_mode:
+        monkeypatch.setattr("pact.codebase_analyzer.sys", Mock(flags=Mock(utf8_mode=0)))
+
+
 def test_index_setting_still_accepts_local_encoding(tmp_path, monkeypatch, index_builder):
-    # Simulate a Latin-1 locale even on hosts with only UTF-8 locales installed.
-    monkeypatch.setattr("locale.getpreferredencoding", lambda do_setlocale=True: "latin-1")
+    _simulate_locale(monkeypatch, "latin-1")
     config = tmp_path / "pact.yaml"
     config.write_text("tool_index_enabled: true\nreadiness:\n  notes: café\n", encoding="latin-1")
 
@@ -177,7 +235,7 @@ def test_index_setting_prefers_shift_jis_locale(
     tmp_path, monkeypatch, index_builder, config, calls,
 ):
     # Simulate ja_JP.SJIS on CI. As UTF-8, the note ends in an escaped quote.
-    monkeypatch.setattr("locale.getpreferredencoding", lambda do_setlocale=True: "shift_jis")
+    _simulate_locale(monkeypatch, "shift_jis")
     (tmp_path / "bell.py").write_text("def ring(): return 1\n")
     (tmp_path / "pact.yaml").write_bytes(config.encode("shift_jis"))
 
@@ -199,13 +257,107 @@ def test_index_setting_reads_yaml_in_latin1_locale(
     tmp_path, monkeypatch, index_builder, config, calls,
 ):
     # Latin-1 accepts every byte, including BOMs and YAML-invalid control characters.
-    monkeypatch.setattr("locale.getpreferredencoding", lambda do_setlocale=True: "latin-1")
+    _simulate_locale(monkeypatch, "latin-1")
     (tmp_path / "pact.yaml").write_bytes(config)
 
     analysis = analyze_codebase(tmp_path)
 
     assert index_builder.call_count == calls
     assert analysis.tool_index == (index_builder.return_value if calls else None)
+
+
+@pytest.mark.parametrize("setting, calls", [("true", 1), ("false", 0)])
+def test_index_setting_with_encoding_warning_as_error(tmp_path, setting, calls):
+    (tmp_path / "bell.py").write_text("def ring(): return 1\n", encoding="utf-8")
+    (tmp_path / "pact.yaml").write_text(f"tool_index_enabled: {setting}\n", encoding="utf-8")
+    script = textwrap.dedent("""\
+        from unittest.mock import patch
+        from pact.codebase_analyzer import analyze_codebase
+        from pact.schemas_testgen import ToolIndex
+
+        index = ToolIndex(kindex_context="sample index")
+        with patch("pact.tool_index.build_tool_index", return_value=index) as builder:
+            analysis = analyze_codebase(".")
+        print(builder.call_count)
+        print(analysis.model_dump_json())
+    """)
+    result = subprocess.run(
+        [sys.executable, "-B", "-X", "warn_default_encoding", "-W", "error:UTF-8", "-c", script],
+        cwd=tmp_path,
+        env={"PYTHONPATH": PACT_SRC},
+        capture_output=True, encoding="utf-8",
+    )
+
+    assert result.returncode == 0, result.stderr
+    count, output = result.stdout.splitlines()
+    analysis = CodebaseAnalysis.model_validate_json(output)
+    assert [entry.function_name for entry in analysis.coverage.entries] == ["ring"]
+    assert int(count) == calls
+    assert analysis.tool_index == (ToolIndex(kindex_context="sample index") if calls else None)
+
+
+def _analyze_with_pipe(pipe: Path, data: bytes) -> CodebaseAnalysis:
+    (pipe.parent / "bell.py").write_text("def ring(): return 1\n", encoding="utf-8")
+    os.mkfifo(pipe)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(pipe.write_bytes, data)
+        try:
+            return analyze_codebase(pipe.parent)
+        finally:
+            # Drain any leftover bytes so a skipped pipe can't strand the writer.
+            with os.fdopen(os.open(pipe, os.O_RDONLY | os.O_NONBLOCK), "rb") as reader:
+                while not writer.done():
+                    reader.read()
+                assert writer.result() == len(data)
+
+
+@pytest.mark.parametrize("setting, calls", [("false", 0), ("true", 1), ("null", 1)])
+def test_index_setting_from_named_pipe(tmp_path, index_builder, setting, calls):
+    data = f"tool_index_enabled: {setting}\n".encode()
+    analysis = _analyze_with_pipe(tmp_path / "pact.yaml", data)
+
+    assert [entry.function_name for entry in analysis.coverage.entries] == ["ring"]
+    assert index_builder.call_count == calls
+    assert analysis.tool_index == (index_builder.return_value if calls else None)
+
+
+def test_empty_pipe_keeps_automatic_indexing(tmp_path, index_builder):
+    analysis = _analyze_with_pipe(tmp_path / "pact.yaml", b"")
+
+    index_builder.assert_called_once_with(tmp_path.resolve(), "python", function_names=["ring"])
+    assert analysis.tool_index == index_builder.return_value
+
+
+@pytest.mark.parametrize("first, last, calls", [("true", "false", 0), ("false", "true", 1)])
+def test_linked_pipe_uses_last_setting_across_reads(tmp_path, index_builder, first, last, calls):
+    pipe = tmp_path / "settings"
+    (tmp_path / "pact.yaml").symlink_to(pipe.name)
+    data = f"tool_index_enabled: {first}\n# {'x' * 65536}\ntool_index_enabled: {last}\n"
+
+    analysis = _analyze_with_pipe(pipe, data.encode())
+
+    assert index_builder.call_count == calls
+    assert analysis.tool_index == (index_builder.return_value if calls else None)
+
+
+def test_enabled_pipe_with_high_file_descriptor(tmp_path, index_builder):
+    # A busy process can open the pipe beyond select()'s descriptor limit.
+    original_open = os.open
+    limit = os.sysconf("SC_OPEN_MAX")
+    minimum = limit - 1 if 0 < limit <= 1024 else 1024
+
+    def open_high(path, flags, *args, **kwargs):
+        fd = original_open(path, flags, *args, **kwargs)
+        try:
+            return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, minimum)
+        finally:
+            os.close(fd)
+
+    with patch("os.open", open_high):
+        analysis = _analyze_with_pipe(tmp_path / "pact.yaml", b"tool_index_enabled: true\n")
+
+    index_builder.assert_called_once_with(tmp_path.resolve(), "python", function_names=["ring"])
+    assert analysis.tool_index == index_builder.return_value
 
 
 def test_disabled_project_ignores_enabled_working_directory(tmp_path, monkeypatch, index_builder):
