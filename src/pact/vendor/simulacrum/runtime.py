@@ -2,8 +2,8 @@
 """Local Jeremy-simulacrum CLI — two-phase classifier dispatch.
 
 Vendored from jmcentire/simulacrum origin/main@1dc4ccf3 under the MIT license.
-Pact's only behavioral change is making the optional generalist branch truly
-optional so specialist review requires only Anthropic.
+Pact makes the generalist branch optional and passes review claims literally
+even when a configured command forwards them to this parser.
 
   Phase 1 — classify: Anthropic claude-sonnet-4-5 classifies the latest
             user turn as GENERALIST (autobiographical / pure recall) or
@@ -373,7 +373,11 @@ def call_simulacrum(question, history, temperature=0.7) -> dict:
 # ---- CLI ----
 
 def main():
+    # A review must reach call_simulacrum. Even a configured help option
+    # must not exit successfully with usage text in place of a response.
+    review = os.environ.get("_PACT_SIMULACRUM_REVIEW") == "1"
     parser = argparse.ArgumentParser(
+        add_help=not review,
         description="Run an idea past the Jeremy-simulacrum (v9.2 two-phase). "
                     "Classifies the question, then dispatches to v7-bare (recall) "
                     "or v9.1 (content generation / adversarial / continuation).",
@@ -387,7 +391,10 @@ def main():
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--quiet", action="store_true",
                         help="Suppress dispatch diagnostics on stderr.")
-    args = parser.parse_args()
+    argv = sys.argv[1:]
+    if review and argv[-2:-1] == ["--quiet"]:
+        argv.insert(-1, "--")
+    args = parser.parse_args(argv)
 
     history = None
     if args.history_stdin:
