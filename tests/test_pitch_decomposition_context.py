@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -107,11 +109,14 @@ def test_affordances_without_places():
     board = Breadboard(affordances=[
         Affordance(name="Pin", description="Keep this row visible"),
         Affordance(name="Release"),
+        Affordance(name="Hide", description="Collapse this row"),
     ])
     context = _context(solution_breadboard=board)
     assert "Pin" in context
     assert "Keep this row visible" in context
     assert "Release" in context
+    assert "Pin — Keep this row visible" in context
+    assert "Hide — Collapse this row" in context
     assert "None" not in context
 
 
@@ -120,17 +125,27 @@ def test_connection_keeps_flow_and_description(with_places):
     places = [
         Place(name="Tray", description="Pending leaves"),
         Place(name="Shelf", description="Stored leaves"),
+        Place(name="Desk", description="Reviewed leaves"),
+        Place(name="Box", description="Archived leaves"),
     ] if with_places else []
     board = Breadboard(
         places=places,
-        connections=[Connection(
-            from_place="Tray", to_place="Shelf", affordance="Move",
-            description="Move selected leaves",
-        )],
+        connections=[
+            Connection(
+                from_place="Tray", to_place="Shelf", affordance="Move",
+                description="Move selected leaves",
+            ),
+            Connection(
+                from_place="Desk", to_place="Box", affordance="File",
+                description="Archive reviewed leaves",
+            ),
+        ],
     )
     context = _context(solution_breadboard=board)
     assert "Tray -> Shelf (Move)" in context
     assert "Move selected leaves" in context
+    assert "Tray -> Shelf (Move) — Move selected leaves" in context
+    assert "Desk -> Box (File) — Archive reviewed leaves" in context
     for place in places:
         assert context.count(place.name) == 2
         assert place.description is not None
@@ -215,6 +230,8 @@ def claude_exec():
 
 def _process(stdout=b"", stderr=b"", returncode=0):
     proc = MagicMock(spec=asyncio.subprocess.Process, pid=1234, returncode=returncode)
+    proc.stdin = MagicMock(spec=asyncio.StreamWriter)
+    proc.stdin.transport.get_write_buffer_size.return_value = 0
     proc.communicate.return_value = (stdout, stderr)
     return proc
 
@@ -311,6 +328,52 @@ def test_final_timeout_stops_without_charging(budget, claude_exec):
     claude_exec.assert_awaited_once()
     proc.kill.assert_called_once()
     proc.wait.assert_awaited_once()
+    assert budget.project_tokens == (0, 0)
+
+
+@pytest.mark.parametrize("size", [10, 1_046_240], ids=["drained", "buffered"])
+def test_timeout_when_helper_inherits_stdin(budget, claude_exec, size):
+    # Hold only stdin open in the helper until the test closes a separate pipe.
+    script = """
+import os
+import sys
+
+if os.fork() == 0:
+    os.close(2)
+    os.write(1, b"ready\\n")
+    os.close(1)
+    os.read(int(sys.argv[1]), 1)
+    os._exit(0)
+os.wait()
+"""
+    backend = ClaudeCodeBackend(budget, timeout=1, max_retries=1)
+
+    async def exercise():
+        read_fd, release_fd = os.pipe()
+        proc = None
+        try:
+            proc = await asyncio.subprocess.create_subprocess_exec(
+                sys.executable, "-B", "-c", script, str(read_fd),
+                pass_fds=(read_fd,), env={},
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            claude_exec.return_value = proc
+            async with asyncio.timeout(10):
+                assert await proc.stdout.readline() == b"ready\n"
+                with pytest.raises(RuntimeError, match="claude CLI timed out"):
+                    await backend.assess(Affordance, "A" * size, "Organize the labels.")
+                assert proc.returncode is not None
+                assert proc.stdin.is_closing()
+                assert proc.stdin.transport.get_write_buffer_size() == 0
+        finally:
+            os.close(release_fd)
+            os.close(read_fd)
+            if proc is not None and proc.returncode is None:
+                await proc.wait()
+
+    asyncio.run(exercise())
     assert budget.project_tokens == (0, 0)
 
 

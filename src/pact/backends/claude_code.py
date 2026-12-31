@@ -132,6 +132,10 @@ class ClaudeCodeBackend:
                 self._timeout, proc.pid,
             )
             proc.kill()
+            # A helper can inherit stdin and keep wait() blocked while
+            # the transport tries to flush the rest of the prompt.
+            if proc.stdin is not None and proc.stdin.transport.get_write_buffer_size():
+                proc.stdin.transport.abort()
             await proc.wait()
             raise RuntimeError(
                 f"claude CLI timed out after {self._timeout}s"
