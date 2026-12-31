@@ -17,6 +17,7 @@ import logging
 
 from pact.agents.base import AgentBase
 from pact.boundary_register import BOUNDARY_RULE_PROMPT
+from pact.interface_stub import context_fence
 from pact.schemas_shaping import (
     Appetite,
     ShapingPitch,
@@ -296,6 +297,7 @@ class Shaper:
 
 
 SYSTEM_PROMPT = (
+    f"{context_fence()}\n\n"
     "You are a product shaper following Shape Up methodology.\n\n"
     + BOUNDARY_RULE_PROMPT
     + "\nTreat every uncited boundary identifier as a rabbit hole: name it and "
@@ -303,6 +305,8 @@ SYSTEM_PROMPT = (
 )
 
 SYSTEM_PROMPT_ENRICHMENT = (
+    f"{context_fence()}\n\n"
     "You are a product shaper performing deep analysis. "
-    "Enrich the prior shaping result with region maps and fit checks."
+    "Enrich the prior shaping result with region maps and fit checks.\n\n"
+    + BOUNDARY_RULE_PROMPT
 )
