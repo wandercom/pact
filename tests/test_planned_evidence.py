@@ -3,56 +3,26 @@
 from __future__ import annotations
 
 import inspect
-import re
-from collections.abc import Iterator
 from importlib import import_module
 from pathlib import Path
-from typing import Any
+from unittest.mock import patch
 
 import pytest
-from pydantic import TypeAdapter
 
+from pact.planned_evidence import PlannedEvidenceGap
 from pact.project import ProjectManager
 from pact.schemas import DecompositionTree
 from pact.sync import sync_visible_tests
+from pact.test_harness import EvalTier, select_test_files
 from tests.test_external_deps import _make_contract, _make_suite
 from tests.test_hierarchy import _make_tree
 from tests.test_project import tmp_project as tmp_project
-from tests.test_sync_visible_renames import TYPESCRIPT, _project, _save_hidden, _snapshot
+from tests.test_sync_visible_renames import (
+    RUST, TYPESCRIPT, _project, _rename_case, _save_hidden, _snapshot,
+)
 
 
-KINDS = {
-    "contracts": r"\bcontracts?\b(?! tests?\b)|\binterface\.json\b",
-    "contract_tests": r"\b(visible|contract tests?)\b",
-    "goodhart_tests": r"\b(goodhart|hidden)\b",
-}
-REASONS = {
-    "missing": r"\b(missing|absent|not found)\b",
-    "non-file": r"\b(non file|not (a )?(regular )?file|directory)\b",
-    "blank": r"\b(blank|empty|whitespace)\b",
-}
-
-
-def _records(value: Any) -> Iterator[str]:
-    """Keep each finding together, even when a report also lists present files."""
-    if isinstance(value, list):
-        for item in value:
-            yield from _records(item)
-    elif isinstance(value, dict):
-        fields = []
-        for key, item in value.items():
-            if isinstance(item, str) and item:
-                fields.append(f"{key}: {item}")
-            elif isinstance(item, (list, dict)):
-                for record in _records(item):
-                    yield f"{key} {record}"
-        if fields:
-            yield " ".join(fields)
-    elif isinstance(value, str):
-        yield from value.splitlines()
-
-
-def _report(project: ProjectManager) -> list[str]:
+def _report(project: ProjectManager) -> list[PlannedEvidenceGap]:
     # The standalone module has no CLI caller or specified export name.
     module = import_module("pact.planned_evidence")
     checks = []
@@ -71,16 +41,11 @@ def _report(project: ProjectManager) -> list[str]:
     check = checks[0]
     roots = {project.project_dir, project.audit_root}
     before = {root: _snapshot(root) for root in roots}
-    result = TypeAdapter(Any).dump_python(check(project), mode="json")
+    result = check(project)
     assert {root: _snapshot(root) for root in roots} == before
-
-    # The pytest temporary directory can itself contain the expected diagnosis.
-    records = []
-    for record in _records(result):
-        for root in roots:
-            record = record.replace(str(root), "")
-        records.append(re.sub(r"[_-]", " ", record.lower()))
-    return records
+    assert isinstance(result, list)
+    assert all(isinstance(record, PlannedEvidenceGap) for record in result)
+    return result
 
 
 def _gaps(project: ProjectManager) -> list[tuple[str, str, str]]:
@@ -89,13 +54,12 @@ def _gaps(project: ProjectManager) -> list[tuple[str, str, str]]:
     assert tree is not None
     gaps = []
     for record in _report(project):
-        reasons = {key for key, pattern in REASONS.items() if re.search(pattern, record)}
-        if not reasons:
-            continue
-        components = tree.nodes.keys() & set(re.findall(r"\w+", record))
-        kinds = {key for key, pattern in KINDS.items() if re.search(pattern, record)}
+        components = tree.nodes.keys() & {record.component_id}
+        kinds = {"contracts", "contract_tests", "goodhart_tests"} & {record.kind}
+        reasons = {"missing", "not_file", "blank", "unreadable"} & {record.reason}
         assert len(components) == len(kinds) == len(reasons) == 1, record
-        gaps.append((components.pop(), kinds.pop(), reasons.pop()))
+        reason = "non-file" if record.reason == "not_file" else record.reason
+        gaps.append((components.pop(), record.kind, reason))
     return sorted(gaps)
 
 
@@ -194,9 +158,9 @@ def unplanned(tmp_project: ProjectManager, request) -> ProjectManager:
 def test_missing_tree_reports_no_plan(unplanned: ProjectManager):
     assert unplanned.load_tree() is None
     records = _report(unplanned)
+    assert len(records) == 1
     assert any(
-        re.search(r"\b(plan|planned|tree|decomposition)\b", record)
-        and re.search(r"\b(missing|absent|no|not found)\b", record)
+        record == PlannedEvidenceGap(None, "plan", "missing", unplanned.tree_path)
         for record in records
     ), records
 
@@ -204,9 +168,9 @@ def test_missing_tree_reports_no_plan(unplanned: ProjectManager):
 def test_empty_tree_reports_no_planned_components(unplanned: ProjectManager):
     unplanned.save_tree(DecompositionTree(root_id="orchard", nodes={}))
     records = _report(unplanned)
+    assert len(records) == 1
     assert any(
-        re.search(r"\b(plan|planned|tree|decomposition|nodes|components)\b", record)
-        and re.search(r"\b(empty|no|zero|0)\b", record)
+        record == PlannedEvidenceGap(None, "plan", "empty", unplanned.tree_path)
         for record in records
     ), records
 
@@ -245,6 +209,13 @@ def test_blank_artifact(tmp_project: ProjectManager, artifact, content):
     assert _gaps(tmp_project) == [("pin", kind, "blank")]
 
 
+def test_unreadable_artifact_is_not_dropped(tmp_project: ProjectManager, artifact):
+    kind, path = artifact
+    path.write_bytes(b"\xff")
+
+    assert _gaps(tmp_project) == [("pin", kind, "unreadable")]
+
+
 def test_complete_plan_has_no_evidence_gaps(tmp_project: ProjectManager):
     _complete(tmp_project, "cart", "wheel", "axle")
 
@@ -260,3 +231,94 @@ def test_configured_executables_need_no_suite_metadata(tmp_project: ProjectManag
         path.write_text(TYPESCRIPT)
 
     assert _gaps(tmp_project) == []
+
+
+def test_rust_uses_both_executables_selected_in_the_audit_tree(tmp_path: Path):
+    project = _project(tmp_path)
+    _complete(project, "spool")
+    project.config_path.write_text("language: rust\n")
+    tests = project.audit_root / "tests" / "spool"
+    visible = tests / "contract_test.rs"
+    hidden = tests / "goodhart" / "goodhart_test.rs"
+
+    # The Python files left by the previous configuration cannot cover Rust.
+    assert _report(project) == [
+        PlannedEvidenceGap("spool", "contract_tests", "missing", visible),
+        PlannedEvidenceGap("spool", "goodhart_tests", "missing", hidden),
+    ]
+    for path in (visible, hidden):
+        path.with_suffix(".py").unlink()
+        path.write_bytes(RUST)
+    assert select_test_files(
+        "spool", project.audit_root, EvalTier.EXHAUSTIVE, language="rust",
+    ) == [visible, hidden]
+    assert _report(project) == []
+
+
+@pytest.mark.parametrize("alias", [
+    "./loom", "loom/", "loom/.", ".//loom", "", ".", "..", "rack/../loom", "rack/loom",
+    " ", "rack\\loom", "loom\x00",
+])
+def test_noncanonical_id_cannot_share_evidence(tmp_project: ProjectManager, alias: str):
+    _complete(tmp_project, "loom")
+    tmp_project.save_tree(_make_tree([("loom", "", [alias]), (alias, "loom", [])]))
+
+    assert _report(tmp_project) == [
+        PlannedEvidenceGap(alias, "plan", "invalid", tmp_project.tree_path),
+    ]
+
+
+def test_case_alias_cannot_share_a_component_directory(tmp_project: ProjectManager, monkeypatch):
+    _complete(tmp_project, "Loom")
+    tmp_project.save_tree(_make_tree([("loom", "", ["Loom"]), ("Loom", "loom", [])]))
+    contracts = tmp_project.audit_root / "contracts"
+    (contracts / "Loom").rename(contracts / "loom")
+    tests = tmp_project.audit_root / "tests"
+    _rename_case(tmp_project, monkeypatch, tests / "Loom", "loom")
+
+    assert _report(tmp_project) == [
+        PlannedEvidenceGap("Loom", "plan", "invalid", tmp_project.tree_path),
+    ]
+
+
+def test_tree_key_must_identify_the_planned_node(tmp_project: ProjectManager):
+    _complete(tmp_project, "loom")
+    tree = _make_tree([("loom", "", [])])
+    tree.nodes["loom"].component_id = "./loom"
+    tmp_project.save_tree(tree)
+
+    assert _report(tmp_project) == [
+        PlannedEvidenceGap("loom", "plan", "invalid", tmp_project.tree_path),
+    ]
+
+
+@pytest.mark.parametrize("config", [
+    "language: [", "- rust", "language: [rust]", "language: unknown", "readiness: []",
+])
+def test_invalid_config_is_reported_once(tmp_project: ProjectManager, config: str):
+    _complete(tmp_project, "cart", "wheel")
+    tmp_project.config_path.write_text(config)
+
+    assert _report(tmp_project) == [
+        PlannedEvidenceGap(None, "project_config", "invalid", tmp_project.config_path),
+    ]
+
+
+def test_unreadable_config_still_allows_contract_checks(tmp_project: ProjectManager):
+    tmp_project.save_tree(_make_tree([("loom", "", [])]))
+    tmp_project.config_path.write_bytes(b"\xff")
+
+    assert _report(tmp_project) == [
+        PlannedEvidenceGap(None, "project_config", "unreadable", tmp_project.config_path),
+        PlannedEvidenceGap(
+            "loom", "contracts", "missing", tmp_project.audit_root / "contracts/loom/interface.json",
+        ),
+    ]
+
+
+def test_language_is_read_once_for_all_components(tmp_project: ProjectManager):
+    _complete(tmp_project, "cart", "wheel", "axle")
+
+    with patch.object(tmp_project, "load_config", wraps=tmp_project.load_config) as load:
+        assert _report(tmp_project) == []
+    load.assert_called_once_with()
