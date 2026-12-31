@@ -65,7 +65,13 @@ def _check_artifact_consistency(
     if suite is not None:
         path = f"tests/{node_id}/contract_test_suite.json"
         check_id(path, suite.component_id)
-        if contract is not None and suite.contract_version != contract.version:
+        if contract is None:
+            return findings
+
+        # Report the values we compare even if another thread updates either model.
+        actual_version = suite.contract_version
+        expected_version = contract.version
+        if actual_version != expected_version:
             # Decimal formats even versions beyond Python's integer string limit.
             findings.append(AnalysisFinding(
                 id=_next_id(counter),
@@ -74,7 +80,7 @@ def _check_artifact_consistency(
                 component_id=node_id,
                 description=(
                     f"{path} contract_version mismatch "
-                    f"(expected {Decimal(contract.version)}, actual {Decimal(suite.contract_version)})"
+                    f"(expected {Decimal(expected_version)}, actual {Decimal(actual_version)})"
                 ),
                 suggestion="Regenerate the test suite from the current contract",
                 artifacts=[path],

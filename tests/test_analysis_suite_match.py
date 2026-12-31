@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import re
+from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
 import pytest
@@ -102,6 +103,39 @@ def test_older_suite_is_an_error_even_with_complete_coverage():
     assert len(report.errors) == 1
     _assert_mismatches(report, "fern", versions=(4, 3))
     assert _coverage(report) == []
+
+
+@pytest.mark.parametrize("field, updated", [("contract_version", 4), ("version", 3)])
+def test_version_error_uses_the_values_compared_during_an_update(monkeypatch, field, updated):
+    tree = _tree("fern")
+    contracts = {"fern": _counter("fern", 4, "fold")}
+    suites = {"fern": _cases("fern", 3, "fold")}
+    artifact = suites["fern"] if field == "contract_version" else contracts["fern"]
+    read = type(artifact).__getattribute__
+
+    def read_then_update(self, name):
+        value = read(self, name)
+        if self is artifact and name == field and value != updated:
+            # Let the writer finish after the first read, before any possible reread.
+            worker.submit(setattr, self, name, updated).result()
+        return value
+
+    with ThreadPoolExecutor(max_workers=1) as worker, monkeypatch.context() as patch:
+        patch.setattr(type(artifact), "__getattribute__", read_then_update)
+        report = analyze_project(tree, contracts, suites)
+
+    assert contracts["fern"].version == suites["fern"].contract_version == updated
+    _assert_mismatches(report, "fern", versions=(4, 3))
+    assert analyze_project(tree, contracts, suites).findings == []
+
+
+def test_matching_versions_with_complete_coverage_have_no_findings():
+    report = analyze_project(
+        _tree("fern"), {"fern": _counter("fern", 4, "fold")},
+        {"fern": _cases("fern", 4, "fold")},
+    )
+
+    assert report.findings == []
 
 
 def test_newer_suite_cannot_establish_function_coverage():
