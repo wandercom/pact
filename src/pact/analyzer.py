@@ -55,14 +55,14 @@ def _check_coverage(
         suite_path = f"tests/{node_id}/contract_test_suite.json"
 
         # Check each declaration even if the other artifact is missing.
-        artifacts_match = True
+        component_ids_match = True
         for label, artifact, path in (
             ("Contract", contract, contract_path),
             ("Test suite", suite, suite_path),
         ):
             if artifact is None or artifact.component_id == node_id:
                 continue
-            artifacts_match = False
+            component_ids_match = False
             findings.append(AnalysisFinding(
                 id=_next_id(counter),
                 severity=FindingSeverity.error,
@@ -100,8 +100,11 @@ def _check_coverage(
             ))
             continue
 
+        # Versions are only comparable within the same component.
+        if not component_ids_match:
+            continue
+
         if suite.contract_version != contract.version:
-            artifacts_match = False
             # Decimal preserves all digits beyond Python's integer string limit.
             findings.append(AnalysisFinding(
                 id=_next_id(counter),
@@ -115,8 +118,6 @@ def _check_coverage(
                 suggestion="Regenerate the test suite from the current contract",
                 artifacts=[contract_path, suite_path],
             ))
-
-        if not artifacts_match:
             continue
 
         # Functions without test cases

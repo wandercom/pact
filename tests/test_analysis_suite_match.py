@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import re
 
+import pytest
+
 from pact.analyzer import analyze_project
 from pact.cli import cmd_analyze
 from pact.project import ProjectManager
@@ -90,6 +92,51 @@ def test_older_suite_covering_every_function(tmp_project):
 def test_newer_suite_is_also_a_mismatch(tmp_project):
     _save_plan(tmp_project, {"pebble": (2, 5)})
     _version_error(_analyze(tmp_project), "pebble", expected=2, actual=5)
+
+
+def test_incomplete_suite_only_reports_function_gaps_at_the_matching_version(tmp_project):
+    _save_plan(tmp_project, {"fern": (4, 3)})
+    suite = _suite("fern", functions=["count"])
+    suite.contract_version = 3
+    tmp_project.save_test_suite(suite)
+
+    report = _analyze(tmp_project)
+    _version_error(report, "fern", expected=4, actual=3)
+    assert all(f.category != FindingCategory.coverage_gap for f in report.findings)
+
+    suite.contract_version = 4
+    tmp_project.save_test_suite(suite)
+    gaps = [f for f in _analyze(tmp_project).warnings if f.category == FindingCategory.coverage_gap]
+    assert len(gaps) == 1
+    assert gaps[0].component_id == "fern"
+    assert "reset" in gaps[0].description
+
+
+@pytest.mark.parametrize("folder, filename", [
+    ("contracts", "interface.json"),
+    ("tests", "contract_test_suite.json"),
+])
+def test_misfiled_artifact_does_not_trigger_version_error(tmp_project, folder, filename):
+    _save_plan(tmp_project, {"clay": (2, 2), "sand": (5, 5)})
+    directory = tmp_project.project_dir / folder
+    (directory / "clay" / filename).write_bytes((directory / "sand" / filename).read_bytes())
+
+    finding = _mismatch(_analyze(tmp_project), "clay", f"{folder}/clay/{filename}")
+    assert "sand" in finding.description
+    assert "regenerate" not in finding.suggestion.lower()
+
+
+@pytest.mark.parametrize("contracts, suites, artifact, missing", [
+    ({"root": _contract("sand")}, {}, "contracts/root/interface.json", "no test suite"),
+    ({}, {"root": _suite("sand")}, "tests/root/contract_test_suite.json", "no contract"),
+])
+def test_missing_counterpart_does_not_hide_id_mismatch(contracts, suites, artifact, missing):
+    report = analyze_project(_tree("root"), contracts, suites)
+    finding = _mismatch(report, "root", artifact)
+    assert "sand" in finding.description
+    gaps = [f for f in report.errors if f.category == FindingCategory.coverage_gap]
+    assert len(gaps) == 1
+    assert missing in gaps[0].description
 
 
 def test_suite_from_another_component_with_the_same_functions(tmp_project):
