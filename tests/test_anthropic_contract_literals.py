@@ -8,7 +8,7 @@ from itertools import chain, repeat
 from unittest.mock import AsyncMock
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import AliasPath, BaseModel, ConfigDict, Field, ValidationError
 
 from pact.agents.test_author import _render_focused_contract
 from pact.schemas import ComponentContract, FieldSpec, TypeSpec, ValidatorSpec
@@ -203,3 +203,259 @@ def test_missing_component_id_then_mixed_quote_reply(assess, tool_call):
     correction = tool_call.await_args_list[1].args[1]
     assert "component_id" in correction
     _assert_leaf(contract, "[579]")
+
+
+class _FieldRegistry(BaseModel):
+    fields: dict[str, FieldSpec]
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_mixed_model_keys_inside_encoded_dictionary(assess, tool_call, retry):
+    fields = (
+        """{"leaf":{"name":"tip","type_ref":"str","required':false,'validators":"""
+        """[{'kind':'regex','expression':'[a-z]'}]}}"""
+    )
+    replies = [{}, {"fields": fields}] if retry else [{"fields": fields}]
+
+    registry = assess(_FieldRegistry, *replies)
+
+    if retry:
+        assert "fields" in tool_call.await_args_list[1].args[1]
+    tip = registry.fields["leaf"]
+    assert tip.required is False
+    assert [(v.kind, v.expression) for v in tip.validators] == [("regex", "[a-z]")]
+    leaf = TypeSpec(name="Leaf", kind="struct", fields=[tip])
+    contract = ComponentContract(**_contract("Leaf", types=[leaf]))
+    assert "tip validator (regex): [a-z]" in _render_focused_contract(contract)
+
+
+def test_quoted_dictionary_key_can_contain_apparent_field_delimiters(assess):
+    fields = """{"leaf':false,'twig":{"name":"tip","type_ref":"str","required":false},}"""
+
+    registry = assess(_FieldRegistry, {"fields": fields})
+
+    assert list(registry.fields) == ["leaf':false,'twig"]
+    assert registry.fields["leaf':false,'twig"].required is False
+
+
+def test_literal_dictionary_key_and_mixed_model_keys_in_same_reply(assess):
+    fields = (
+        """{"leaf':false,'twig":{"name":"tip","type_ref":"str","required':false,'validators":"""
+        """[{'kind':'regex','expression':'[a-z]'}]}}"""
+    )
+
+    registry = assess(_FieldRegistry, {"fields": fields})
+
+    assert list(registry.fields) == ["leaf':false,'twig"]
+    tip = registry.fields["leaf':false,'twig"]
+    assert tip.required is False
+    assert [(v.kind, v.expression) for v in tip.validators] == [("regex", "[a-z]")]
+
+
+@pytest.mark.parametrize("field", [
+    """{"name":"tip','type_ref':'str",'required':false,"description":"Plant"}""",
+    """{"name":'tip","type_ref":"str',"required':false,"description":"Plant"}""",
+    """{"name":"tip","type_ref":"str","required":true,'required':false,"description":"Plant"}""",
+])
+def test_mixed_delimiters_keep_required_model_fields(assess, field):
+    registry = assess(_FieldRegistry, {"fields": '{"leaf":' + field + "}"})
+
+    tip = registry.fields["leaf"]
+    assert (tip.name, tip.type_ref, tip.description) == ("tip", "str", "Plant")
+    assert tip.required is False
+
+
+def test_mixed_value_delimiters_do_not_swallow_a_closing_array(assess):
+    fields = (
+        '{"leaf":{"name":"tip","type_ref":"str","required":false,"validators":'
+        """[{"kind":"regex","expression":"[a-z]'}],'description':'Plant"}}"""
+    )
+
+    registry = assess(_FieldRegistry, {"fields": fields})
+
+    tip = registry.fields["leaf"]
+    assert tip.required is False
+    assert tip.description == "Plant"
+    assert [(v.kind, v.expression) for v in tip.validators] == [("regex", "[a-z]")]
+
+
+@pytest.mark.parametrize("description", [
+    "bud', 'required': true, 'tail':'reed",
+    'bud", "required": true, "tail":"reed',
+])
+def test_balanced_description_cannot_replace_a_field(assess, description):
+    quote = '"' if "'" in description else "'"
+    fields = (
+        """{"leaf":{"name":"tip","type_ref":"str","required":false,'description':"""
+        + quote + description + quote + "}}"
+    )
+
+    registry = assess(_FieldRegistry, {"fields": fields})
+
+    tip = registry.fields["leaf"]
+    assert tip.description == description
+    assert tip.required is False
+
+
+def test_mixed_values_respect_collection_lengths(assess):
+    class Groups(BaseModel):
+        fixed: tuple[str, str, str]
+        names: list[str] = Field(min_length=3)
+        labels: dict[str, str] = Field(min_length=3)
+        text: list[str]
+
+    groups = assess(Groups, {
+        "fixed": """["one','two",'three']""",
+        "names": """['one","two','three"]""",
+        "labels": """{'a':"reed','b':'leaf","c':'moss"}""",
+        "text": """["one','two",'three']""",
+    })
+
+    assert groups.fixed == ("one", "two", "three")
+    assert groups.names == ["one", "two", "three"]
+    assert groups.labels == {"a": "reed", "b": "leaf", "c": "moss"}
+    assert groups.text == ["one','two", "three"]
+
+
+@pytest.mark.parametrize("index", [0, -1])
+def test_mixed_keys_under_an_alias_path_in_an_encoded_model(assess, index):
+    class Group(BaseModel):
+        leaves: dict[str, FieldSpec] = Field(validation_alias=AliasPath("args", index, "holder"))
+
+    class Envelope(BaseModel):
+        group: Group
+
+    group = (
+        """{"args":[{"holder":{"leaf':false,'twig":{"name":"tip","type_ref":"str","required':"""
+        """false,'validators":[{'kind':'regex','expression':'[a-z]'}]}}}]}"""
+    )
+
+    result = assess(Envelope, {"group": group})
+
+    assert list(result.group.leaves) == ["leaf':false,'twig"]
+    tip = result.group.leaves["leaf':false,'twig"]
+    assert tip.required is False
+    assert [(v.kind, v.expression) for v in tip.validators] == [("regex", "[a-z]")]
+
+
+def test_mixed_quotes_cannot_absorb_a_following_dictionary_entry(assess):
+    fields = (
+        """{"a":{"name":"one","type_ref":"str","description":'bud"},"b":"""
+        """{"type_ref":"int","name":"two'}}"""
+    )
+
+    registry = assess(_FieldRegistry, {"fields": fields})
+
+    assert list(registry.fields) == ["a", "b"]
+    assert registry.fields["a"] == FieldSpec(name="one", type_ref="str", description="bud")
+    assert registry.fields["b"] == FieldSpec(name="two", type_ref="int")
+
+
+def test_quoted_alias_and_typed_extra_keep_their_own_model_keys(assess):
+    class Catalog(BaseModel):
+        model_config = ConfigDict(extra="allow")
+        __pydantic_extra__: dict[str, FieldSpec]
+        leaf: FieldSpec = Field(alias="leaf':false,'twig")
+
+    class Envelope(BaseModel):
+        row: Catalog
+
+    field = """{"name":"tip",'type_ref':'str',"required':false,'validators":[]}"""
+    row = f"""{{"leaf':false,'twig":{field},"bud':false,'stem":{field}}}"""
+
+    result = assess(Envelope, {"row": row})
+
+    assert result.row.leaf.required is False
+    assert result.row.model_extra is not None
+    assert list(result.row.model_extra) == ["bud':false,'stem"]
+    assert result.row.model_extra["bud':false,'stem"].required is False
+
+
+def test_recovering_a_required_key_does_not_split_another_value(assess):
+    fields = (
+        """{"leaf":{"name":"tip','type_ref':'str","required':false,"""
+        """'description':"reed', 'default': 'tip"}}"""
+    )
+
+    registry = assess(_FieldRegistry, {"fields": fields})
+
+    tip = registry.fields["leaf"]
+    assert (tip.name, tip.type_ref, tip.required) == ("tip", "str", False)
+    assert tip.description == "reed', 'default': 'tip"
+    assert tip.default == ""
+
+
+def test_trailing_comma_does_not_hide_mixed_model_keys(assess):
+    fields = (
+        """{"leaf":{"name":"tip","type_ref":"str","required':false,'validators":"""
+        '[{"kind":"regex","expression":"[a-z]"}],}}'
+    )
+
+    registry = assess(_FieldRegistry, {"fields": fields})
+
+    tip = registry.fields["leaf"]
+    assert tip.required is False
+    assert [(v.kind, v.expression) for v in tip.validators] == [("regex", "[a-z]")]
+
+
+def test_repairing_an_encoded_collection_preserves_neighboring_text(assess):
+    class Group(BaseModel):
+        names: list[str] = Field(min_length=3)
+        description: str
+        default: str = ""
+
+    class Envelope(BaseModel):
+        group: Group
+
+    group = """{"names":["one','two",'three'],"description":"reed', 'default': 'tip"}"""
+
+    result = assess(Envelope, {"group": group})
+
+    assert result.group.names == ["one", "two", "three"]
+    assert result.group.description == "reed', 'default': 'tip"
+    assert result.group.default == ""
+
+
+@pytest.mark.parametrize("name_key", ['"name"', "'name'"])
+def test_quoted_description_cannot_create_nested_validators(assess, name_key):
+    description = "bud', 'validators': [{'kind':'regex','expression':'a'}], 'x':'reed"
+    fields = (
+        '{"leaf":{' + name_key + ':"tip","type_ref":"str","description":'
+        + json.dumps(description) + ",}}"
+    )
+
+    registry = assess(_FieldRegistry, {"fields": fields})
+
+    tip = registry.fields["leaf"]
+    assert tip.description == description
+    assert tip.validators == []
+
+
+def test_missing_field_cannot_be_recovered_by_overwriting_another(assess, tool_call):
+    description = "bud', 'required': true, 'type_ref':'reed"
+    fields = (
+        """{"leaf":{"name":"tip","required":false,'description':"""
+        + json.dumps(description) + "}}"
+    )
+    corrected = fields.replace('"name":"tip"', '"name":"tip","type_ref":"str"')
+
+    registry = assess(_FieldRegistry, {"fields": fields}, {"fields": corrected})
+
+    assert "type_ref" in tool_call.await_args_list[1].args[1]
+    tip = registry.fields["leaf"]
+    assert tip.type_ref == "str"
+    assert tip.required is False
+    assert tip.description == description
+
+
+@pytest.mark.parametrize("key,value", [
+    ("required':true,'unknown", 0),
+    ("unknown':0,'required", True),
+])
+def test_trailing_comma_cannot_make_an_ignored_key_overwrite_a_field(assess, key, value):
+    field = {"name": "tip", "type_ref": "str", "required": False, key: value}
+    fields = '{"leaf":' + json.dumps(field, separators=(",", ":"))[:-1] + ",}}"
+
+    registry = assess(_FieldRegistry, {"fields": fields})
+
+    assert registry.fields["leaf"].required is False

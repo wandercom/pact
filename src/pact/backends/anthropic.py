@@ -18,6 +18,8 @@ import json
 import logging
 import os
 import re
+from bisect import bisect_left
+from collections import Counter
 from enum import EnumType
 from typing import TypeVar
 
@@ -283,7 +285,10 @@ class AnthropicBackend:
                 return items[index] if index < len(items) else node.get("extras_schema")
             return items
 
-        def object_fields(node, value, config, *, union):
+        def is_required(field):
+            return field.get("required", field["schema"]["type"] != "default")
+
+        def object_fields(node, value, config, *, check):
             if node["type"] == "dict":
                 return [((key,), node.get("values_schema")) for key in value]
 
@@ -296,18 +301,17 @@ class AnthropicBackend:
                 if not path and by_name and alias is not None:
                     path, item = lookup(value, name)
 
-                # An ordinary union has no explicit discriminator. Exclude
-                # branches missing required fields or contradicting a Literal
-                # tag before combining the remaining fields' possible types.
+                # Reject impossible union branches and ambiguous repairs
+                # that lose a required field or contradict a Literal tag.
                 if not path:
-                    if union and field.get("required", field["schema"]["type"] != "default"):
-                        return []
+                    if check and is_required(field):
+                        return None
                     continue
-                if union and all(
+                if check and all(
                     opt["type"] == "literal" and item not in opt["expected"]
                     for opt, _ in alternatives(field, item, config)
                 ):
-                    return []
+                    return None
                 fields.append((path, field))
 
             if node.get("extra_behavior", config.get("extra_fields_behavior")) == "allow":
@@ -315,6 +319,62 @@ class AnthropicBackend:
                 used = {path[0] for path, _ in fields}
                 fields.extend(((key,), extras) for key in value if key not in used)
             return fields
+
+        def matches(value, node, config, keys, path=()):
+            """Check structure and map recognized input paths to whether they are required."""
+            # Leave caller validators and stringified children to the normal walk.
+            if node is None or isinstance(value, str):
+                return True
+            for option, settings in alternatives(node, value, config):
+                kind = option["type"]
+                minimum = option.get("min_length") or 0
+                if isinstance(value, (list, dict)) and len(value) < minimum:
+                    continue
+                if kind in object_types:
+                    if not isinstance(value, dict):
+                        continue
+                    fields = object_fields(option, value, settings, check=True)
+                    if fields is None:
+                        continue
+                    for parts, child in fields:
+                        item = value
+                        location = path
+                        for part in parts:
+                            if isinstance(item, list) and part < 0:
+                                part += len(item)
+                            location += (part,)
+                            item = item[part]
+                        keys[location] = minimum == len(value) or (
+                            child is not None
+                            and child["type"] in ("model-field", "typed-dict-field")
+                            and is_required(child)
+                        )
+                        if not matches(item, child, settings, keys, location):
+                            break
+                    else:
+                        return True
+                elif kind in array_types:
+                    if not isinstance(value, list):
+                        continue
+                    items = option.get("items_schema")
+                    if isinstance(items, list):
+                        required = len(items)
+                        if option.get("variadic_item_index") is not None:
+                            required -= 1
+                        minimum = max(minimum, required)
+                        if len(value) < minimum:
+                            continue
+                    if len(value) == minimum:
+                        for i in range(1, minimum):
+                            keys[path + (i,)] = True
+                    if all(
+                        matches(item, item_schema(option, i, len(value)), settings, keys, path + (i,))
+                        for i, item in enumerate(value)
+                    ):
+                        return True
+                elif kind == "any" or (kind != "str" and not isinstance(value, (dict, list))):
+                    return True
+            return False
 
         def walk(value, nodes, remaining=()):
             # Only copy the ancestors selected by a nested validation alias.
@@ -350,11 +410,11 @@ class AnthropicBackend:
                     if node["type"] in ("str", "bytes", "literal", "enum", "lax-or-strict"):
                         if SchemaValidator(node, config).isinstance_python(value):
                             return value
-                arbitrary_keys = any(
-                    n["type"] == "dict" or c.get("extra_fields_behavior") == "allow"
-                    for n, c in objects
+                parsed = cls._repair_json(
+                    text, lambda candidate, keys: any(
+                        matches(candidate, n, c, keys) for n, c in nodes
+                    ),
                 )
-                parsed = cls._repair_json(text, arbitrary_keys=arbitrary_keys)
                 if parsed is not None:
                     return walk(parsed, nodes)
             elif isinstance(value, list) and arrays:
@@ -365,8 +425,8 @@ class AnthropicBackend:
             elif isinstance(value, dict) and objects:
                 fields = {}
                 for node, config in objects:
-                    children = object_fields(node, value, config, union=len(objects) > 1)
-                    for path, child in children:
+                    children = object_fields(node, value, config, check=len(objects) > 1)
+                    for path, child in children or ():
                         fields.setdefault(path, []).append((child, config))
 
                 result = value.copy()
@@ -379,7 +439,7 @@ class AnthropicBackend:
         return walk(data, [(schema.__pydantic_core_schema__, {})])
 
     @staticmethod
-    def _repair_json(s: str, *, arbitrary_keys: bool = False):
+    def _repair_json(s: str, matches):
         """Parse a container, tolerating trailing commas and mixed delimiters."""
         try:
             return json.loads(s)
@@ -388,16 +448,13 @@ class AnthropicBackend:
         except ValueError:
             pass
 
-        # Match model keys up to their own colon so two mismatched keys
-        # don't become one. In mappings, a whole JSON key may itself contain
-        # what looks like a delimiter and a colon.
-        # For values, a complete JSON string takes priority over an apparent
-        # delimiter inside it (e.g. "bud', 'required': true, 'tail':'reed").
+        # In a mixed-quote reply, match each key up to its own colon, even
+        # when the model containing it is nested inside a dictionary.
         double = r'"(?:\\.|[^"\\])*"'
         single = r"'(?:\\.|[^'\\])*'"
         mixed = r"""["'](?:\\.|[^"'\\])*["']"""
-        keys = f"{double}|{mixed}|{single}" if arbitrary_keys else f"{mixed}|{double}|{single}"
-        key = re.compile(f"(?:{keys})" + r"(?=\s*:)")
+        key = re.compile(f"(?:{mixed}|{double}|{single})" + r"(?=\s*:)")
+        whole_key = re.compile(f"(?:{double}|{single})" + r"(?=\s*:)")
         mismatched = r'''"(?:\\.|[^"\\])*?'|'(?:\\.|[^'\\])*?"'''
         punctuation = re.compile(r"""[{}\[\],:'"]""")
         trailing = re.compile(r",\s*(?=[}\]])")
@@ -415,56 +472,135 @@ class AnthropicBackend:
                 return r'\"'
             return r'\"' if match[0] == '"' else match[0]
 
-        def unique_keys(pairs):
-            obj = dict(pairs)
-            if len(obj) != len(pairs):
-                raise ValueError("Repair would overwrite an existing key")
-            return obj
+        def normalize(quoted):
+            return '"' + re.sub(r'\\.|"', escape, quoted[0][1:-1]) + '"'
 
-        def repair(value_pattern):
+        # A provisional parse gives each key its own colon. Keep the
+        # offsets of required fields so a balanced value cannot consume
+        # a sibling key or the next object in a collection.
+        short = re.compile(f"(?:{mixed}|{double}|{single}|{mismatched})" + r"(?=\s*[,}\]])")
+        balanced = re.compile(f"(?:{double}|{single}|{mixed}|{mismatched})" + r"(?=\s*[,}\]])")
+
+        def repair(pattern, literal_keys, positions, boundaries):
             parts = []
+            # An integer is an array index, None means the next object key.
             stack = []
-            expect_key = False
             pos = 0
             while match := punctuation.search(s, pos):
-                parts.append(s[pos:match.start()])
+                start = match.start()
+                parts.append(s[pos:start])
                 pos = match.end()
                 token = match[0]
                 if token in ("'", '"'):
-                    quoted = (key if expect_key else value_pattern).match(s, match.start())
+                    expect_key = bool(stack) and stack[-1] is None
+                    quoted = (key if expect_key else pattern).match(s, start)
                     if quoted is None:
                         return None
-                    token = '"' + re.sub(r'\\.|"', escape, quoted[0][1:-1]) + '"'
+                    if expect_key and quoted[0][-1] != token:
+                        whole = whole_key.match(s, start)
+                        if whole and (
+                            literal_keys is None
+                            or (*stack[:-1], json.loads(normalize(whole))) in literal_keys
+                        ):
+                            quoted = whole
+                    elif not expect_key and boundaries:
+                        offsets = boundaries.get(len(stack), ())
+                        left = bisect_left(offsets, (start,))
+                        right = bisect_left(offsets, (quoted.end(),))
+                        if left < right and all(unique for _, unique in offsets[left:right]):
+                            quoted = short.match(s, start)
+                    token = normalize(quoted)
+                    if expect_key:
+                        stack[-1] = json.loads(token)
+                        if positions is not None:
+                            positions.append((tuple(stack), start))
                     pos = quoted.end()
                 elif token in "{[":
-                    stack.append(token)
-                    expect_key = token == "{"
+                    stack.append(None if token == "{" else 0)
                 elif token in "}]":
                     if not stack:
                         return None
                     stack.pop()
-                elif token == ":":
-                    expect_key = False
                 elif token == ",":
-                    if trailing.match(s, match.start()):
+                    if trailing.match(s, start):
                         continue
-                    expect_key = bool(stack) and stack[-1] == "{"
+                    if stack and isinstance(stack[-1], int):
+                        stack[-1] += 1
+                        if positions is not None:
+                            positions.append((tuple(stack), start))
+                    elif stack:
+                        stack[-1] = None
                 parts.append(token)
             parts.append(s[pos:])
-            return json.loads("".join(parts), object_pairs_hook=unique_keys)
+            return json.loads("".join(parts))
 
-        # A mismatched delimiter may terminate a value before the next key.
-        # A single-quoted literal can look the same. If splitting it would
-        # overwrite a key, keep the entire single-quoted value together.
-        for quotes in (f"{mixed}|{single}", single):
-            value = re.compile(f"(?:{double}|{quotes}|{mismatched})" + r"(?=\s*[,}\]])")
+        def candidate(pattern, literal_keys, positions=None, boundaries=None):
             try:
-                result = repair(value)
-                if result is not None:
-                    return result
+                return repair(pattern, literal_keys, positions, boundaries)
+            except (ValueError, RecursionError):
+                return None
+
+        def choose(literal_keys):
+            positions = []
+            fields = {}
+            split = candidate(short, literal_keys, positions)
+            complete = split is not None and matches(split, fields)
+            # Offsets arrive in source order. Only split a balanced value
+            # to recover a required sibling at the same depth, and never
+            # if that would overwrite another key.
+            counts = Counter(path for path, _ in positions)
+            boundaries = {}
+            for path, offset in positions:
+                unique = counts[path] == 1
+                if not unique or fields.get(path):
+                    boundaries.setdefault(len(path), []).append((offset, unique))
+            result = candidate(balanced, literal_keys, boundaries=boundaries)
+            if result is not None and matches(result, {}):
+                return result, True
+            if complete and len(counts) == len(positions):
+                return split, True
+            return result, False
+
+        # Try trailing commas alone first. Keep literal mapping keys and
+        # aliases, but don't let a trailing comma mask joined model keys.
+        keys = {}
+        if trailing.search(s):
+            fixed = re.sub(f"({double})|{trailing.pattern}", r"\1", s)
+            try:
+                parsed = json.loads(fixed)
             except (ValueError, RecursionError):
                 pass
-        return None
+            else:
+                if not re.search(r"'\s*:", s):
+                    return parsed
+                matches(parsed, keys)
+                positions = []
+                result = candidate(balanced, keys, positions)
+                recognized = {}
+                if result is None or not matches(result, recognized):
+                    return parsed
+                counts = Counter(path for path, _ in positions)
+                for path, start in positions:
+                    quoted = key.match(s, start)
+                    if quoted and quoted[0][0] != quoted[0][-1]:
+                        if counts[path] > 1 or path not in recognized:
+                            return parsed
+                return result
+
+        result, valid = choose(keys)
+        if valid:
+            return result
+
+        # A mapping key or alias may itself contain a colon. Use a parse
+        # with whole keys only to identify the paths accepted by the schema.
+        whole = candidate(balanced, None)
+        if whole is not None:
+            matches(whole, keys)
+            if keys:
+                alternate, valid = choose(keys)
+                if valid:
+                    return alternate
+        return result
 
     async def _call_llm(
         self,
