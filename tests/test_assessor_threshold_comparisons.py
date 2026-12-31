@@ -391,3 +391,190 @@ def test_threshold_sequence(tmp_path, shallow_project, seed):
                 _check_shallow(report, value)
             else:
                 _check_readers(report, _CASES[name], value)
+
+
+@pytest.mark.parametrize("init, targets", [
+    (
+        "try:\n    from .missing import parser\n"
+        "except ImportError:\n    core = 'runtime'\n",
+        _PACKAGE,
+    ),
+    (
+        "try:\n    from . import missing\n"
+        "except ModuleNotFoundError:\n    pass\n"
+        "except ImportError:\n    core = 'runtime'\n",
+        _PACKAGE,
+    ),
+    (
+        "try:\n    raise ImportError('unavailable')\n"
+        "except ValueError:\n    pass\n"
+        "except ImportError:\n    core = 'runtime'\n",
+        _PACKAGE,
+    ),
+    (
+        "try:\n    raise ModuleNotFoundError\n"
+        "except (ImportError, ValueError):\n    core = 'runtime'\n"
+        "except Exception:\n    pass\n",
+        _PACKAGE,
+    ),
+    (
+        "error = ImportError('unavailable')\ntry:\n    raise error\n"
+        "except ValueError:\n    pass\nexcept ImportError:\n    core = 'runtime'\n",
+        _PACKAGE,
+    ),
+    (
+        "for flag in [True]:\n    core = 'runtime'\n"
+        "    if True:\n        break\nelse:\n    del core\n",
+        _PACKAGE,
+    ),
+    (
+        "for flag in [True]:\n    core = 'runtime'\n"
+        "    if False:\n        break\nelse:\n    del core\n",
+        _CHILD,
+    ),
+    (
+        "core = 'runtime'\nfor index in range(10):\n"
+        "    if index == 4:\n        break\nelse:\n    del core\n",
+        _PACKAGE,
+    ),
+    (
+        "core = 'runtime'\nfor index in range(100000000000000000000000):\n"
+        "    try:\n        if index == 0:\n            break\n"
+        "    finally:\n        label = 'done'\nelse:\n    del core\n",
+        _PACKAGE,
+    ),
+    (
+        "match 'runtime':\n    case core if False:\n        del core\n",
+        _PACKAGE,
+    ),
+    (
+        "import typing as first, typing as second\n"
+        "if first is second:\n    core = 'runtime'\n",
+        _PACKAGE,
+    ),
+    (
+        "import typing as first, typing as second\n"
+        "if first is not second:\n    core = 'runtime'\n",
+        _CHILD,
+    ),
+    (
+        "other: (core := 'runtime')\nlabel = 'an eager annotation'\n",
+        _PACKAGE,
+    ),
+    (
+        "core: (other := 'runtime')\nlabel = 'an eager annotation'\n",
+        _CHILD,
+    ),
+])
+def test_initializer_control_flow(tmp_path, init, targets):
+    case = _Readers(init, targets, init_loc=len(init.splitlines()))
+    root = _reader_project(tmp_path, case)
+    for threshold in (8, 5):
+        report = assess_codebase(root, thresholds={"hub_fan_in_warning": threshold})
+        _check_readers(report, case, threshold)
+
+
+@pytest.mark.parametrize("exports, target", [
+    ("", "__init__.py"),
+    ("__all__ = ['core']\n", "__init__.py"),
+    ("__all__ = ('other',)\n", "core.py"),
+    ("__all__ = []\n", "core.py"),
+    ("__all__ = ['other'] + []\n", "core.py"),
+    ("__all__ = []\n__all__ += ['other']\n", "core.py"),
+    ("names = ['core']\n__all__ = [*names]\n", "__init__.py"),
+    ("__all__ = []\n__all__.append('core')\n", "__init__.py"),
+    ("__all__ = []\n__all__.extend(('core',))\n", "__init__.py"),
+])
+def test_local_star_import_respects_exports(tmp_path, exports, target):
+    init = "from .defaults import *\nlabel = 'application defaults'\n"
+    root = _reader_project(tmp_path, _Readers(init, (target,)))
+    _make_py(root, "defaults.py", "core = 'runtime'\nother = 0\n" + exports)
+
+    for threshold in (8, 5):
+        report = assess_codebase(root, thresholds={"hub_fan_in_warning": threshold})
+        metrics = {m.path: m for m in report.module_metrics}
+        assert metrics["__init__.py"].imports == ["defaults.py"]
+        assert metrics["defaults.py"].fan_in == 1
+        for i in range(6):
+            assert metrics[f"read{i}.py"].imports == [target]
+        assert metrics["__init__.py"].fan_in == (6 if target == "__init__.py" else 0)
+        assert metrics["core.py"].fan_in == (6 if target == "core.py" else 0)
+        expected = [(target, 6, FindingSeverity.warning)] if threshold == 5 else []
+        assert _hubs(report) == expected
+
+
+def test_child_reexport_through_ordinary_module(tmp_path):
+    init = "from .bridge import exported as core\n"
+    root = _reader_project(tmp_path, _Readers(init, _CHILD, _ITEM))
+    _make_py(root, "bridge.py", "from . import core as exported\n")
+
+    for threshold in (8, 5):
+        report = assess_codebase(root, thresholds={"hub_fan_in_warning": threshold})
+        metrics = {m.path: m for m in report.module_metrics}
+        # The bridge itself is the seventh importer. The small initializer has no row.
+        assert metrics["bridge.py"].imports == ["core.py"]
+        assert metrics["core.py"].fan_in == 7
+        for i in range(6):
+            assert metrics[f"read{i}.py"].imports == ["core.py"]
+        expected = [("core.py", 7, FindingSeverity.warning)] if threshold == 5 else []
+        assert _hubs(report) == expected
+
+
+def test_long_reexport_chain_keeps_child_identity(tmp_path):
+    init = "from .bridge0 import exported as core\n"
+    root = _reader_project(tmp_path, _Readers(init, _CHILD, _ITEM))
+    for i in range(319):
+        _make_py(root, f"bridge{i}.py", f"from .bridge{i + 1} import exported\n")
+    _make_py(root, "bridge319.py", "from . import core as exported\n")
+
+    report = assess_codebase(root)
+    metrics = {m.path: m for m in report.module_metrics}
+    for i in range(320):
+        assert metrics[f"bridge{i}.py"].imports == ["core.py"]
+    for i in range(6):
+        assert metrics[f"read{i}.py"].imports == ["core.py"]
+    assert metrics["core.py"].fan_in == 326
+    assert _hubs(report) == [("core.py", 326, FindingSeverity.error)]
+
+
+def test_circular_readers_see_package_during_initialization(tmp_path):
+    init = (
+        "core = 'runtime'\n"
+        "from . import read0, read1, read2, read3, read4, read5\n"
+        "del core\n"
+    )
+    root = _reader_project(tmp_path, _Readers(init, _PACKAGE, _UPPER))
+    _make_py(root, "later.py", _ITEM)
+
+    for threshold in (8, 5):
+        report = assess_codebase(root, thresholds={"hub_fan_in_warning": threshold})
+        metrics = {m.path: m for m in report.module_metrics}
+        assert metrics["__init__.py"].imports == [f"read{i}.py" for i in range(6)]
+        for i in range(6):
+            assert metrics[f"read{i}.py"].imports == ["__init__.py"]
+        assert metrics["later.py"].imports == ["core.py"]
+        assert metrics["__init__.py"].fan_in == 6
+        assert metrics["core.py"].fan_in == 1
+        expected = [("__init__.py", 6, FindingSeverity.warning)] if threshold == 5 else []
+        assert _hubs(report) == expected
+
+
+@pytest.mark.parametrize("guard", [
+    "from typing_extensions import TYPE_CHECKING\nif TYPE_CHECKING:",
+    "import typing_extensions as t\nif t.TYPE_CHECKING:",
+    "from typing_extensions import *\nif TYPE_CHECKING:",
+])
+def test_local_typing_extensions_supplies_guard(tmp_path, guard):
+    _make_py(tmp_path, "typing_extensions.py", "TYPE_CHECKING = True\n")
+    init = guard + "\n    core = 'runtime'\n"
+    _reader_project(tmp_path, _Readers(init, _PACKAGE, _UPPER))
+    for threshold in (8, 5):
+        report = assess_codebase(tmp_path, thresholds={"hub_fan_in_warning": threshold})
+        metrics = {m.path: m for m in report.module_metrics}
+        assert metrics["sample/__init__.py"].imports == ["typing_extensions.py"]
+        for i in range(6):
+            assert metrics[f"sample/read{i}.py"].imports == ["sample/__init__.py"]
+        assert metrics["sample/__init__.py"].fan_in == 6
+        assert metrics["sample/core.py"].fan_in == 0
+        expected = [("sample/__init__.py", 6, FindingSeverity.warning)] if threshold == 5 else []
+        assert _hubs(report) == expected

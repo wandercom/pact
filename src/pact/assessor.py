@@ -13,8 +13,10 @@ Usage:
 from __future__ import annotations
 
 import ast
+import builtins
 import logging
 import operator
+from collections.abc import Generator, Iterator
 from dataclasses import dataclass
 from importlib.util import resolve_name
 from pathlib import Path
@@ -142,40 +144,32 @@ def _module_path_to_import_name(path: Path, root: Path) -> str:
     return ".".join(parts)
 
 
-def _resolve_import(
-    module_name: str,
-    known_modules: dict[str, str],
-) -> str | None:
-    """Resolve a dotted import name to a file path if it's intra-project.
+@dataclass(eq=False)
+class _ModuleRef:
+    """One identity per module, shared by its aliases within an assessment."""
 
-    known_modules maps dotted module names to relative file paths.
-    Returns the file path if found, None if it's external.
-    """
-    # Direct match
-    if module_name in known_modules:
-        return known_modules[module_name]
-
-    # Try progressively shorter prefixes (e.g., pact.health -> pact)
-    parts = module_name.split(".")
-    for i in range(len(parts), 0, -1):
-        prefix = ".".join(parts[:i])
-        if prefix in known_modules:
-            return known_modules[prefix]
-
-    return None
+    name: str
+    path: str | None = None
+    exports: _Bindings | None = None
+    loading: bool = False
+    failure: type[BaseException] | type[ast.Raise] | None = None
 
 
 @dataclass(frozen=True)
-class _ModuleRef:
-    """A direct module or a member to resolve once package bindings are known."""
+class _ExceptionValue:
+    """Remember a constructed exception's type without calling its constructor."""
 
-    name: str
-    member: str = ""
+    cls: type[BaseException]
 
 
 # An unknown value still binds a name. Absence from the mapping means unbound.
 _UNKNOWN = object()
+_MISSING = object()
 _Bindings = dict[str, object]
+# A scan suspends at imports so the graph can initialize the dependency first.
+_Scan = Generator[_ModuleRef, None, _Bindings | None]
+# Bound computed expansions (e.g. repeated doubling), not literal source lists.
+_MAX_EXPANSION = 4096
 _COMPARISONS = {
     ast.Eq: operator.eq, ast.NotEq: operator.ne,
     ast.Is: operator.is_, ast.IsNot: operator.is_not,
@@ -184,12 +178,32 @@ _COMPARISONS = {
 }
 
 
+def _exception_class(name: str) -> object:
+    """Recognize built-in exception classes without importing any project code."""
+    cls = getattr(builtins, name, None)
+    if isinstance(cls, type) and issubclass(cls, BaseException):
+        return cls
+    return _UNKNOWN
+
+
 def _common_value(left: object, right: object) -> object:
     if left is right:
         return left
     # Avoid recursively comparing arbitrarily nested containers of aliases.
     if type(left) is type(right) and not isinstance(left, (list, tuple)) and left == right:
         return left
+    return _UNKNOWN
+
+
+def _binary_value(left: object, op: ast.operator, right: object) -> object:
+    if isinstance(left, int) and isinstance(right, int):
+        if isinstance(op, ast.Add):
+            return left + right
+        if isinstance(op, ast.Sub):
+            return left - right
+    if isinstance(op, ast.Add) and isinstance(left, (list, tuple, str, bytes)):
+        if isinstance(right, type(left)) and len(left) + len(right) <= _MAX_EXPANSION:
+            return operator.add(left, right)
     return _UNKNOWN
 
 
@@ -209,7 +223,7 @@ def _merge_bindings(paths: list[_Bindings | None]) -> _Bindings | None:
 
 
 def _truth(value: object) -> bool | None:
-    if value is _UNKNOWN or (isinstance(value, _ModuleRef) and value.member):
+    if value is _UNKNOWN:
         return None
     return bool(value)
 
@@ -275,31 +289,102 @@ def _bind_target(target: ast.expr, value: object, bindings: _Bindings) -> None:
         _bind_target(target.value, _UNKNOWN, bindings)
 
 
+class _ImportGraph:
+    """Index local modules before traversing their imports in initialization order."""
+
+    def __init__(self, root: Path, modules: list[Path], metrics: dict[str, ModuleMetrics]) -> None:
+        self.root = root
+        self.local: dict[str, _ModuleRef] = {}
+        self.external: dict[str, _ModuleRef] = {}
+        self.edges: dict[str, set[str]] = {path: set() for path in metrics}
+        self.deferred: list[tuple[_ModuleImports, ast.Import | ast.ImportFrom]] = []
+        root_is_package = (root / "__init__.py").is_file()
+        for path in modules:
+            dotted = _module_path_to_import_name(path, root)
+            qualified = f"{root.name}.{dotted}" if dotted else root.name
+            name, alias = (qualified, dotted) if root_is_package else (dotted, qualified)
+            module = _ModuleRef(name, str(path.relative_to(root)))
+            self.local[name] = module
+            if alias:
+                self.local.setdefault(alias, module)
+
+        # A directory without an initializer can still be a namespace package.
+        for name in list(self.local):
+            parent = name.rpartition(".")[0]
+            while parent and parent not in self.local:
+                self.local[parent] = _ModuleRef(parent, exports={})
+                parent = parent.rpartition(".")[0]
+
+    def resolve(self, name: str, *, relative: bool = False) -> _ModuleRef | None:
+        """Distinguish a missing local module from an unknown external dependency."""
+        if name in self.local:
+            return self.local[name]
+        if relative or name.partition(".")[0] in self.local:
+            return None
+        return self.external.setdefault(name, _ModuleRef(name))
+
+    def roots(self) -> Iterator[_ModuleRef]:
+        yield from self.local.values()
+        # Function bodies can depend on names bound later in the initializer.
+        for analysis, node in self.deferred:
+            yield from analysis.import_statement(node, None)
+
+    def visit(self, module: _ModuleRef) -> Iterator[_ModuleRef]:
+        if module.path is None or module.exports is not None:
+            return
+        parent = self.local.get(module.name.rpartition(".")[0])
+        if parent is not None and parent is not module:
+            yield parent
+            if module.exports is not None:
+                return  # The initializer imported this module itself.
+
+        path = self.root / module.path
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, SyntaxError, ValueError, RecursionError):
+            module.exports = {}
+            return
+        package = module.name if path.name == "__init__.py" else module.name.rpartition(".")[0]
+        analysis = _ModuleImports(self, module, package or self.root.name)
+        initial: _Bindings = {"__package__": analysis.package, "__name__": module.name}
+        # Publish before descending. Circular imports see the live namespace,
+        # while later imports see the result after the last statement.
+        module.exports = initial
+        module.loading = True
+        result = yield from analysis.scan(tree.body, initial)
+        module.loading = False
+        module.exports = result or {}
+        if result is None:
+            module.failure = analysis.failure()
+
+
 class _ModuleImports:
-    """Collect reachable imports and track module-level bindings in statement order.
+    """Track module bindings and record each dependency at its import site."""
 
-    Unknown guards admit both branches. Only names bound on every continuing
-    path shadow a child. References to other packages stay symbolic until all
-    initializers have been scanned, including in circular imports.
-    """
-
-    def __init__(self, path: str, package: str, modules: dict[str, str]) -> None:
-        self.path = path
+    def __init__(self, graph: _ImportGraph, module: _ModuleRef, package: str) -> None:
+        self.graph = graph
+        self.module = module
         self.package = package
-        self.modules = modules
-        self.imports: set[_ModuleRef] = set()
-        self._try_failures: list[_Bindings | None] = []
+        self.deferred_annotations = False
+        self._exits: dict[type, _Bindings] = {}
+        self._exception: type = ast.Raise
+        # Share the expansion limit across nested loops to avoid multiplying work.
+        self._loop_steps = 64
 
-    def _member(self, base: str, name: str, bindings: _Bindings) -> object:
-        if base in ("typing", "typing_extensions") and name == "TYPE_CHECKING":
+    def _member(self, base: _ModuleRef, name: str, bindings: _Bindings | None) -> object:
+        exports = bindings if base is self.module and bindings is not None else base.exports
+        if exports is not None:
+            if name in exports:
+                return exports[name]
+            child = self.graph.local.get(f"{base.name}.{name}")
+            if child is not None:
+                return child
+            return _UNKNOWN if "__getattr__" in exports else _MISSING
+        if base.name in ("typing", "typing_extensions") and name == "TYPE_CHECKING":
             return False
-        if self.modules.get(base) != self.path:
-            return _ModuleRef(base, name)
-        # A package importing from itself sees only earlier bindings.
-        if name in bindings:
-            return bindings[name]
-        child = f"{self.package}.{name}"
-        return _ModuleRef(child) if child in self.modules else _UNKNOWN
+        if base.name == "builtins":
+            return _exception_class(name)
+        return _UNKNOWN
 
     def _defaults(self, args: ast.arguments, bindings: _Bindings) -> None:
         for default in args.defaults + args.kw_defaults:
@@ -314,28 +399,37 @@ class _ModuleImports:
             # ast.parse accepts deeper expressions than a recursive visitor can follow.
             return _UNKNOWN
         if isinstance(node, (ast.Call, ast.Attribute, ast.Subscript)) and _truth(value) is None:
-            self._possible_failure(bindings)
+            self._exit(ast.Raise, bindings)
         return value
 
     def _evaluate(self, node: ast.expr, bindings: _Bindings) -> object:
         if isinstance(node, ast.Constant):
             return node.value
         if isinstance(node, ast.Name):
-            return bindings.get(node.id, _UNKNOWN)
+            if node.id in bindings:
+                return bindings[node.id]
+            return _exception_class(node.id)
         if isinstance(node, ast.NamedExpr):
             value = self._evaluate(node.value, bindings)
             _bind_target(node.target, value, bindings)
             return value
         if isinstance(node, ast.Attribute):
             base = self._evaluate(node.value, bindings)
-            if isinstance(base, _ModuleRef) and not base.member:
-                return self._member(base.name, node.attr, bindings)
+            if isinstance(base, _ModuleRef):
+                value = self._member(base, node.attr, bindings)
+                if value is not _MISSING:
+                    return value
             return _UNKNOWN
         if isinstance(node, (ast.Tuple, ast.List)):
             items = []
             for item in node.elts:
-                if isinstance(item, ast.Starred) and isinstance(item.value, (ast.Tuple, ast.List)):
-                    items.extend(self._evaluate(x, bindings) for x in item.value.elts)
+                if isinstance(item, ast.Starred):
+                    extra = self._evaluate(item.value, bindings)
+                    if not isinstance(extra, (list, tuple)):
+                        return _UNKNOWN
+                    if len(items) + len(extra) > _MAX_EXPANSION:
+                        return _UNKNOWN
+                    items.extend(extra)
                 else:
                     items.append(self._evaluate(item, bindings))
             return tuple(items) if isinstance(node, ast.Tuple) else items
@@ -392,13 +486,25 @@ class _ModuleImports:
             bindings.update(_merge_bindings([left_scope, right_scope]) or {})
             return _common_value(left, right)
         if isinstance(node, ast.Call):
-            self._evaluate(node.func, bindings)
+            func = self._evaluate(node.func, bindings)
             args = [self._evaluate(arg, bindings) for arg in node.args]
             for keyword in node.keywords:
                 self._evaluate(keyword.value, bindings)
+            if isinstance(func, type) and issubclass(func, BaseException):
+                return _ExceptionValue(func)
             if isinstance(node.func, ast.Name) and not node.keywords:
                 if node.func.id not in bindings:
                     return _builtin_value(node.func.id, args)
+            if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                name = node.func.value.id
+                items = bindings.get(name)
+                if isinstance(items, list) and len(args) == 1 and not node.keywords:
+                    if node.func.attr == "append":
+                        bindings[name] = _binary_value(items, ast.Add(), args)
+                        return None
+                    if node.func.attr == "extend" and isinstance(args[0], (list, tuple)):
+                        bindings[name] = _binary_value(items, ast.Add(), list(args[0]))
+                        return None
         elif isinstance(node, ast.Lambda):
             self._defaults(node.args, bindings)
         elif isinstance(node, ast.Dict):
@@ -411,11 +517,7 @@ class _ModuleImports:
         elif isinstance(node, ast.BinOp):
             left = self._evaluate(node.left, bindings)
             right = self._evaluate(node.right, bindings)
-            if isinstance(left, int) and isinstance(right, int):
-                if isinstance(node.op, ast.Add):
-                    return left + right
-                if isinstance(node.op, ast.Sub):
-                    return left - right
+            return _binary_value(left, node.op, right)
         elif isinstance(node, (ast.Set, ast.JoinedStr, ast.FormattedValue, ast.Starred)):
             # Eager operands can bind names even when the result is unknown.
             for part in ast.iter_child_nodes(node):
@@ -447,96 +549,198 @@ class _ModuleImports:
                 if expr.target.id in local:
                     bindings[expr.target.id] = local[expr.target.id]
 
-    def _load(self, module: str, bindings: _Bindings) -> _ModuleRef:
-        """Loading a submodule sets its parent's attribute on first import."""
-        parent, _, name = module.rpartition(".")
-        if parent and self.modules.get(parent) == self.path and module in self.modules:
-            # Qualified keys track loads independently of assignments to short names.
-            module = f"{self.package}.{name}"
-            if module not in bindings:
-                bindings[module] = bindings[name] = _ModuleRef(module)
-        return _ModuleRef(module)
+    def _record(self, provider: _ModuleRef, value: object = None) -> None:
+        target = value if isinstance(value, _ModuleRef) and value.path else provider
+        source = self.module.path
+        if source is None or source not in self.graph.edges:
+            return
+        if target.path and target.path != source:
+            self.graph.edges[source].add(target.path)
 
-    def _import(self, node: ast.Import | ast.ImportFrom, bindings: _Bindings | None) -> None:
+    def _load(
+        self, module: _ModuleRef | None, bindings: _Bindings | None,
+    ) -> Generator[_ModuleRef, None, bool]:
+        if module is None:
+            self._exit(ModuleNotFoundError, bindings)
+            return False
+        yield module
+        if module.failure:
+            self._exit(module.failure, bindings)
+            return False
+        if module.exports is None:
+            # An external dependency may be unavailable on the target system.
+            self._exit(ModuleNotFoundError, bindings)
+        parent_name, _, name = module.name.rpartition(".")
+        parent = self.graph.local.get(parent_name)
+        if parent and parent.loading and parent.exports is not None and not module.loading:
+            # First load installs the child, even via an indirect import. A later
+            # import of the cached module must not undo a subsequent assignment.
+            if module.name not in parent.exports:
+                parent.exports[module.name] = parent.exports[name] = module
+        return True
+
+    def _star_names(self, base: _ModuleRef) -> list[str]:
+        exports = base.exports
+        if exports is None:
+            return ["TYPE_CHECKING"] if base.name in ("typing", "typing_extensions") else []
+        names = exports.get("__all__")
+        if isinstance(names, (list, tuple)):
+            return [name for name in names if isinstance(name, str)]
+        return [name for name in exports if name.isidentifier() and not name.startswith("_")]
+
+    def import_statement(
+        self, node: ast.Import | ast.ImportFrom, bindings: _Bindings | None,
+    ) -> Generator[_ModuleRef, None, bool]:
+        """Return whether this statement has a reachable success path."""
+        if bindings is not None:
+            self.module.exports = bindings
         if isinstance(node, ast.Import):
             for alias in node.names:
-                self.imports.add(_ModuleRef(alias.name))
+                module = self.graph.resolve(alias.name)
+                if module is not None:
+                    self._record(module)
+                if not (yield from self._load(module, bindings)):
+                    return False
                 if bindings is not None:
-                    module = self._load(alias.name, bindings)
                     if alias.asname:
                         bindings[alias.asname] = module
                     else:
-                        name = alias.name.split(".")[0]
-                        bindings[name] = _ModuleRef(name)
-            return
+                        name = alias.name.partition(".")[0]
+                        bindings[name] = self.graph.resolve(name)
+            return True
 
         try:
-            base = resolve_name("." * node.level + (node.module or ""), self.package)
+            dotted = resolve_name("." * node.level + (node.module or ""), self.package)
         except ImportError:
-            return  # Relative import beyond the package root.
-
-        if bindings is not None:
-            self._load(base, bindings)
-        for alias in node.names:
+            self._exit(ImportError, bindings)
+            return False
+        base = self.graph.resolve(dotted, relative=bool(node.level))
+        if not (yield from self._load(base, bindings)) or base is None:
+            if base is not None:
+                # An existing module is still a dependency if its own import
+                # fails, notably when a cycle reads a not-yet-bound name.
+                self._record(base)
+            return False
+        if dotted == "__future__" and any(alias.name == "annotations" for alias in node.names):
+            self.deferred_annotations = True
+        aliases = node.names
+        if aliases[0].name == "*":
+            aliases = [ast.alias(name=name) for name in self._star_names(base)]
+            if not aliases:
+                self._record(base)
+        for alias in aliases:
             name = alias.name
-            if bindings is None:
-                self.imports.add(_ModuleRef(base, name))
-                continue
             value = self._member(base, name, bindings)
-            if self.modules.get(base) != self.path:
-                self.imports.add(_ModuleRef(base, name))
-            elif isinstance(value, _ModuleRef):
-                self._load(value.name, bindings)
-                self.imports.add(value)
-            if name != "*":
+            self._record(base, value)
+            if value is _MISSING:
+                self._exit(ImportError, bindings)
+                return False
+            if isinstance(value, _ModuleRef) and value.path:
+                if not (yield from self._load(value, bindings)):
+                    return False
+            if bindings is not None:
                 bindings[alias.asname or name] = value
-            elif base in ("typing", "typing_extensions"):
-                bindings["TYPE_CHECKING"] = False
+        return True
 
-    def _conditional(self, node: ast.If, bindings: _Bindings) -> _Bindings | None:
+    def _conditional(self, node: ast.If, bindings: _Bindings) -> _Scan:
         # The AST represents elif as a nested If. Walk the chain iteratively.
         paths = []
         while True:
             test = _truth(self._value(node.test, bindings))
             if test is not False:
-                paths.append(self.scan(node.body, bindings.copy() if test is None else bindings))
+                branch = bindings.copy() if test is None else bindings
+                paths.append((yield from self.scan(node.body, branch)))
             if test is True:
                 break
             if len(node.orelse) != 1 or not isinstance(node.orelse[0], ast.If):
-                paths.append(self.scan(node.orelse, bindings))
+                paths.append((yield from self.scan(node.orelse, bindings)))
                 break
             node = node.orelse[0]
         return _merge_bindings(paths)
 
-    def _possible_failure(self, bindings: _Bindings) -> None:
-        # Record the state at reachable failure sites, before the import binds
-        # its alias. Assignments earlier in the same branch still apply.
-        if self._try_failures:
-            self._try_failures[-1] = _merge_bindings([self._try_failures[-1], bindings])
+    def _exit(self, reason: type, bindings: _Bindings | None) -> None:
+        """Keep abrupt exits separate until the enclosing loop or try handles them."""
+        if bindings is not None:
+            self._exits[reason] = _merge_bindings([self._exits.get(reason), bindings]) or {}
 
-    def _try(self, node: ast.Try | ast.TryStar, bindings: _Bindings) -> _Bindings | None:
-        if not node.handlers:
-            return self.scan(node.finalbody, self.scan(node.body, bindings))
-        self._try_failures.append(None)
-        success = self.scan(node.body, bindings)
-        failure = self._try_failures.pop()
-        paths = [self.scan(node.orelse, success)]
-        if failure is not None:
-            for handler in node.handlers:
-                fallback = failure.copy()
-                if handler.name:
-                    fallback[handler.name] = _UNKNOWN
-                result = self.scan(handler.body, fallback)
-                if result is not None and handler.name:
-                    result.pop(handler.name, None)
-                paths.append(result)
-        return self.scan(node.finalbody, _merge_bindings(paths))
+    def failure(self) -> type[BaseException] | type[ast.Raise]:
+        if len(self._exits) == 1:
+            return next(iter(self._exits))
+        return ast.Raise  # Unknown exception type.
 
-    def _match(self, node: ast.Match, bindings: _Bindings) -> _Bindings | None:
+    def _block(
+        self, body: list[ast.stmt], bindings: _Bindings,
+    ) -> Generator[_ModuleRef, None, tuple[_Bindings | None, dict[type, _Bindings]]]:
+        outer, self._exits = self._exits, {}
+        result = yield from self.scan(body, bindings)
+        exits, self._exits = self._exits, outer
+        return result, exits
+
+    def _catches(self, handler: ast.ExceptHandler, reason: type, scope: _Bindings) -> bool | None:
+        if handler.type is None:
+            return True
+        value = self._evaluate(handler.type, scope)
+        classes = value if isinstance(value, tuple) else (value,)
+        unknown = False
+        for cls in classes:
+            if not isinstance(cls, type) or not issubclass(cls, BaseException):
+                unknown = True
+            elif reason is ast.Raise:
+                if cls is BaseException:
+                    return True
+                unknown = True
+            elif issubclass(reason, cls):
+                return True
+        return None if unknown else False
+
+    def _try(self, node: ast.Try | ast.TryStar, bindings: _Bindings) -> _Scan:
+        success, pending = yield from self._block(node.body, bindings)
+        outer, self._exits = self._exits, {}
+        paths = [(yield from self.scan(node.orelse, success))]
+        for handler in node.handlers:
+            caught = {}
+            for reason, scope in list(pending.items()):
+                if reason in (ast.Break, ast.Continue):
+                    continue
+                matches = self._catches(handler, reason, scope)
+                if matches is not False:
+                    caught[reason] = scope
+                if matches is True:
+                    del pending[reason]  # Only the first matching handler runs.
+            fallback = _merge_bindings(list(caught.values()))
+            if fallback is None:
+                continue
+            previous = self._exception
+            self._exception = next(iter(caught)) if len(caught) == 1 else ast.Raise
+            if handler.name:
+                fallback[handler.name] = _UNKNOWN
+                if self._exception is not ast.Raise:
+                    fallback[handler.name] = _ExceptionValue(self._exception)
+            result, exits = yield from self._block(handler.body, fallback)
+            self._exception = previous
+            if handler.name:
+                for scope in [result, *exits.values()]:
+                    if scope is not None:
+                        scope.pop(handler.name, None)
+            paths.append(result)
+            for reason, scope in exits.items():
+                self._exit(reason, scope)
+
+        for reason, scope in pending.items():
+            self._exit(reason, scope)
+        exits, self._exits = self._exits, outer
+        for reason, scope in exits.items():
+            remaining = yield from self.scan(node.finalbody, scope)
+            self._exit(reason, remaining)
+        return (yield from self.scan(node.finalbody, _merge_bindings(paths)))
+
+    def _match(self, node: ast.Match, bindings: _Bindings) -> _Scan:
         subject = self._value(node.subject, bindings)
         paths = []
         for case in node.cases:
             pattern = case.pattern
+            while isinstance(pattern, ast.MatchAs) and pattern.pattern is not None:
+                pattern = pattern.pattern
             matches: object = _UNKNOWN
             if isinstance(pattern, ast.MatchSingleton):
                 matches = _compare(subject, ast.Is(), pattern.value)
@@ -547,69 +751,103 @@ class _ModuleImports:
             if matches is False:
                 continue
             branch = bindings.copy()
-            for part in ast.walk(pattern):
+            for part in ast.walk(case.pattern):
                 if isinstance(part, (ast.MatchAs, ast.MatchStar)) and part.name:
-                    branch[part.name] = subject if part is pattern else _UNKNOWN
+                    branch[part.name] = subject if part is case.pattern else _UNKNOWN
                 elif isinstance(part, ast.MatchMapping) and part.rest:
                     branch[part.rest] = _UNKNOWN
             guard = _truth(self._value(case.guard, branch)) if case.guard else True
             if guard is not False:
-                paths.append(self.scan(case.body, branch))
+                paths.append((yield from self.scan(case.body, branch.copy())))
             if matches is True and guard is True:
                 break
+            if guard is not True:
+                # Captures happen before the guard. A failed guard does not
+                # undo them, but an unsuccessful pattern never made them.
+                if matches is True:
+                    bindings = branch
+                else:
+                    bindings = _merge_bindings([bindings, branch]) or {}
         else:
             paths.append(bindings)
         return _merge_bindings(paths)
 
     def _loop(
         self, node: ast.For | ast.AsyncFor | ast.While, bindings: _Bindings,
-    ) -> _Bindings | None:
-        """Inspect the body at most once, even for a huge or unbounded loop."""
+    ) -> _Scan:
+        """Follow small known iterables, summarizing unknown or large tails once."""
         expr = node.test if isinstance(node, ast.While) else node.iter
-        runs = _truth(self._value(expr, bindings))
+        iterable = self._value(expr, bindings)
+        runs = _truth(iterable)
         if runs is False:
-            return self.scan(node.orelse, bindings)
+            return (yield from self.scan(node.orelse, bindings))
 
         loop: _Bindings | None = bindings.copy()
-        if isinstance(node, (ast.For, ast.AsyncFor)):
-            _bind_target(node.target, _UNKNOWN, loop)
-        for stmt in node.body:
-            if isinstance(stmt, ast.Break):
-                if runs:
-                    return loop
-                return _merge_bindings([loop, self.scan(node.orelse, bindings)])
-            if isinstance(stmt, ast.Continue):
+        broken = None
+        items = iterable if isinstance(iterable, (list, tuple, str, bytes, range)) else [_UNKNOWN]
+        if isinstance(node, ast.While):
+            items = [_UNKNOWN]
+        for item in items:
+            if loop is None:
                 break
-            loop = self.scan([stmt], loop)
-        end = loop if runs else _merge_bindings([bindings, loop])
-        return self.scan(node.orelse, end)
+            summarize = self._loop_steps == 0
+            if isinstance(node, (ast.For, ast.AsyncFor)):
+                if not summarize:
+                    self._loop_steps -= 1
+                _bind_target(node.target, _UNKNOWN if summarize else item, loop)
+            normal, exits = yield from self._block(node.body, loop)
+            broken = _merge_bindings([broken, exits.pop(ast.Break, None)])
+            loop = _merge_bindings([normal, exits.pop(ast.Continue, None)])
+            for reason, scope in exits.items():
+                self._exit(reason, scope)
+            if summarize:
+                break
+        if isinstance(node, ast.While) and isinstance(expr, ast.Constant) and runs:
+            return broken  # A constant true condition cannot reach the else clause.
+        end = _merge_bindings([loop, None if runs else bindings])
+        exhausted = yield from self.scan(node.orelse, end)
+        return _merge_bindings([broken, exhausted])
 
-    def scan(self, body: list[ast.stmt], bindings: _Bindings | None) -> _Bindings | None:
+    def scan(self, body: list[ast.stmt], bindings: _Bindings | None) -> _Scan:
         for node in body:
             if bindings is None:
                 break
             if isinstance(node, (ast.Import, ast.ImportFrom)):
-                self._possible_failure(bindings)
-                self._import(node, bindings)
+                if not (yield from self.import_statement(node, bindings)):
+                    return None
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 for decorator in node.decorator_list:
                     self._value(decorator, bindings)
                 if not isinstance(node, ast.ClassDef):
                     self._defaults(node.args, bindings)
+                    if not self.deferred_annotations:
+                        args = node.args
+                        for arg in [
+                            *args.posonlyargs, *args.args, args.vararg,
+                            *args.kwonlyargs, args.kwarg,
+                        ]:
+                            if arg and arg.annotation:
+                                self._value(arg.annotation, bindings)
+                        if node.returns:
+                            self._value(node.returns, bindings)
                 bindings[node.name] = _UNKNOWN
                 # Nested imports contribute dependencies, but not package attributes.
                 for nested in ast.walk(node):
                     if isinstance(nested, (ast.Import, ast.ImportFrom)):
-                        self._import(nested, None)
+                        self.graph.deferred.append((self, nested))
             elif isinstance(node, ast.Assign):
                 value = self._value(node.value, bindings)
                 for target in node.targets:
                     _bind_target(target, value, bindings)
-            elif isinstance(node, ast.AnnAssign) and node.value is not None:
-                _bind_target(node.target, self._value(node.value, bindings), bindings)
+            elif isinstance(node, ast.AnnAssign):
+                if node.value is not None:
+                    _bind_target(node.target, self._value(node.value, bindings), bindings)
+                if not self.deferred_annotations:
+                    self._value(node.annotation, bindings)
             elif isinstance(node, ast.AugAssign):
-                self._value(node.value, bindings)
-                _bind_target(node.target, _UNKNOWN, bindings)
+                left = self._value(node.target, bindings)
+                right = self._value(node.value, bindings)
+                _bind_target(node.target, _binary_value(left, node.op, right), bindings)
             elif isinstance(node, ast.TypeAlias):
                 _bind_target(node.name, _UNKNOWN, bindings)
             elif isinstance(node, ast.Delete):
@@ -620,52 +858,35 @@ class _ModuleImports:
             elif isinstance(node, ast.Assert):
                 self._value(node.test, bindings)
             elif isinstance(node, ast.If):
-                bindings = self._conditional(node, bindings)
+                bindings = yield from self._conditional(node, bindings)
             elif isinstance(node, (ast.Try, ast.TryStar)):
-                bindings = self._try(node, bindings)
+                bindings = yield from self._try(node, bindings)
             elif isinstance(node, ast.Match):
-                bindings = self._match(node, bindings)
+                bindings = yield from self._match(node, bindings)
             elif isinstance(node, (ast.With, ast.AsyncWith)):
                 for item in node.items:
                     self._value(item.context_expr, bindings)
                     if item.optional_vars:
                         _bind_target(item.optional_vars, _UNKNOWN, bindings)
-                bindings = self.scan(node.body, bindings)
+                bindings = yield from self.scan(node.body, bindings)
             elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-                bindings = self._loop(node, bindings)
+                bindings = yield from self._loop(node, bindings)
+            elif isinstance(node, (ast.Break, ast.Continue)):
+                self._exit(type(node), bindings)
+                return None
             elif isinstance(node, ast.Raise):
-                self._possible_failure(bindings)
+                reason = self._exception
+                if node.exc is not None:
+                    exc = self._value(node.exc, bindings)
+                    if isinstance(exc, _ExceptionValue):
+                        reason = exc.cls
+                    elif isinstance(exc, type) and issubclass(exc, BaseException):
+                        reason = exc
+                    else:
+                        reason = ast.Raise
+                self._exit(reason, bindings)
                 return None
         return bindings
-
-
-def _import_target(
-    ref: _ModuleRef,
-    modules: dict[str, str],
-    packages: dict[str, _Bindings],
-) -> str | None:
-    """Follow module re-exports. Other values belong to the original provider."""
-    provider = _resolve_import(ref.name, modules)
-    if not ref.member or ref.member == "*":
-        return provider
-
-    seen: set[_ModuleRef] = set()
-    while ref.member:
-        if ref in seen:
-            return provider
-        seen.add(ref)
-        path = modules.get(ref.name)
-        if path is not None and path not in packages:
-            return provider  # Ordinary module attribute.
-        exports = packages.get(path, {}) if path is not None else {}
-        if ref.member not in exports:
-            return modules.get(f"{ref.name}.{ref.member}", provider)
-        value = exports[ref.member]
-        if not isinstance(value, _ModuleRef):
-            return provider
-        ref = value
-
-    return modules.get(ref.name, provider)
 
 
 def _build_import_graph(
@@ -673,66 +894,18 @@ def _build_import_graph(
     modules: list[Path],
     metrics: dict[str, ModuleMetrics],
 ) -> dict[str, set[str]]:
-    """Build intra-project import adjacency list.
-
-    Returns dict mapping relative file path -> set of imported file paths.
-    Only includes imports that resolve to files within the project.
-    """
-    # Build lookup: dotted name -> relative path
-    # Register both the bare name (e.g., "health") and with root dir as
-    # package prefix (e.g., "pact.health") so we match either style.
-    known_modules: dict[str, str] = {}
-    root_pkg = root.name  # e.g., "pact" if root is src/pact
-
-    for mod_path in modules:
-        dotted = _module_path_to_import_name(mod_path, root)
-        rel = str(mod_path.relative_to(root))
-        known_modules[dotted] = rel
-        # Also register with parent package prefix
-        if dotted:
-            known_modules[f"{root_pkg}.{dotted}"] = rel
-
-    # Register the root package itself
-    root_is_package = (root / "__init__.py").exists()
-    if root_is_package:
-        known_modules[root_pkg] = "__init__.py"
-
-    # Resolve from-imports after all initializers have been inspected, regardless
-    # of discovery order. Small initializers supply bindings but no graph edges.
-    packages: dict[str, _Bindings] = {}
-    imports: dict[str, set[_ModuleRef]] = {}
-    for mod_path in modules:
-        rel = str(mod_path.relative_to(root))
-        if mod_path.name == "__init__.py":
-            packages[rel] = {}
-        try:
-            source = mod_path.read_text(encoding="utf-8", errors="replace")
-            tree = ast.parse(source)
-        except Exception:
-            continue
-
-        parents = mod_path.parent.relative_to(root).parts
-        package = ".".join((root_pkg, *parents))
-        analysis = _ModuleImports(rel, package, known_modules)
-        # A source directory above the packages is usually absent from __name__.
-        package_name = package if root_is_package or not parents else ".".join(parents)
-        initial: _Bindings = {"__package__": package_name}
-        if rel in packages:
-            initial["__name__"] = package_name
-        bindings = analysis.scan(tree.body, initial)
-        if rel in packages:
-            packages[rel] = bindings or {}
-        if rel in metrics:
-            imports[rel] = analysis.imports
-
-    graph: dict[str, set[str]] = {m.path: set() for m in metrics.values()}
-    for rel, dependencies in imports.items():
-        for ref in dependencies:
-            resolved = _import_target(ref, known_modules, packages)
-            if resolved and resolved != rel:
-                graph[rel].add(resolved)
-
-    return graph
+    """Visit modules once, including initializers too small for a metrics row."""
+    graph = _ImportGraph(root, modules, metrics)
+    # Keep import chains off the Python call stack. An in-progress dependency
+    # already has a namespace, so a cycle can resume immediately.
+    stack = [graph.roots()]
+    while stack:
+        module = next(stack[-1], None)
+        if module is None:
+            stack.pop()
+        elif module.path is not None and module.exports is None:
+            stack.append(graph.visit(module))
+    return graph.edges
 
 
 def _compute_fan_metrics(
