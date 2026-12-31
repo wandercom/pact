@@ -29,9 +29,9 @@ from pact.schemas import TestResults
 
 @pytest.fixture
 def tmp_project(tmp_path: Path) -> ProjectManager:
-    pm = ProjectManager(tmp_path / "test-project")
-    pm.init()
-    return pm
+    # Attempt storage creates its directories on demand. Full init also writes
+    # a non-ASCII .gitattributes template using the host's default encoding.
+    return ProjectManager(tmp_path / "test-project")
 
 
 @pytest.fixture
@@ -125,10 +125,33 @@ class TestImplementationSources:
         assert _lines(_diff(tmp_project)) == ["Only one implementation found: current", "b.py"]
         assert [a["attempt_id"] for a in tmp_project.list_attempts("unit")] == ["abcd1234"]
 
-    def test_undecodable_content(self, tmp_project: ProjectManager):
-        _write(tmp_project.impl_src_dir("unit"), "a.py", b"live")
-        _write(tmp_project.attempt_src_dir("unit", "abcd1234"), "a.py", b"\xff")
-        assert "[binary] a.py" in _diff(tmp_project)
+    @pytest.mark.parametrize("codec, expected", [
+        ("utf-8", ["[binary] a.py"]),
+        ("cp1251", [
+            "--- current/a.py", "+++ abcd1234 (competitive)/a.py",
+            "@@ -1 +1 @@", "-live+\u044f",
+        ]),
+    ])
+    def test_undecodable_content(self, tmp_project: ProjectManager, monkeypatch, codec, expected):
+        current = _write(tmp_project.impl_src_dir("unit"), "a.py", b"live")
+        saved = _write(tmp_project.attempt_src_dir("unit", "abcd1234"), "a.py", b"\xff")
+        real_open = io.open
+
+        # 0xff is valid CP1251. Control the default for these two text reads
+        # without changing the process locale or replacing the real decoder.
+        def open_source(file, mode="r", buffering=-1, encoding=None, *args, **kwargs):
+            if file in (current, saved) and mode == "r" and encoding in (None, "locale"):
+                encoding = codec
+            return real_open(file, mode, buffering, encoding, *args, **kwargs)
+
+        monkeypatch.setattr(io, "open", open_source)
+        assert _lines(_diff(tmp_project)) == [
+            "Available implementations for unit:",
+            "[0] current",
+            "[1] abcd1234 (competitive)",
+            "Diff: current vs abcd1234 (competitive)",
+            *expected,
+        ]
 
 
 def _save_current(project: ProjectManager, name: str, data: bytes, number: int):
@@ -697,7 +720,6 @@ def _reduce(tmp_path: Path, history: list[Action], failure: Exception) -> list[A
     def reproduces(candidate):
         with TemporaryDirectory(dir=tmp_path) as directory:
             project = ProjectManager(directory)
-            project.init()
             trees: Trees = {"current": {}}
             try:
                 for action in candidate:
