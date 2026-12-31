@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from functools import cache, partial, update_wrapper
 from types import coroutine
 
@@ -235,3 +236,138 @@ def test_recorders_keep_parent_tests_separate():
     green, = second.traces
     _assert_trace(original, "glaze", "mix", {"color": "amber"}, "amber")
     _assert_trace(green, "glaze", "mix", {"color": "green"}, "green")
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_sync_child_returns_its_original_coroutine_for_immediate_close(marked):
+    async def name(shade):
+        return "indigo"
+
+    pending = name(7)
+
+    def lookup():
+        return pending
+
+    if marked:
+        inspect.markcoroutinefunction(lookup)
+
+    recorder = _recorder()
+    try:
+        call = recorder.wrap("tint", lookup)()
+        call.close()
+        assert inspect.getcoroutinestate(pending) == inspect.CORO_CLOSED
+        assert call is pending
+    finally:
+        pending.close()
+
+    trace, = recorder.traces
+    _assert_trace(trace, "tint", "lookup", {}, str(pending))
+
+
+def test_async_missing_argument_raises_at_call_time():
+    async def name(shade):
+        return "indigo"
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("tint", name)
+    assert inspect.iscoroutinefunction(wrapped)
+    with pytest.raises(TypeError, match="missing .* positional argument: 'shade'") as exc:
+        wrapped().close()
+
+    trace, = recorder.traces
+    _assert_trace(trace, "tint", "name", {}, "", exc.value)
+
+
+def test_tracing_does_not_mutate_values_through_string_or_container_formatting():
+    class Swatch:
+        def __init__(self):
+            self.color = "blue"
+
+        def __str__(self):
+            self.color = "red"
+            return self.color
+
+        __repr__ = __str__
+
+    def paint(swatch, palette):
+        assert swatch.color == "blue"
+        assert palette[0].color == "blue"
+        return swatch
+
+    recorder = _recorder()
+    swatch = Swatch()
+    palette = [Swatch()]
+    assert recorder.wrap("paint", paint)(swatch, palette) is swatch
+    assert swatch.color == "blue"
+    assert palette[0].color == "blue"
+    trace, = recorder.traces
+    assert trace.inputs["swatch"]
+    assert trace.inputs["palette"]
+    assert trace.output
+    assert trace.error == ""
+
+
+def test_exception_formatter_cannot_replace_the_child_error():
+    class EmptyBin(ValueError):
+        def __str__(self):
+            raise asyncio.CancelledError()
+
+    error = EmptyBin("empty blue")
+
+    def take(bin):
+        raise error
+
+    recorder = _recorder()
+    with pytest.raises(EmptyBin) as exc:
+        recorder.wrap("bins", take)("blue")
+
+    assert exc.value is error
+    trace, = recorder.traces
+    assert trace.inputs == {"bin": "blue"}
+    assert trace.output == ""
+    assert "EmptyBin" in trace.error
+    assert "empty blue" in trace.error
+
+
+@pytest.mark.parametrize("error", [
+    KeyError("blue"),
+    FileNotFoundError(2, "missing swatch", "blue"),
+])
+def test_builtin_error_keeps_its_formatted_message(error):
+    def take(bin):
+        raise error
+
+    recorder = _recorder()
+    with pytest.raises(type(error)) as exc:
+        recorder.wrap("bins", take)("blue")
+
+    assert exc.value is error
+    trace, = recorder.traces
+    _assert_trace(trace, "bins", "take", {"bin": "blue"}, "", error)
+
+
+def test_keyword_matching_omitted_positional_only_parameter_belongs_to_kwargs():
+    def add(width=2, margin=3, /, **options):
+        assert options == {"color": "blue", "margin": 9}
+        return width + margin
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", add)
+    assert wrapped(color="blue", margin=9) == 5
+
+    trace, = recorder.traces
+    inputs = {"options": "{'color': 'blue', 'margin': 9}"}
+    _assert_trace(trace, "tiles", "add", inputs, "5")
+
+
+def test_async_partial_can_fix_a_keyword_matching_a_positional_only_name():
+    async def mix(color, /, **options):
+        return color + " and " + options["color"]
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("glaze", partial(mix, color="green"))
+    assert asyncio.run(wrapped("amber")) == "amber and green"
+
+    trace, = recorder.traces
+    inputs = {"color": "amber", "options": "{'color': 'green'}"}
+    _assert_trace(trace, "glaze", "mix", inputs, "amber and green")
