@@ -257,3 +257,59 @@ def test_unknown_owner(tmp_path, contracts, ref):
     assert "unknown component" in finding.description.lower()
     assert ref in finding.description
     assert ref in finding.suggestion
+
+
+@pytest.mark.parametrize("wrapper", ["list", "Optional", "collections.abc.Sequence"])
+def test_comma_in_single_argument(tmp_path, contracts, wrapper):
+    ref = "legacy,shell.Outline"
+    contracts["ridge"].functions[0].inputs[0].type_ref = f"{wrapper}[{ref}]"
+    finding, = _analyze(tmp_path, contracts).findings
+    assert finding.component_id == "ridge"
+    assert "unknown component" in finding.description.lower()
+    assert f"'{ref}'" in finding.description
+    assert f"'{ref}'" in finding.suggestion
+
+
+@pytest.mark.parametrize("expression, name", [
+    ("shell.Draft'sOutline | shell.Outline", "Draft'sOutline"),
+    ("list[shell.Draft]]", "Draft]"),
+    ("list[list[shell.Draft]]]", "Draft]"),
+    ("dict[list[shell.Draft]], str]", "Draft]"),
+    ('list["shell.Draft "]', "Draft "),
+    ("list[r'shell.Draft ']", "Draft "),
+])
+def test_exact_name_in_expression(tmp_path, contracts, expression, name):
+    field = contracts["ridge"].functions[0].inputs[0]
+    field.type_ref = expression
+    contracts["shell"].types.append(TypeSpec(name=name, kind="struct"))
+    assert _analyze(tmp_path, contracts).findings == []
+    field.type_ref = expression + " | shell.Outlinex"
+    _missing(_analyze(tmp_path, contracts))
+    field.type_ref = expression
+    contracts["shell"].types[-1].name = "Draft"
+    _missing(_analyze(tmp_path, contracts), name)
+
+
+@pytest.mark.parametrize("expression", [
+    "collections.abc.Sequence[shell.Outline]",
+    "collections.abc.Mapping[str, list[shell.Outline]]",
+])
+def test_qualified_container(tmp_path, contracts, expression):
+    field = contracts["ridge"].functions[0].inputs[0]
+    field.type_ref = expression
+    assert _analyze(tmp_path, contracts).findings == []
+    field.type_ref = field.type_ref.replace("Outline", "Outlinex")
+    _missing(_analyze(tmp_path, contracts))
+
+
+@pytest.mark.parametrize("module", ["typing", "typing_extensions"])
+def test_wrapper_and_component_share_module_name(tmp_path, module):
+    contracts = _contracts(module)
+    field = contracts["ridge"].functions[0].inputs[0]
+    literal = f'{module}.Literal["{module}.Outlinex"]'
+    field.type_ref = literal
+    assert _analyze(tmp_path, contracts).findings == []
+    field.type_ref = f'{literal} | {module}.Annotated[{module}.Outlinex, "label"]'
+    _missing(_analyze(tmp_path, contracts), owner=module)
+    field.type_ref = f"{module}.Custom[id]"
+    _missing(_analyze(tmp_path, contracts), "Custom[id]", module)

@@ -187,6 +187,35 @@ def _check_duplication(
     return findings
 
 
+# A comma can separate type arguments only where the wrapper takes more
+# than one. In list[legacy,shell.Outline] it belongs to the component ID.
+_SINGLE_ARGUMENT = frozenset({
+    "list", "set", "frozenset", "type", "List", "Set", "FrozenSet", "Type",
+    "Optional", "Sequence", "MutableSequence", "MutableSet", "AbstractSet",
+    "Collection", "Container", "Iterable", "Iterator", "Reversible", "Awaitable",
+    "AsyncIterable", "AsyncIterator", "Deque", "Counter", "KeysView", "ValuesView",
+    "ClassVar", "Final", "Required", "NotRequired", "ReadOnly", "Unpack",
+    "TypeGuard", "TypeIs", "Pattern", "Match", "IO", "ContextManager",
+    "AsyncContextManager", "deque",
+})
+_STANDARD_WRAPPERS = _SINGLE_ARGUMENT | {
+    "dict", "tuple", "Dict", "Tuple", "Union", "Literal", "Annotated",
+    "Mapping", "MutableMapping", "ItemsView", "DefaultDict", "defaultdict",
+    "OrderedDict", "ChainMap", "Callable", "Concatenate", "Generator",
+    "AsyncGenerator", "Coroutine", "Generic", "Protocol",
+}
+_TYPE_MODULES = {"typing", "typing_extensions", "collections.abc", "collections", "builtins"}
+
+
+def _starts_string(expr: str, index: int) -> bool:
+    """Accept string prefixes at a token boundary, but keep apostrophes in names."""
+    if index >= 2 and expr[index - 2:index].lower() in ("br", "rb", "fr", "rf"):
+        index -= 2
+    elif index and expr[index - 1] in "rRuUbBfF":
+        index -= 1
+    return index == 0 or expr[index - 1].isspace() or expr[index - 1] in "[({,|:="
+
+
 def _delimiters(expr: str) -> dict[int, int]:
     """Index balanced groups. Quoted spans are opaque even after a string prefix."""
     pairs = {}
@@ -195,12 +224,15 @@ def _delimiters(expr: str) -> dict[int, int]:
     i = 0
     while i < len(expr):
         char = expr[i]
-        if char in ("'", '"'):
+        if char in ("'", '"') and _starts_string(expr, i):
             quote = char * 3 if expr.startswith(char * 3, i) else char
             start = i
             i += len(quote)
             while i < len(expr) and not expr.startswith(quote, i):
                 i += 2 if expr[i] == "\\" else 1
+            if i >= len(expr):
+                i = start + 1
+                continue
             i += len(quote)
             pairs[start] = i - 1
             continue
@@ -210,6 +242,25 @@ def _delimiters(expr: str) -> dict[int, int]:
             pairs[stack.pop()] = i
         i += 1
     return pairs
+
+
+def _wrapper_name(text: str, pairs: dict[int, int], start: int, end: int) -> str | None:
+    """Recognize a whole container, including when a name ends in a bracket."""
+    if text[end - 1] != "]":
+        return None
+    bracket = text.find("[", start, end)
+    close = pairs.get(bracket)
+    if close is None:
+        return None
+    # The outermost span owns the last bracket. An earlier match can be
+    # punctuation in an argument (list[shell.Draft]]), but a suffix such
+    # as [id]_shell is part of a name, not a container.
+    if close != end - 1 and not text[close + 1:end].lstrip().startswith(("]", ",")):
+        return None
+    module, _, name = text[start:bracket].rstrip().rpartition(".")
+    if module and (module not in _TYPE_MODULES or name not in _STANDARD_WRAPPERS):
+        return None
+    return name or "[]"
 
 
 def _type_references(
@@ -226,14 +277,14 @@ def _type_references(
         return []
 
     references = []
-    pending = [(expr, _delimiters(expr), 0, len(expr), "")]
+    pending = [(expr, _delimiters(expr), 0, len(expr), "", False)]
     while pending:
-        text, pairs, start, end, container = pending.pop()
+        text, pairs, start, end, container, quoted = pending.pop()
         # Try the original spelling before discarding separator whitespace.
         owner = None
         while start < end:
             owner = next((cid for cid in owners if text.startswith(cid + ".", start, end)), None)
-            if owner is not None or not text[start].isspace():
+            if owner is not None or (quoted and start == 0) or not text[start].isspace():
                 break
             start += 1
 
@@ -243,19 +294,22 @@ def _type_references(
         while i < end:
             if text[i] == "|" or (container and text[i] == ","):
                 if container != "Annotated" or text[i] != ",":
-                    pending.append((text, pairs, i + 1, end, container))
+                    pending.append((text, pairs, i + 1, end, container, quoted))
                 end = i
                 break
             i = pairs.get(i, i) + 1
 
-        while end > start and text[end - 1].isspace():
-            end -= 1
+        # Only separator whitespace is disposable. Spaces immediately
+        # inside the quotes are part of the referenced name.
+        if not quoted or end < len(text):
+            while end > start and text[end - 1].isspace():
+                end -= 1
         if start >= end:
             continue
 
         if owner is None:
             if pairs.get(start) == end - 1 and text[start] == "(":
-                pending.append((text, pairs, start + 1, end - 1, ""))
+                pending.append((text, pairs, start + 1, end - 1, "", False))
                 continue
             if text[end - 1] in ("'", '"'):
                 quote = start
@@ -264,17 +318,17 @@ def _type_references(
                 if pairs.get(quote) == end - 1 and text[quote] in ("'", '"'):
                     width = 3 if text.startswith(text[quote] * 3, quote) else 1
                     inner = text[quote + width:end - width]
-                    pending.append((inner, _delimiters(inner), 0, len(inner), ""))
+                    pending.append((inner, _delimiters(inner), 0, len(inner), "", True))
                     continue
-            bracket = text.find("[", start, end)
-            if pairs.get(bracket) == end - 1:
-                wrapper = text[start:bracket].rstrip()
-                if wrapper.startswith(("typing.", "typing_extensions.")):
-                    wrapper = wrapper.split(".", 1)[1]
-                if "." not in wrapper:
-                    if wrapper != "Literal":
-                        pending.append((text, pairs, bracket + 1, end - 1, wrapper or "[]"))
-                    continue
+
+        # Standard wrappers still apply when a component is named typing.
+        wrapper = _wrapper_name(text, pairs, start, end)
+        if wrapper is not None:
+            if wrapper != "Literal":
+                bracket = text.index("[", start, end)
+                args = "" if wrapper in _SINGLE_ARGUMENT else wrapper
+                pending.append((text, pairs, bracket + 1, end - 1, args, False))
+            continue
 
         reference = text[start:end]
         if "." in reference and reference != "...":
