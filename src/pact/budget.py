@@ -10,14 +10,25 @@ import json
 import logging
 import math
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from pathlib import Path
 from threading import RLock
-from typing import Annotated
+from typing import Annotated, Self
 
-from pydantic import BaseModel, Field, ValidatorFunctionWrapHandler, WrapValidator
+import yaml
+from pydantic import (
+    BaseModel,
+    Field,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
+    ValidatorFunctionWrapHandler,
+    WrapValidator,
+    model_serializer,
+    model_validator,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +136,11 @@ class _PreciseFloat(float):
         return type(self), (self.exact,)
 
 
+# PyYAML dispatches on exact types and otherwise treats float subclasses as objects.
+yaml.SafeDumper.add_multi_representer(_PreciseFloat, yaml.SafeDumper.represent_float)
+yaml.Dumper.add_multi_representer(_PreciseFloat, yaml.Dumper.represent_float)
+
+
 def _exact(value: _Amount) -> _Amount:
     """Use the decimal spelling of finite floats, with no fixed precision cutoff."""
     if isinstance(value, _PreciseFloat):
@@ -132,7 +148,7 @@ def _exact(value: _Amount) -> _Amount:
     if isinstance(value, int):
         return Fraction(value)
     if isinstance(value, float) and math.isfinite(value):
-        return Fraction(str(value))
+        return Fraction(str(float(value)))
     return value
 
 
@@ -144,11 +160,13 @@ def _as_float(value: _Amount | Decimal) -> float:
         return math.inf if value > 0 else -math.inf
 
 
-def _stored_float(value: _Amount | Decimal) -> float:
+def _stored_float(
+    value: _Amount | Decimal, precise_type: type[_PreciseFloat] = _PreciseFloat,
+) -> float:
     """Use a plain float whenever its decimal spelling retains the entire amount."""
     rounded = _as_float(value)
     if isinstance(value, (Decimal, Fraction)) and _exact(rounded) != value:
-        return _PreciseFloat(value)
+        return precise_type(value)
     return rounded
 
 
@@ -165,6 +183,45 @@ def _add(left: _Amount, right: _Amount) -> _Amount:
     return left + right
 
 
+class _BudgetRatio(_PreciseFloat):
+    """Compare spend ratios with decimal limits before rounding either side."""
+
+    def __lt__(self, other: float) -> bool:
+        return self.exact < _exact(other)
+
+    def __le__(self, other: float) -> bool:
+        return self.exact <= _exact(other)
+
+    def __gt__(self, other: float) -> bool:
+        return self.exact > _exact(other)
+
+    def __ge__(self, other: float) -> bool:
+        return self.exact >= _exact(other)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, (int, float, Fraction)):
+            return self.exact == _exact(other)
+        if isinstance(other, Decimal):
+            return self.exact == other
+        return NotImplemented
+
+    def __ne__(self, other: object) -> bool:
+        return not (self == other)
+
+    def __hash__(self) -> int:
+        return hash(self.exact)
+
+
+class _ProjectSpend(_PreciseFloat):
+    """Keep the exact numerator when callers divide spend by a budget."""
+
+    def __truediv__(self, other: float) -> float:
+        total = _exact(other)
+        if isinstance(total, Fraction) and total:
+            return _stored_float(Fraction(self.exact) / total, _BudgetRatio)
+        return super().__truediv__(other)
+
+
 @dataclass
 class BudgetTracker:
     """Tracks per-project spend in dollars."""
@@ -174,10 +231,10 @@ class BudgetTracker:
     input_cost_per_million: float = 0.0
     output_cost_per_million: float = 0.0
 
-    _project_spend: _Amount = 0.0
+    _project_spend: float = 0.0
     _project_tokens_in: int = 0
     _project_tokens_out: int = 0
-    _daily_spend: _Amount = 0.0
+    _daily_spend: float = 0.0
     _day_start: float = field(default_factory=lambda: time.monotonic())
     _cache_creation_tokens: int = 0
     _cache_read_tokens: int = 0
@@ -211,10 +268,11 @@ class BudgetTracker:
             cost = _exact(self.tokens_to_dollars(input_tokens, output_tokens))
             project_spend = _add(self._project_spend, cost)
             daily_spend = _add(self._daily_spend, cost)
-            self._project_spend = project_spend
+            self._project_spend, self._daily_spend = (
+                _stored_float(project_spend), _stored_float(daily_spend),
+            )
             self._project_tokens_in += input_tokens
             self._project_tokens_out += output_tokens
-            self._daily_spend = daily_spend
 
         if project_spend > _exact(self.per_project_cap):
             logger.warning(
@@ -260,7 +318,10 @@ class BudgetTracker:
 
     @property
     def project_spend(self) -> float:
-        return _as_float(self._project_spend)
+        spent = _exact(self._project_spend)
+        if isinstance(spent, Fraction) and spent:
+            return _ProjectSpend(spent)
+        return _as_float(spent)
 
     @property
     def project_tokens(self) -> tuple[int, int]:
@@ -327,21 +388,115 @@ class BudgetTracker:
         return self.summary()
 
 
-def _validate_spend(value: object, handler: ValidatorFunctionWrapHandler) -> float:
-    """Keep exact totals when Pydantic validates a copied spend dictionary."""
-    return value if isinstance(value, _PreciseFloat) else handler(value)
+def _preserve_digits(value: object, rounded: float) -> float:
+    """Retain original digits after the caller's normal numeric validation."""
+    if isinstance(value, _PreciseFloat):
+        return value
+    if not math.isfinite(rounded):
+        return rounded
+    if isinstance(value, Fraction):
+        return _stored_float(value)
+    if isinstance(value, bytes):
+        value = value.decode()
+    if isinstance(value, (int, str, Decimal)):
+        try:
+            number = Decimal(value)
+        except InvalidOperation:
+            # float accepts exponents beyond Decimal's representable range.
+            return rounded
+        if number.is_finite():
+            return _stored_float(number)
+    return rounded
+
+
+def _validate_amount(value: object, handler: ValidatorFunctionWrapHandler) -> float:
+    return _preserve_digits(value, handler(value))
+
+
+_PhaseAmount = Annotated[float, WrapValidator(_validate_amount)]
+
+
+def _phase_fields(data: object) -> Iterator[tuple[str, dict]]:
+    """Only visit phase maps present in this input or selected for export."""
+    if isinstance(data, dict):
+        for name in ("phase_spend", "phase_caps"):
+            values = data.get(name)
+            if isinstance(values, dict):
+                yield name, values
 
 
 class PhaseBudget(BaseModel):
     """Budget tracking broken down by pipeline phase."""
-    phase_spend: dict[str, Annotated[float, WrapValidator(_validate_spend)]] = Field(
+    phase_spend: dict[str, _PhaseAmount] = Field(
         default_factory=dict,
         description="Spend per phase: {'interview': 0.50, 'decompose': 1.20, ...}",
     )
-    phase_caps: dict[str, float] = Field(
+    phase_caps: dict[str, _PhaseAmount] = Field(
         default_factory=dict,
         description="Max spend per phase as fraction of total: {'shaping': 0.15}",
     )
+
+    @classmethod
+    def model_validate_json(cls, json_data: str | bytes | bytearray, **kwargs) -> Self:
+        # Pydantic rounds JSON numbers before field validators see them. Keep
+        # its validation (including strict mode) and recover only lost digits.
+        model = super().model_validate_json(json_data, **kwargs)
+        raw = json.loads(json_data, parse_float=_read_rate)
+        for name, incoming in _phase_fields(raw):
+            values = getattr(model, name)
+            for phase, amount in incoming.items():
+                if isinstance(amount, _PreciseFloat) and values.get(phase) == amount:
+                    values[phase] = amount
+        return model
+
+    @model_serializer(mode="wrap")
+    def _dump_totals(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo):
+        # Keep public amounts numeric. Hex strings preserve extra digits even
+        # when the numerator or denominator exceeds the JSON integer limit.
+        with _spend_lock:
+            data = handler(self)
+            for name, visible in _phase_fields(data):
+                key = f"_{name}_exact"
+                if info.include is not None and key not in info.include:
+                    continue
+                if info.exclude and key in info.exclude:
+                    continue
+                exact = {
+                    phase: [hex(part) for part in amount.exact.as_integer_ratio()]
+                    for phase, amount in getattr(self, name).items()
+                    if (
+                        phase in visible and isinstance(amount, _PreciseFloat)
+                        and amount.exact != _exact(float(amount))
+                    )
+                }
+                if exact:
+                    data[key] = exact
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def _restore_totals(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        data = data.copy()
+        for name, values in _phase_fields(data):
+            exact = data.pop(f"_{name}_exact", None)
+            if not isinstance(exact, dict):
+                continue
+            restored = values.copy()
+            for phase, pair in exact.items():
+                if type(values.get(phase)) is not float or not isinstance(pair, list):
+                    continue
+                try:
+                    numerator, denominator = (int(part, 16) for part in pair)
+                    amount = _stored_float(Fraction(numerator, denominator))
+                except (TypeError, ValueError, ZeroDivisionError):
+                    continue
+                # An edited or deleted public value takes precedence over stale digits.
+                if values[phase] == amount:
+                    restored[phase] = amount
+            data[name] = restored
+        return data
 
     def record_spend(self, phase: str, amount: float) -> None:
         """Record spending for a specific phase."""
@@ -397,8 +552,7 @@ DEFAULT_PRICING_PATH = Path("~/.config/pact/model_pricing.json").expanduser()
 
 def _read_rate(value: str | int | float) -> float:
     """Use the original digits for both JSON numbers and numeric strings."""
-    rate = float(value)
-    return _stored_float(Decimal(value)) if math.isfinite(rate) else rate
+    return _preserve_digits(value, float(value))
 
 
 def _write_rate(rate: float) -> str:
