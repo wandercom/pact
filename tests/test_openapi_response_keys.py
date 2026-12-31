@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import socket
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -15,6 +17,7 @@ from pact.schemas_production import StaticCheckResult
 from tests.test_attempt_diff import _OPEN, _intercept
 from tests.test_production import _make_ready_pack, _write_yaml
 from tests.test_production_recheck import _validate
+from tests.test_production_recheck import fixed_clock as fixed_clock
 from tests.test_production_static import _result
 
 
@@ -77,9 +80,13 @@ def _assert_rate_limit(
 
 
 @pytest.fixture
-def no_external_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+def no_external_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def guard(path: Path) -> None:
-        if "delays.yaml" in str(path):
+        # Resolving the project also stats pytest's temporary directory and its parents.
+        if tmp_path.is_relative_to(path):
+            return
+        candidate = path.relative_to(tmp_path) if path.is_relative_to(tmp_path) else path
+        if any(part.partition("#")[0] == "delays.yaml" for part in candidate.parts):
             pytest.fail(f"Unexpected external reference lookup: {path}")
 
     def reject_network(*args, **kwargs) -> None:
@@ -91,6 +98,43 @@ def no_external_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket, "create_connection", reject_network)
     monkeypatch.setattr(socket.socket, "connect", reject_network)
     monkeypatch.setattr(socket.socket, "connect_ex", reject_network)
+
+
+class TestOpenAPIPackEnvironment:
+    # Class scope simulates the host clock before the per-test fixed_clock takes over.
+    @pytest.fixture(scope="class", autouse=True, params=[0, -1], ids=["steady", "backward"])
+    @classmethod
+    def host_clock(cls, request):
+        written = datetime(2026, 2, 1, tzinfo=timezone.utc)
+        with (
+            patch("tests.test_production.datetime", wraps=datetime) as writer,
+            patch("pact.production_validation.datetime", wraps=datetime) as reader,
+        ):
+            writer.now.return_value = written
+            reader.now.return_value = written + timedelta(seconds=request.param)
+            yield
+
+    @pytest.mark.parametrize("directory", ["delays-yaml-tests", "delays.yaml-tests"])
+    def test_valid_pack_ignores_host_clock_and_parent_name(
+        self, tmp_path: Path, no_external_lookup, directory: str,
+    ) -> None:
+        root = tmp_path / directory
+        initialize_production_pack(root)
+        _write_spec(root, {"/ponds": _get({"429": _response({"type": "integer"})})})
+        _make_ready_pack(root)
+
+        report = validate_production_pack(root)
+
+        _assert_rate_limit(report.static_checks, "pass", "info")
+        assert report.passed is True, report.findings
+
+
+@pytest.mark.parametrize("reference", ["delays.yaml", f"delays.yaml{HOLD}"])
+def test_external_document_lookup_is_blocked(
+    tmp_path: Path, no_external_lookup, reference: str,
+) -> None:
+    with pytest.raises(pytest.fail.Exception, match="Unexpected external reference lookup"):
+        (tmp_path / reference).stat()
 
 
 def test_numeric_429_counts_as_an_error_response(tmp_path: Path) -> None:
