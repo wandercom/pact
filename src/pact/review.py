@@ -103,6 +103,16 @@ def _invalid_constant(value: str) -> None:
     raise ValueError(f"invalid JSON number: {value}")
 
 
+def _valid_text(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _advocate_findings(text: str, titles: list[str]) -> str:
     """Collect titles separately so a process error cannot hide findings."""
     data = json.loads(
@@ -119,17 +129,19 @@ def _advocate_findings(text: str, titles: list[str]) -> str:
         return "Missing Advocate findings or persona_reports"
 
     blocking = []
+    count = 0
     for report in [data, *personas]:
         if not isinstance(report, dict):
             errors.append("Invalid Advocate persona report")
             continue
         persona = report.get("persona", "unknown")
-        if not isinstance(persona, str):
+        if not _valid_text(persona):
             errors.append("Invalid Advocate persona name")
             persona = "unknown"
-        persona.encode("utf-8")
+        if report.get("ok", True) is not True:
+            errors.append(f"Advocate reported unsuccessful review: {persona}")
         summary = report.get("summary", "")
-        if not isinstance(summary, str):
+        if not _valid_text(summary):
             errors.append("Invalid Advocate summary")
             summary = ""
         error = report.get("error")
@@ -142,21 +154,29 @@ def _advocate_findings(text: str, titles: list[str]) -> str:
         ):
             errors.append("Invalid or missing Advocate findings list")
             continue
+        count += len(findings)
+        if report is not data and "total_findings" in report:
+            total = report["total_findings"]
+            if type(total) is not int or total != len(findings):
+                errors.append("Invalid Advocate persona total_findings")
         for finding in findings:
             if not isinstance(finding, dict):
                 errors.append("Invalid Advocate finding")
                 continue
             title = finding.get("title")
             severity = finding.get("severity")
-            if not isinstance(title, str) or not title.strip():
+            if not _valid_text(title) or not title.strip():
                 errors.append("Invalid Advocate finding title")
                 continue
-            title.encode("utf-8")
             titles.append(title)
-            if not isinstance(severity, str) or not severity.strip():
+            severity = severity.strip().lower() if isinstance(severity, str) else ""
+            if severity not in {"critical", "high", "medium", "low", "info"}:
                 errors.append("Invalid Advocate finding severity")
-            elif severity.strip().lower() in {"critical", "high"}:
+            elif severity in {"critical", "high"}:
                 blocking.append(title)
+    total = data.get("total_findings", count)
+    if type(total) is not int or total != count:
+        errors.append("Invalid Advocate total_findings")
     if blocking:
         preview = ", ".join(blocking[:3])
         suffix = "..." if len(blocking) > 3 else ""
@@ -173,7 +193,11 @@ def _save(path: Path, text: str) -> None:
 
 def _publish(path: Path, destination: Path, target: Path, text: str) -> None:
     """Replace only after the entire UTF-8 file has been closed successfully."""
-    if destination == target or (destination.exists() and destination.samefile(target)):
+    try:
+        collision = destination.samefile(target)
+    except FileNotFoundError:
+        collision = False
+    if destination == target or collision:
         raise OSError("refusing to overwrite the review target")
     _save(path, text)
     path.replace(destination)
@@ -185,6 +209,24 @@ def _copy_public(private: Path, name: str, target: Path, text: str) -> None:
         _publish(private / "copy", private.parent / name, target, text)
     except OSError:
         pass
+
+
+def _collect_advocate(private: Path, target: Path, result: dict[str, Any]) -> str:
+    # Extensionless private reports stay out of Advocate's directory scan.
+    artifact = private / "a"
+    titles: list[str] = []
+    result["finding_titles"] = titles
+    try:
+        raw = artifact.read_bytes()
+        result["artifact"] = str(artifact)
+        text = raw.decode("utf-8")
+        _copy_public(private, "advocate.json", target, text)
+        error = _advocate_findings(text, titles)
+    except FileNotFoundError:
+        error = "Missing report: advocate did not write a JSON report"
+    except (OSError, ValueError, RecursionError, OverflowError) as exc:
+        error = f"advocate wrote an unreadable JSON report: {exc}"
+    return error
 
 
 def _run(
@@ -204,11 +246,14 @@ def _run(
             env=_tool_env(),
         )
     except subprocess.TimeoutExpired:
-        return _result(
+        result = _result(
             status="failed",
             command=command,
             message=f"{name} timed out after {timeout}s",
         )
+        if name == "advocate":
+            _collect_advocate(private, target, result)
+        return result
     except (OSError, ValueError) as exc:
         return _result(
             status="failed", command=command, message=f"{name} could not start: {exc}",
@@ -217,31 +262,28 @@ def _run(
     code = completed.returncode
     stdout = completed.stdout
     stderr = completed.stderr
+    invalid_response = False
     if isinstance(stdout, bytes):
-        stdout = stdout.decode("utf-8", errors="replace")
+        try:
+            errors = "strict" if name == "simulacrum" else "replace"
+            stdout = stdout.decode("utf-8", errors=errors)
+        except UnicodeDecodeError:
+            invalid_response = True
+            stdout = ""
     if isinstance(stderr, bytes):
         stderr = stderr.decode("utf-8", errors="replace")
     lines = [line.strip() for line in stderr.splitlines() if line.strip()]
     message = " ".join(lines[-3:]) if code else ""
     result = _result(status="failed", command=command, returncode=code)
     if name == "advocate":
-        artifact = private / "a.json"
-        titles: list[str] = []
-        result["finding_titles"] = titles
-        try:
-            text = artifact.read_text(encoding="utf-8")
-            result["artifact"] = str(artifact)
-            _copy_public(private, "advocate.json", target, text)
-            error = _advocate_findings(text, titles)
-        except FileNotFoundError:
-            error = "Missing report: advocate did not write a JSON report"
-        except (OSError, ValueError, RecursionError, OverflowError) as exc:
-            error = f"advocate wrote an unreadable JSON report: {exc}"
+        error = _collect_advocate(private, target, result)
         message = message or error
         if not code and not error:
             result["status"] = "passed"
     else:
-        if not stdout.strip():
+        if invalid_response:
+            message = (message + " Invalid UTF-8 in Simulacrum response").strip()
+        elif not stdout.strip():
             message = message or "Missing Simulacrum response: empty output"
         elif not code:
             result["status"] = "completed"
@@ -250,7 +292,7 @@ def _run(
         response = name == "simulacrum" and stream == "stdout"
         if response and not text.strip():
             continue
-        path = private / ("s.md" if response else f"{name[0]}.{stream}")
+        path = private / ("s" if response else f"{name[0]}.{stream}")
         try:
             _save(path, text)
         except (OSError, UnicodeError) as exc:
@@ -330,7 +372,7 @@ def run_reviews(
                 ),
             )
         else:
-            artifact = private / "a.json"
+            artifact = private / "a"
             command = [
                 advocate,
                 "review",
@@ -363,7 +405,10 @@ def run_reviews(
                 ),
             )
         else:
-            command = [*simulacrum, "--quiet", "--", claim]
+            command = [*simulacrum, "--quiet"]
+            if claim.startswith("-"):
+                command.append("--")
+            command.append(claim)
             report["simulacrum"] = _run(
                 "simulacrum", command, target_path, private, timeout,
             )
@@ -376,6 +421,8 @@ def run_reviews(
         report["message"] = "No reviewers requested"
     try:
         text = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
+        # Escape surrogate bytes from POSIX paths while keeping Unicode compact.
+        text = text.encode("utf-8", "backslashreplace").decode("utf-8")
         _publish(private / "r", review_dir / "review.json", target_path, text)
     except (OSError, ValueError) as exc:
         report["ok"] = False

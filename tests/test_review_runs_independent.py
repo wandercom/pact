@@ -685,3 +685,95 @@ def test_publication_failure(tmp_path, reviewer, monkeypatch):
         summary = render_review_summary(report).lower()
         assert any(word in summary for word in ("publish", "sav", "writ", "persist"))
     assert _saved(tmp_path) == {"ok": False}
+
+
+def test_positional_override_receives_claim(tmp_path, reviewer):
+    report = run_reviews(tmp_path, output_dir=tmp_path, claim="Ready", run_advocate=False)
+    assert report["ok"] is True
+    assert report["simulacrum"]["command"] == ["/fake/sim", "--quiet", "Ready"]
+
+
+def test_directory_retry_excludes_private_reports(tmp_path, reviewer):
+    first = run_reviews(tmp_path, output_dir=tmp_path, claim="Ready")
+    assert first["ok"] is True
+    private = {Path(first[name]["artifact"]) for name in ("advocate", "simulacrum")}
+
+    def scan(command, **kwargs):
+        if command[0] == "/fake/advocate":
+            inputs = {p for p in tmp_path.rglob("*") if p.suffix in {".md", ".json"}}
+            assert private.isdisjoint(inputs)
+        return reviewer.run(command, **kwargs)
+
+    with patch.object(review.subprocess, "run", side_effect=scan):
+        assert run_reviews(tmp_path, output_dir=tmp_path, claim="Ready")["ok"] is True
+    assert all(path.is_file() for path in private)
+
+
+def test_target_removed_during_retry(tmp_path, reviewer):
+    target = tmp_path / "input.py"
+    target.write_text("x = 1", encoding="utf-8")
+    assert run_reviews(target, output_dir=tmp_path, run_simulacrum=False)["ok"] is True
+    reviewer.pause = lambda advocate: target.unlink()
+    reviewer.advocate = 17
+    report = run_reviews(target, output_dir=tmp_path, run_simulacrum=False)
+    assert report["ok"] is False
+    _check(report, "advocate", "failed", 17, "Input failed")
+    assert _saved(tmp_path) == report
+
+
+def test_invalid_response_encoding(tmp_path, reviewer):
+    reviewer.response = b"Checked\xff"
+    report = run_reviews(tmp_path, output_dir=tmp_path, claim="Ready", run_advocate=False)
+    assert report["ok"] is False
+    result = _check(report, "simulacrum", "failed", 0, "UTF-8")
+    assert not result["artifact"]
+    assert _saved(tmp_path) == report
+
+
+@pytest.mark.parametrize("data", [
+    '{"persona_reports":[{"ok":false,"findings":[]}]}',
+    '{"findings":[{"severity":"urgent","title":"Unexpected"}]}',
+    '{"total_findings":1,"persona_reports":[{"findings":[]}]}',
+    '{"persona_reports":[{"total_findings":1,"findings":[]}]}',
+])
+def test_contradictory_report(tmp_path, reviewer, data):
+    reviewer.data = data
+    report = run_reviews(tmp_path, output_dir=tmp_path, run_simulacrum=False)
+    assert report["ok"] is False
+    _check(report, "advocate", "failed", 0)
+    assert _saved(tmp_path) == report
+
+
+def test_undecodable_executable_path(tmp_path, reviewer, monkeypatch):
+    executable = os.fsdecode(b"/fake/sim-\xff")
+    monkeypatch.setenv("PACT_SIMULACRUM_CMD", executable)
+    report = run_reviews(tmp_path, output_dir=tmp_path, claim="Ready", run_advocate=False)
+    assert report["ok"] is True
+    assert report["simulacrum"]["command"][0] == executable
+    assert _saved(tmp_path) == report
+
+
+def test_invalid_title_keeps_later_findings(tmp_path, reviewer):
+    reviewer.data = json.dumps({"findings": [
+        {"severity": "low", "title": "\ud800"},
+        {"severity": "low", "title": "Later"},
+    ]})
+    report = run_reviews(tmp_path, output_dir=tmp_path, run_simulacrum=False)
+    assert report["ok"] is False
+    result = _check(report, "advocate", "failed", 0)
+    assert result["finding_titles"] == ["Later"]
+    assert _saved(tmp_path) == report
+
+
+def test_timeout_retains_advocate_evidence(tmp_path, reviewer):
+    def timeout(advocate):
+        raise subprocess.TimeoutExpired("advocate", 600)
+
+    reviewer.pause = timeout
+    reviewer.data = '{"findings":[{"severity":"high","title":"Before timeout"}]}'
+    report = run_reviews(tmp_path, output_dir=tmp_path, run_simulacrum=False)
+    assert report["ok"] is False
+    result = _check(report, "advocate", "failed", None, "timed out")
+    assert result["finding_titles"] == ["Before timeout"]
+    assert Path(result["artifact"]).read_text(encoding="utf-8") == reviewer.data
+    assert _saved(tmp_path) == report
