@@ -16,8 +16,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from threading import Lock
 
-from pact.schemas import DecompositionTree
+from pact.schemas import ComponentContract, DecompositionTree
 
 
 class ComponentPhase(StrEnum):
@@ -65,6 +66,8 @@ class WavefrontScheduler:
         self.tree = tree
         self.max_concurrent = max_concurrent
         self.states: dict[str, ComponentState] = {}
+        self._advance_lock = Lock()
+        self._contracts: dict[str, ComponentContract | None] = {}
 
         # Initialize component states from tree
         for node_id, node in tree.nodes.items():
@@ -139,12 +142,31 @@ class WavefrontScheduler:
             return
 
         phase = ComponentPhase(completed_phase)
-        state.current_phase = phase
+        if phase == ComponentPhase.PENDING:
+            return
+        if state.is_leaf and not state.children:
+            if phase == ComponentPhase.INTEGRATE:
+                return
+            if phase == ComponentPhase.IMPLEMENT:
+                phase = ComponentPhase.COMPLETE
 
-        # If implementation is complete for a leaf, jump to COMPLETE
-        # (leaves don't need integration)
-        if phase == ComponentPhase.IMPLEMENT and state.is_leaf and not state.children:
-            state.current_phase = ComponentPhase.COMPLETE
+        with self._advance_lock:
+            # Bind even out-of-order progress to the active contract. Only a
+            # contract completion can start a new revision after that.
+            if phase == ComponentPhase.CONTRACT or component_id not in self._contracts:
+                node = self.tree.nodes.get(component_id)
+                contract = node.contract if node else None
+                if (
+                    component_id not in self._contracts
+                    or contract != self._contracts[component_id]
+                ):
+                    snapshot = contract.model_copy(deep=True) if contract is not None else None
+                    state.current_phase = phase
+                    self._contracts[component_id] = snapshot
+                    return
+
+            if PHASE_ORDER.index(phase) > PHASE_ORDER.index(state.current_phase):
+                state.current_phase = phase
 
     def is_complete(self) -> bool:
         """Check if all components have completed."""
