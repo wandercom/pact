@@ -98,7 +98,7 @@ def _find_test_dirs(project_dir: Path) -> list[str]:
     return result
 
 
-def generate_python_workflow(project_dir: Path, test_dirs: list[str]) -> dict:
+def generate_python_workflow(project_dir: Path, test_dirs: list[str] | None = None) -> dict:
     """Generate a GitHub Actions workflow dict for a Python pact project."""
     return {
         "name": "Pact Contract Verification",
@@ -134,15 +134,15 @@ def generate_python_workflow(project_dir: Path, test_dirs: list[str]) -> dict:
     }
 
 
-def _python_test_step(project_dir: Path, test_dirs: list[str]) -> str:
+def _python_test_step(project_dir: Path, test_dirs: list[str] | None) -> str:
     """Discover components with pytest, then run each in a fresh interpreter."""
     # A caller may pass the full discovery result or an explicit subset.
-    if test_dirs != ["tests/"] and sorted(test_dirs) == _find_test_dirs(project_dir):
-        test_dirs = ["tests/"]
+    if test_dirs is None or sorted(test_dirs) == _find_test_dirs(project_dir):
+        test_dirs = ["--discover"]
 
     # Actions evaluates expressions before the shell runs. Keep literal markers
     # in caller-supplied paths split across adjacent shell quotes.
-    paths = shlex.join(test_dirs).replace("${{", "$''{{")
+    paths = shlex.join(d for d in test_dirs if d.strip()).replace("${{", "$''{{")
     return f"python - {paths} <<'PY'\n" + """\
 import os
 import subprocess
@@ -153,88 +153,153 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-tests = Path.cwd() / "tests"
-sys.path.insert(0, str(Path.cwd() / "src"))
+project = Path.cwd()
+tests = project / "tests"
+# Keep the project root first for ordinary tests, as with python -m pytest.
+sys.path.insert(1, str(project / "src"))
 
-# Even for an explicit subset, start at tests/ so pytest applies its exclusions.
-requested = [Path(arg).absolute() for arg in sys.argv[1:]]
-roots = dict.fromkeys(str(tests if p.parent == tests else p) for p in requested)
+# Repeat _find_test_dirs in the checkout so renames take effect. Explicit
+# targets bypass pytest's recursion exclusions until it looks inside them.
+targets = sys.argv[1:]
+if targets == ["--discover"]:
+    dirs = {
+        path.parent
+        for pattern in ("contract_test*", "test_*", "*.test.*")
+        for path in tests.rglob(pattern)
+        if "__pycache__" not in str(path)
+        and "node_modules" not in str(path.parent.relative_to(tests))
+        and (pattern != "*.test.*" or "node_modules" not in str(path))
+    }
+    targets = sorted(
+        str(d.relative_to(project)) for d in dirs if dirs.isdisjoint(d.parents)
+    ) or ["tests/"]
+
+roots = dict.fromkeys(
+    "tests/" if Path(os.path.abspath(arg)).is_relative_to(tests) else arg
+    for arg in targets
+)
+
+
+class DeferredComponent(pytest.Collector):
+    def collect(self):
+        # Queue only directories pytest actually descends into. Load their
+        # conftest files and test modules in the component's own interpreter.
+        components.paths.add(self.path)
+        return ()
 
 
 class Components:
     def __init__(self):
         self.paths = set()
+        self.report = None
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_collect_directory(self, path, parent):
+        if path.parent != tests or not (path / "contract_test.py").is_file():
+            return None
+        # Leave a request for a specific file or subdirectory scoped to that path.
+        is_target = parent.session.isinitpath
+        if is_target(path, with_parents=True) and not is_target(path):
+            return None
+        return DeferredComponent.from_parent(parent, name=path.name, path=path)
 
     def pytest_configure(self, config):
-        self.xmlpath = config.getoption("--junitxml", default=None)
+        # Load suite configuration from tests/ first. Keep extra paths from addopts.
+        if roots:
+            del config.args[-len(roots):]
+            for target in targets:
+                path = Path(os.path.abspath(target))
+                # Pytest parses these characters as node selectors in explicit paths.
+                if ("::" in target or "[" in target) and tests in path.parents and path.is_dir():
+                    self.paths.add(path)
+                else:
+                    config.args.append(target)
+        xmlpath = config.getoption("--junitxml", default=None)
+        if xmlpath:
+            # Match pytest's lexical normalization, even across missing directories.
+            path = os.path.expanduser(os.path.expandvars(xmlpath))
+            self.report = Path(os.path.abspath(path))
+            config.option.xmlpath = str(first)
 
-    @pytest.hookimpl(wrapper=True)
-    def pytest_ignore_collect(self, collection_path):
-        # Defer only components that pytest would actually collect.
-        ignored = yield
-        if ignored or collection_path.parent != tests:
-            return ignored
-        if requested and not any(collection_path.is_relative_to(p) for p in requested):
-            return True
-        if (collection_path / "contract_test.py").is_file():
-            self.paths.add(collection_path)
-            return True
-        return ignored
 
-
-components = Components()
-options = ["-v", "--tb=short"]
-result = pytest.main([*roots, *options], plugins=[components])
-if not components.paths:
-    sys.exit(result)
-sys.stdout.flush()
-
-# Keep the same collection root and configuration in every process. Only
-# the component under test should be visible to the recursive collector.
+# Keep the same collection root and configuration in every process.
 runner = '''
 import sys
 from pathlib import Path
 
 import pytest
 
-component = Path(sys.argv[1])
+target = Path(sys.argv[1])
+tests = Path.cwd() / "tests"
 src = Path.cwd() / "src"
-sys.path[:0] = [str(src / component.name), str(src)]
+sys.path.insert(1, str(src))
+if target.parent == tests and (target / "contract_test.py").is_file():
+    sys.path.insert(0, str(src / target.name))
 
 
-@pytest.hookimpl(wrapper=True)
-def pytest_ignore_collect(collection_path):
-    ignored = yield
-    if collection_path.parent == component.parent and collection_path != component:
-        return True
-    return ignored
+@pytest.hookimpl(tryfirst=True)
+def pytest_collect_directory(path, parent):
+    if not path.is_relative_to(tests) or path not in target.parents:
+        return None
+    # Follow only the selected path, preserving package setup along the way.
+    child_path = path / target.relative_to(path).parts[0]
+    Root = pytest.Package if (path / "__init__.py").is_file() else pytest.Dir
+
+    class SelectedTests(Root):
+        def collect(self):
+            child = self.ihook.pytest_collect_directory(path=child_path, parent=self)
+            if child is not None:
+                yield child
+
+    return SelectedTests.from_parent(parent, path=path)
 
 
-sys.exit(pytest.main(sys.argv[2:], plugins=[sys.modules[__name__]]))
+def pytest_configure(config):
+    # Paths from addopts were already handled by the suite process.
+    config.args = ["tests/"]
+    if sys.argv[2]:
+        config.option.xmlpath = sys.argv[2]
+
+
+sys.exit(pytest.main(sys.argv[3:], plugins=[sys.modules[__name__]]))
 '''
 
-# Keep the configured JUnit report and append each component's testsuite.
-if components.xmlpath:
-    report = Path(os.path.expandvars(components.xmlpath)).expanduser()
-    suites = ET.parse(report)
-
+# Merge private reports so the configured destination only needs to be writable.
 with TemporaryDirectory() as tmp:
-    for index, component in enumerate(sorted(components.paths)):
-        args = [sys.executable, "-c", runner, str(component), "tests/", *options]
-        if components.xmlpath:
-            part = Path(tmp) / f"{index}.xml"
-            args.append(f"--junitxml={part}")
+    first = Path(tmp) / "suite.xml"
+    components = Components()
+    options = ["-v", "--tb=short"]
+    result = pytest.main([*roots, *options], plugins=[components])
+    sys.stdout.flush()
+    # A setup or collection error can end the session before pytest writes XML.
+    if result in (
+        pytest.ExitCode.USAGE_ERROR, pytest.ExitCode.INTERNAL_ERROR, pytest.ExitCode.INTERRUPTED,
+    ):
+        if not first.is_file():
+            sys.exit(result)
+        components.paths.clear()
+    if components.report:
+        suites = ET.parse(first)
+
+    for index, component in enumerate(sorted(components.paths, key=str)):
+        part = Path(tmp) / f"{index}.xml"
+        args = [
+            sys.executable, "-c", runner, str(component),
+            str(part) if components.report else "", "tests/", *options,
+        ]
 
         code = subprocess.run(args).returncode
         # An empty group is only an error when the entire suite is empty.
         if code != pytest.ExitCode.NO_TESTS_COLLECTED:
             if code or result == pytest.ExitCode.NO_TESTS_COLLECTED:
                 result = code
-        if components.xmlpath and part.is_file():
+        if components.report and part.is_file():
             suites.getroot().extend(ET.parse(part).getroot())
 
-if components.xmlpath:
-    suites.write(report, encoding="utf-8", xml_declaration=True)
+    if components.report:
+        components.report.parent.mkdir(parents=True, exist_ok=True)
+        suites.write(components.report, encoding="utf-8", xml_declaration=True)
+        print(f"JUnit report written to {components.report}")
 sys.exit(result)
 PY"""
 
@@ -354,7 +419,7 @@ def generate_ci_workflow(
     elif language in ("typescript", "javascript"):
         workflow = generate_typescript_workflow(project_dir, test_dirs)
     else:
-        workflow = generate_python_workflow(project_dir, test_dirs)
+        workflow = generate_python_workflow(project_dir)
 
     if output_path:
         out = Path(output_path)
