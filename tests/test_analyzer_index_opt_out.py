@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import subprocess
 import sys
@@ -165,6 +166,46 @@ def test_index_setting_still_accepts_local_encoding(tmp_path, monkeypatch, index
     disabled = analyze_codebase(tmp_path)
     index_builder.assert_called_once()
     assert disabled.tool_index is None
+
+
+@pytest.mark.parametrize("config, calls", [
+    ('tool_index_enabled: true\nreadiness:\n  notes: "ﾃｽﾄ表"\n', 1),
+    ('readiness:\n  notes: "ﾃｽﾄ表"\ntool_index_enabled: false  # See "#42"\n', 0),
+    ('tool_index_enabled: null\nreadiness:\n  notes: "bell"\n', 1),
+], ids=["enabled", "disabled", "automatic"])
+def test_index_setting_prefers_shift_jis_locale(
+    tmp_path, monkeypatch, index_builder, config, calls,
+):
+    # Simulate ja_JP.SJIS on CI. As UTF-8, the note ends in an escaped quote.
+    monkeypatch.setattr("locale.getpreferredencoding", lambda do_setlocale=True: "shift_jis")
+    (tmp_path / "bell.py").write_text("def ring(): return 1\n")
+    (tmp_path / "pact.yaml").write_bytes(config.encode("shift_jis"))
+
+    analysis = analyze_codebase(tmp_path)
+
+    assert analysis.total_functions == 1
+    assert index_builder.call_count == calls
+    assert analysis.tool_index == (index_builder.return_value if calls else None)
+
+
+@pytest.mark.parametrize("config, calls", [
+    (codecs.BOM_UTF8 + b"tool_index_enabled: false\n", 0),
+    ("tool_index_enabled: true\n".encode("utf-16"), 1),
+    ("tool_index_enabled: true\nreadiness:\n  notes: 漢字\n".encode("utf-8"), 1),
+    (codecs.BOM_UTF8 + b"language: python\ntool_index_enabled: true  # caf\xe9\n", 1),
+    (codecs.BOM_UTF8 + b"language: python\ntool_index_enabled: null  # caf\xe9\n", 1),
+], ids=["utf8-bom", "utf16", "utf8", "latin1-enabled", "latin1-automatic"])
+def test_index_setting_reads_yaml_in_latin1_locale(
+    tmp_path, monkeypatch, index_builder, config, calls,
+):
+    # Latin-1 accepts every byte, including BOMs and YAML-invalid control characters.
+    monkeypatch.setattr("locale.getpreferredencoding", lambda do_setlocale=True: "latin-1")
+    (tmp_path / "pact.yaml").write_bytes(config)
+
+    analysis = analyze_codebase(tmp_path)
+
+    assert index_builder.call_count == calls
+    assert analysis.tool_index == (index_builder.return_value if calls else None)
 
 
 def test_disabled_project_ignores_enabled_working_directory(tmp_path, monkeypatch, index_builder):

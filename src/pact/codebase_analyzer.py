@@ -2147,16 +2147,20 @@ def _tool_index_enabled(root: Path) -> bool:
         # The config was removed between the file check and the open.
         return True
 
+    import codecs
+    import locale
+
     import yaml
 
-    # Passing bytes lets PyYAML read UTF-8 even under an ASCII locale.
+    # Honor an explicit byte order mark. Otherwise match load_project_config
+    # first, since Shift-JIS bytes can also parse as UTF-8 with different keys.
+    has_bom = data.startswith((codecs.BOM_UTF8, codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    encoding = locale.getpreferredencoding(False)
     try:
-        config = yaml.safe_load(data)
-    except yaml.reader.ReaderError:
-        import locale
-
-        # Also accept files in the local encoding used by load_project_config.
-        config = yaml.safe_load(data.decode(locale.getpreferredencoding(False)))
+        config = yaml.safe_load(data if has_bom else data.decode(encoding))
+    except (UnicodeDecodeError, yaml.YAMLError):
+        # Retry the other encoding on the same snapshot, e.g. UTF-8 under ASCII.
+        config = yaml.safe_load(data.decode(encoding) if has_bom else data)
     return (config or {}).get("tool_index_enabled") is not False
 
 
