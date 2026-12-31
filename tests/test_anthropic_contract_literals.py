@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import Counter, OrderedDict, deque
+from dataclasses import dataclass
+from enum import StrEnum
 from itertools import chain, repeat
+from typing import Annotated, Iterable, Literal, NamedTuple
 from unittest.mock import AsyncMock
 
 import pytest
-from pydantic import AliasPath, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    AliasChoices, AliasPath, BaseModel, ConfigDict, Field, Json, ValidationError, create_model,
+)
 
 from pact.agents.test_author import _render_focused_contract
+from pact.decomposer import run_decomposition
 from pact.schemas import ComponentContract, FieldSpec, TypeSpec, ValidatorSpec
 from tests.test_boundary_register import _equal_entry
 from tests.test_validation_retry import _make_backend
@@ -152,6 +159,486 @@ def test_trailing_comma_in_list_under_dictionary_key(assess):
     contract = assess(ComponentContract, reply)
 
     assert contract.dependency_contracts == {"stem": ["grow"]}
+
+
+@pytest.mark.parametrize("encoded", [
+    '{"root":"[]","bud":"[]"}',
+    """{"root":'[]","bud":"[]'}""",
+])
+def test_encoded_dependency_lists_keep_both_entries(assess, encoded):
+    reply = _contract("Leaf", description="Plant", dependency_contracts=encoded)
+
+    contract = assess(ComponentContract, reply)
+
+    assert contract.dependency_contracts == {"root": [], "bud": []}
+
+
+def test_escaped_quotes_are_not_a_second_dependency(assess, tool_call):
+    invalid = json.dumps({"root": '[]","bud":"[]'})
+    first = _contract("Leaf", dependency_contracts=invalid)
+    second = _contract("Leaf", dependency_contracts="""{"root":'[]","bud":"[]'}""")
+
+    contract = assess(ComponentContract, first, second)
+
+    assert "dependency_contracts -> root" in tool_call.await_args_list[1].args[1]
+    assert contract.dependency_contracts == {"root": [], "bud": []}
+
+
+def test_repeated_dependency_does_not_hide_a_different_key(assess):
+    encoded = """{"root":'[]","bud":"[]',"root":["tip"]}"""
+
+    contract = assess(ComponentContract, _contract("Leaf", dependency_contracts=encoded))
+
+    assert contract.dependency_contracts == {"root": ["tip"], "bud": []}
+
+
+def test_same_dependency_twice_keeps_the_last_list(assess):
+    encoded = r"""{"root":'[]","root":"[\"tip\"]'}"""
+
+    contract = assess(ComponentContract, _contract("Leaf", dependency_contracts=encoded))
+
+    assert contract.dependency_contracts == {"root": ["tip"]}
+
+
+@pytest.mark.parametrize("space", ["\n", "\t", "\r\n\t"])
+def test_mixed_delimiters_do_not_absorb_line_breaks_between_entries(assess, space):
+    class Reply(BaseModel):
+        field: FieldSpec
+        dependencies: dict[str, list[str]]
+
+    field = """{"name":"tip","type_ref":"str","required':false,'validators":[]}"""
+    field = field.replace("false,", "false," + space)
+    dependencies = r"""{"root":'[]","root":"[\"tip\"]'}""".replace(",", "," + space, 1)
+
+    result = assess(Reply, {"field": field, "dependencies": dependencies})
+
+    assert result.field.required is False
+    assert result.dependencies == {"root": ["tip"]}
+
+
+@pytest.mark.parametrize("encoded", [
+    """{"root":'fern","bud":"sprout'}""",
+    """{'root":"fern','bud':'sprout"}""",
+])
+def test_mixed_mapping_values_preserve_distinct_keys(assess, encoded):
+    class Labels(BaseModel):
+        lookup: dict[str, str]
+        alternatives: dict[str, str] | dict[str, list[str]]
+
+    result = assess(Labels, {
+        "lookup": encoded,
+        "alternatives": """{"root":'[]","bud":"[]'}""",
+    })
+
+    assert result.lookup == {"root": "fern", "bud": "sprout"}
+    assert result.alternatives == {"root": "[]", "bud": "[]"}
+
+
+def test_mixed_reply_keeps_a_balanced_json_mapping_entry(assess):
+    class Labels(BaseModel):
+        lookup: dict[str, str]
+
+    lookup = """{"note":"reed', 'default':'tip",'name':'bud'}"""
+
+    result = assess(Labels, {"lookup": lookup})
+
+    assert result.lookup == {"note": "reed', 'default':'tip", "name": "bud"}
+
+
+def test_mixed_type_reference_does_not_swallow_an_optional_description(assess):
+    class Envelope(BaseModel):
+        field: FieldSpec
+
+    field = (
+        """{"name":"tip","type_ref":'str","description":"Leaf',"""
+        '"required":false,"validators":[]}'
+    )
+
+    result = assess(Envelope, {"field": field})
+
+    assert result.field == FieldSpec(name="tip", type_ref="str", description="Leaf", required=False)
+
+
+def test_balanced_single_quoted_description_cannot_create_validators(assess):
+    class Envelope(BaseModel):
+        field: FieldSpec
+
+    description = 'bud", "validators":[{"kind":"regex","expression":"a"}], "x":"reed'
+    field = """{"name":"tip","type_ref":"str",'description':'""" + description + "'}"
+
+    result = assess(Envelope, {"field": field})
+
+    assert result.field.description == description
+    assert result.field.validators == []
+
+
+def test_mixed_values_follow_the_declared_item_type(assess):
+    class Rows(BaseModel):
+        groups: list[list[str]]
+        objects: dict[str, dict[str, str]]
+        counts: dict[str, int]
+        flags: dict[str, bool]
+        kinds: list[Literal["sprout", "seed"]]
+        text: list[str]
+
+    rows = assess(Rows, {
+        "groups": """['[]","[]']""",
+        "objects": """{"root":'{}","bud":"{}'}""",
+        "counts": """{"root":'0","bud":"-1'}""",
+        "flags": """{"root":'off","bud":"1'}""",
+        "kinds": """['sprout","seed']""",
+        "text": """['[]","[]']""",
+    })
+
+    assert rows.groups == [[], []]
+    assert rows.objects == {"root": {}, "bud": {}}
+    assert rows.counts == {"root": 0, "bud": -1}
+    assert rows.flags == {"root": False, "bud": True}
+    assert rows.kinds == ["sprout", "seed"]
+    assert rows.text == ['[]","[]']
+
+
+def test_mixed_lists_do_not_split_a_neighboring_literal(assess):
+    class Group(BaseModel):
+        roots: list[str] = []
+        stems: list[str] = []
+        description: str
+        default: str = ""
+
+    class Envelope(BaseModel):
+        group: Group
+
+    group = """{"roots":'[]","stems":"[]',"description":"reed', 'default': 'tip"}"""
+    result = assess(Envelope, {"group": group})
+
+    assert {"roots", "stems"} <= result.group.model_fields_set
+    assert result.group.roots == []
+    assert result.group.stems == []
+    assert result.group.description == "reed', 'default': 'tip"
+    assert result.group.default == ""
+
+
+@pytest.mark.parametrize("default, expected", [
+    (None, ""), (False, "False"), (0, "0"), (-5, "-5"), ({}, "{}"), (["tip"], "['tip']"),
+])
+def test_default_coercion_does_not_block_later_list_repairs(assess, default, expected):
+    field = {"name": "tip", "type_ref": "str", "default": default}
+    leaf = {"name": "Leaf", "kind": "struct", "fields": [field]}
+    types = json.dumps([leaf])[:-2] + ""","variants":'[]","inner_types":"[]'}]"""
+
+    contract = assess(ComponentContract, _contract("Leaf", types=types))
+
+    item, = contract.types
+    assert item.fields[0].default == expected
+    assert {"variants", "inner_types"} <= item.model_fields_set
+    assert item.variants == item.inner_types == []
+
+
+def test_error_data_coercion_does_not_block_later_list_repairs(assess):
+    error = {
+        "name": "Wilt",
+        "condition": "dry",
+        "error_type": "WiltError",
+        "error_data": {"leaf": {"count": 0}, "dry": True},
+    }
+    grow = {
+        "name": "grow", "description": "Plant", "inputs": [], "output_type": "str",
+        "error_cases": [error],
+    }
+    functions = json.dumps([grow])[:-2] + ""","preconditions":'[]","postconditions":"[]'}]"""
+
+    contract = assess(ComponentContract, _contract("Leaf", functions=functions))
+
+    function, = contract.functions
+    assert function.error_cases[0].error_data == {"leaf": '{"count": 0}', "dry": "true"}
+    assert {"preconditions", "postconditions"} <= function.model_fields_set
+    assert function.preconditions == function.postconditions == []
+
+
+def test_unrelated_text_branch_cannot_block_nested_repairs(assess):
+    class Kind(StrEnum):
+        label = "label"
+
+    class Label(BaseModel):
+        kind: Kind
+        value: str
+
+    class Group(BaseModel):
+        kind: Literal["group"]
+        value: list[int]
+
+    class Choices(BaseModel):
+        item: Label | Group
+        rows: list[str] | list[list[int]]
+        mapping: dict[str, str] | dict[str, list[int]]
+        sizes: tuple[str, str] | list[list[int]]
+        payload: Json[dict] | list[int]
+        labels: list[str] | list[list[int]]
+
+    result = assess(Choices, {
+        "item": {"kind": "group", "value": "[1]"},
+        "rows": ["[2]", []],
+        "mapping": {"root": "[3]", "bud": []},
+        "sizes": ["[4]"],
+        "payload": "[5]",
+        "labels": ["[6]", "[]"],
+    })
+
+    assert result.item == Group(kind="group", value=[1])
+    assert result.rows == [[2], []]
+    assert result.mapping == {"root": [3], "bud": []}
+    assert result.sizes == [[4]]
+    assert result.payload == [5]
+    assert result.labels == ["[6]", "[]"]
+
+
+def test_union_selection_checks_nested_tags_and_bounds(assess):
+    class LabelTag(BaseModel):
+        kind: Literal["label"]
+
+    class GroupTag(BaseModel):
+        kind: Literal["group"]
+
+    class Label(BaseModel):
+        tag: LabelTag
+        count: int = Field(le=0)
+        value: str
+
+    class Group(BaseModel):
+        tag: GroupTag | LabelTag
+        count: int
+        value: list[int]
+
+    class Choices(BaseModel):
+        items: list[Label | Group]
+
+    result = assess(Choices, {"items": [
+        {"tag": {"kind": "group"}, "count": 0, "value": "[1]"},
+        {"tag": {"kind": "label"}, "count": 1, "value": "[2]"},
+        {"tag": {"kind": "label"}, "count": -1, "value": "[3]"},
+    ]})
+
+    assert [item.value for item in result.items] == [[1], [2], "[3]"]
+
+
+def test_text_permissions_must_come_from_a_single_union_branch(assess):
+    class Pairs(BaseModel):
+        pair: tuple[str, list[int]] | tuple[list[int], str] | tuple[list[int], list[int]]
+
+    result = assess(Pairs, {"pair": ["[1]", "[2]"]})
+
+    assert result.pair == ("[1]", [2])
+
+
+def test_strict_union_requires_a_native_container(assess):
+    @dataclass
+    class Label:
+        value: str
+
+    class Choices(BaseModel):
+        model_config = ConfigDict(strict=True)
+        rows: tuple[str, ...] | set[str] | frozenset[str] | deque[str] | list[list[int]]
+        mapping: OrderedDict[str, str] | Label | dict[str, list[int]]
+        labels: list[str] | list[list[int]]
+
+    result = assess(Choices, {
+        "rows": ["[1]"],
+        "mapping": {"value": "[2]"},
+        "labels": ["[3]"],
+    })
+
+    assert result.rows == [[1]]
+    assert result.mapping == {"value": [2]}
+    assert result.labels == ["[3]"]
+
+
+def test_set_union_limits_count_distinct_values(assess):
+    class Choices(BaseModel):
+        unique: Annotated[set[str], Field(min_length=2)] | list[list[int]]
+        repeated: Annotated[frozenset[str], Field(max_length=1)] | list[list[int]]
+
+    values = ["[2]", "[2]"]
+
+    result = assess(Choices, {"unique": values, "repeated": values})
+
+    assert result.unique == [[2], [2]]
+    assert result.repeated == frozenset({"[2]"})
+
+
+@pytest.mark.parametrize("key, spelling", [("1", "01"), ("0", "-0")])
+def test_mapping_union_limits_count_distinct_validated_keys(assess, key, spelling):
+    class Choices(BaseModel):
+        distinct: Annotated[dict[int, str], Field(min_length=2)] | dict[str, list[int]]
+        repeated: Annotated[dict[int, str], Field(max_length=1)] | dict[str, list[int]]
+
+    values = {key: "[1]", spelling: "[2]"}
+
+    result = assess(Choices, {"distinct": values, "repeated": values})
+
+    assert result.distinct == {key: [1], spelling: [2]}
+    assert result.repeated == {int(key): "[2]"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_rejected_union_branch_cannot_split_a_literal(assess, reverse):
+    class Group(BaseModel):
+        label: str
+        rows: list[str]
+        kind: Literal["group"]
+
+    class Label(BaseModel):
+        label: str
+        kind: Literal["label"]
+
+    choice = Label | Group if reverse else Group | Label
+    envelope = create_model("Envelope", data=(choice, ...))
+    data = """{"label":"green', 'rows': [], 'x':'bud",'kind':'label'}"""
+
+    result = assess(envelope, {"data": data})
+
+    assert result.data == Label(label="green', 'rows': [], 'x':'bud", kind="label")
+
+
+def test_nested_dataclass_and_typed_mapping_repairs(assess):
+    @dataclass
+    class Bed:
+        names: list[str]
+        label: str
+
+    class Garden(BaseModel):
+        bed: Bed
+        rows: OrderedDict[str, list[str]]
+        counts: Counter[str]
+
+    result = assess(Garden, {
+        "bed": '{"names":"[]","label":"[1]"}',
+        "rows": '{"root":"[]","bud":["[2]"]}',
+        "counts": '{"bud":-4}',
+    })
+
+    assert result.bed == Bed(names=[], label="[1]")
+    assert list(result.rows.items()) == [("root", []), ("bud", ["[2]"])]
+    assert result.counts == Counter(bud=-4)
+
+
+def test_named_tuple_items_follow_their_own_schema(assess):
+    class Pair(NamedTuple):
+        names: list[str]
+        label: str
+
+    class Pairs(BaseModel):
+        items: Iterable[Pair]
+
+    result = assess(Pairs, {"items": [
+        '["[]","[17]"]',
+        {"names": '["bud"]', "label": "{}"},
+    ]})
+
+    assert list(result.items) == [Pair([], "[17]"), Pair(["bud"], "{}")]
+
+
+@pytest.mark.parametrize("rows", [
+    '[{"label":"[17]","items":"[]"}]',
+    ['{"label":"[17]","items":"[]"}'],
+    [{"label": "[17]", "items": "[]"}],
+])
+def test_encoded_containers_on_alias_paths(assess, rows):
+    class Record(BaseModel):
+        label: str = Field(validation_alias=AliasPath("rows", 0, "label"))
+        items: list[str] = Field(validation_alias=AliasPath("rows", -1, "items"))
+
+    reply = {"rows": rows}
+    original = json.dumps(reply)
+
+    result = assess(Record, reply)
+
+    assert result.label == "[17]"
+    assert result.items == []
+    assert json.dumps(reply) == original
+
+
+def test_an_optional_alias_does_not_turn_a_declared_string_into_an_array(assess):
+    class Record(BaseModel):
+        rows: str
+        first: str | None = Field(None, validation_alias=AliasPath("rows", 0))
+
+    result = assess(Record, {"rows": '["leaf"]'})
+
+    assert result.rows == '["leaf"]'
+    assert result.first is None
+
+
+def test_aliases_share_a_container_without_reinterpreting_text(assess):
+    class Record(BaseModel):
+        items: list[str] = Field(validation_alias=AliasPath("rows", 0, "items"))
+        rows: list[dict]
+        labels: list[str]
+        first: int | None = Field(None, validation_alias=AliasPath("labels", 0, 0))
+
+    result = assess(Record, {"rows": '[{"items":"[]"}]', "labels": ["[17]"]})
+
+    assert result.items == []
+    assert result.rows == [{"items": []}]
+    assert result.labels == ["[17]"]
+    assert result.first is None
+
+
+def test_required_alias_can_select_the_container_branch_of_a_union(assess):
+    class Record(BaseModel):
+        rows: str | list[dict]
+        items: list[str] = Field(validation_alias=AliasPath("rows", 0, "items"))
+
+    result = assess(Record, {"rows": '[{"items":"[]"}]'})
+
+    assert result.rows == [{"items": []}]
+    assert result.items == []
+
+
+def test_alias_choices_use_the_repaired_parent_before_reading_its_keys(assess, tool_call):
+    class Record(BaseModel):
+        field: FieldSpec
+        names: list[str] = Field(
+            validation_alias=AliasChoices(AliasPath("field", "validators"), "fallback"),
+        )
+
+    description = 'bud", "validators":[], "x":"reed'
+    field = """{"name":"tip","type_ref":"str",'description':'""" + description + "'}"
+
+    result = assess(Record, {"field": field}, {"field": field, "fallback": '["leaf"]'})
+
+    assert "validators" in tool_call.await_args_list[1].args[1]
+    assert result.field.description == description
+    assert result.names == ["leaf"]
+
+
+@pytest.mark.parametrize("description", ["Plant", "[17]"])
+def test_decomposition_repairs_children_before_building_the_tree(tool_call, description):
+    backend = _make_backend()
+    backend._call_llm = tool_call
+    reply = {"components": [
+        {"id": "plant", "children": '["leaf",]', "description": description},
+        {"id": "leaf", "children": "[]"},
+    ]}
+    tool_call.return_value = (reply, "tool_use", 100, 50)
+
+    result = asyncio.run(run_decomposition(backend, "Split plant", build_mode="hierarchy"))
+
+    tool_call.assert_awaited_once()
+    assert result.tree.root_id == "plant"
+    assert result.tree.nodes["plant"].description == description
+    assert result.tree.nodes["plant"].children == ["leaf"]
+    assert result.tree.nodes["leaf"].children == []
+    assert result.tree.nodes["leaf"].parent_id == "plant"
+    assert reply["components"][0]["children"] == '["leaf",]'
+
+
+def test_untyped_dictionary_does_not_assume_children_is_a_list(assess):
+    class Notes(BaseModel):
+        components: list[dict]
+
+    reply = {"components": [{"children": "[17]"}]}
+
+    assert assess(Notes, reply).components == [{"children": "[17]"}]
 
 
 def test_trailing_comma_repair_leaves_quoted_punctuation_alone(assess):
