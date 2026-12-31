@@ -91,6 +91,16 @@ class WavefrontScheduler:
                 children=list(node.children),
             )
 
+    @property
+    def max_concurrent(self) -> int:
+        return self._slot_limit[0]
+
+    @max_concurrent.setter
+    def max_concurrent(self, value: int) -> None:
+        # Publish the limit and its revision together. A fresh tuple distinguishes
+        # a restored limit from one that never changed.
+        self._slot_limit = (value,)
+
     def set_dependencies(self, component_id: str, deps: list[str]) -> None:
         """Set contract-level dependencies for a component."""
         with self._advance_lock:
@@ -112,7 +122,6 @@ class WavefrontScheduler:
                 return copies[key]
 
             with self._advance_lock:
-                max_concurrent = self.max_concurrent
                 states = {
                     cid: replace(
                         state,
@@ -122,11 +131,11 @@ class WavefrontScheduler:
                     for cid, state in self.states.items()
                 }
 
-                # The lock protects advance() and set_dependencies(), but a
-                # caller can still edit its lists in place. Validate the whole
-                # collection against the live lists before accepting the view.
-                if (copies, max_concurrent) == (sources, self.max_concurrent):
-                    return states, max_concurrent
+                # Callers can edit lists and change the limit outside the lock.
+                # The limit must stay stable through the live list comparison.
+                limit = self._slot_limit
+                if copies == sources and limit is self._slot_limit:
+                    return states, limit[0]
 
     def compute_ready_set(self) -> list[tuple[str, str]]:
         """Return list of (component_id, phase) pairs ready to execute.

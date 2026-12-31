@@ -233,6 +233,71 @@ def test_slot_added_before_dependency_clears_during_snapshot(monkeypatch):
     assert during in (before, between, after)
 
 
+@pytest.mark.parametrize("phase", ["implement", "contract"])
+@pytest.mark.parametrize(("blocked_slots", "restore_again", "expected_ids"), [
+    (1, False, ["clay"]),
+    (2, False, ["clay", "dye"]),  # Only this control has room for dye.
+    (1, True, ["beech", "clay"]),
+])
+def test_slot_limit_restored_during_dependency_snapshot(
+    monkeypatch, phase, blocked_slots, restore_again, expected_ids,
+):
+    leaves = ["beech", "clay", "dye"]
+    ws = WavefrontScheduler(_tree("root", leaves), max_concurrent=2)
+    deps = _make_contract("beech").dependencies
+    ws.set_dependencies("beech", deps)
+    if phase == "implement":
+        for cid in leaves:
+            ws.advance(cid, "contract")
+            ws.advance(cid, "test")
+
+    def block_beech():
+        ws.max_concurrent = blocked_slots
+        deps.append("clay")
+
+    def restore():
+        deps.clear()
+        ws.max_concurrent = 2
+
+    restored = reblocked = False
+
+    def interleave(state, **changes):
+        nonlocal restored
+        # Block beech only while its dependencies are being copied.
+        if not restored and state.component_id == "root":
+            worker.submit(block_beech).result(timeout=5)
+        elif not restored and state.component_id == "beech":
+            worker.submit(restore).result(timeout=5)
+            restored = True
+        return replace(state, **changes)
+
+    def read_limit(scheduler, name):
+        nonlocal reblocked
+        reading_limit = name in ("max_concurrent", "_slot_limit")
+        # Optionally restore the same number just before the final check.
+        if reading_limit and reblocked and restore_again and deps:
+            worker.submit(restore).result(timeout=5)
+        value = object.__getattribute__(scheduler, name)
+        # Block beech again just after the query reads the restored limit.
+        if reading_limit and restored and not reblocked:
+            worker.submit(block_beech).result(timeout=5)
+            reblocked = True
+        return value
+
+    assert ws.compute_ready_set() == [("beech", phase), ("clay", phase)]
+    with ThreadPoolExecutor(max_workers=1) as worker, monkeypatch.context() as patch:
+        patch.setattr("pact.wavefront.replace", interleave)
+        patch.setattr(WavefrontScheduler, "__getattribute__", read_limit)
+        during = ws.compute_ready_set()
+
+    assert restored and reblocked
+    assert deps == ([] if restore_again else ["clay"])
+    assert ws.max_concurrent == (2 if restore_again else blocked_slots)
+    expected = [(cid, phase) for cid in expected_ids]
+    assert during == expected
+    assert ws.compute_ready_set() == expected
+
+
 def test_child_list_registered_as_dependencies_during_ready_scan(monkeypatch):
     tree = _make_tree([
         ("root", "", ["album", "label"]),
