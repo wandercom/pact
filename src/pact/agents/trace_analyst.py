@@ -27,7 +27,32 @@ You are a trace analyst diagnosing integration failures. Given I/O traces
 at component boundaries, find where actual behavior diverges from expected.
 
 Diagnosis categories: implementation_bug, contract_bug, glue_bug, design_bug.
-Be precise — identify the specific component and function where divergence occurs."""
+Identify the divergent component and function when the evidence supports it.
+Distinguish hypotheses from observed calls and their results."""
+
+
+def _format_traces(traces: list[IOTrace]) -> str:
+    """Render each call followed by its nested calls in recorded order."""
+    lines = []
+    pending = [(trace, 0) for trace in traces]
+    pending.reverse()
+    ancestors: list[IOTrace] = []
+    while pending:
+        trace, depth = pending.pop()
+        indent = "  " * (depth + 1)
+        # Only a reference back to a caller is a cycle. Siblings may repeat.
+        del ancestors[depth:]
+        if any(trace is caller for caller in ancestors):
+            lines.append(f"{indent}[cyclic trace reference omitted]")
+            continue
+        ancestors.append(trace)
+        lines.append(
+            f"{indent}- {trace.component_id}.{trace.function}: "
+            f"inputs={trace.inputs} -> output={trace.output}"
+            + (f" ERROR: {trace.error}" if trace.error else "")
+        )
+        pending.extend((child, depth + 1) for child in reversed(trace.sub_traces))
+    return "\n".join(lines)
 
 
 async def analyze_trace(
@@ -44,11 +69,9 @@ async def analyze_trace(
     Returns:
         Tuple of (diagnosis, research, plan).
     """
-    trace_summary = "\n".join(
-        f"  - {t.component_id}.{t.function}: "
-        f"inputs={t.inputs} -> output={t.output}"
-        + (f" ERROR: {t.error}" if t.error else "")
-        for t in io_traces
+    trace_summary = _format_traces(io_traces) or (
+        f"  No trace available for test '{failing_test.test_id}'. "
+        "Do not assume any calls occurred."
     )
 
     child_summary = "\n".join(
@@ -77,8 +100,8 @@ async def analyze_trace(
     # Phase 2: Plan
     plan_desc = (
         f"Diagnosis plan:\n"
-        f"- Check each child's I/O against its contract\n"
-        f"- Find first divergence point\n"
+        f"- Check observed calls against their contracts\n"
+        f"- Find the first divergence supported by the evidence\n"
         f"- Classify as implementation_bug, contract_bug, glue_bug, or design_bug\n"
         f"- Approach: {research.recommended_approach}"
     )
