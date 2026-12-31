@@ -214,6 +214,140 @@ def test_root_source_ignores_fallback_report_after_restore(tmp_project, capsys):
     _recheck(root, capsys, stamp, changed=True)
 
 
+@pytest.mark.parametrize("destination", [
+    "REPORTS/validation.json", "reports/validation.json", "reports/VALIDATION.JSON",
+])
+def test_report_alias_before_first_save(ready, capsys, destination):
+    pack = _pack(ready)
+    report = pack / "reports" / "validation.json"
+    alias = ready / "src" / "last.json"
+    alias.symlink_to(f"../production/{destination}")
+    assert not any(report.parent.iterdir())
+    stamp = _stamp(ready)
+    _validate(ready, capsys, True)
+    _validate(ready, capsys, True)
+    assert compute_source_fingerprint(ready) == stamp
+
+    if alias.exists():
+        assert alias.samefile(report)
+    else:
+        # On case-sensitive volumes this spelling names a distinct input.
+        source = pack / destination
+        source.parent.mkdir(exist_ok=True)
+        source.write_text("{}")
+        _recheck(ready, capsys, stamp, changed=True)
+        source.unlink()
+        _recheck(ready, capsys, stamp)
+
+
+def test_missing_ancestor_of_linked_reports(ready, capsys):
+    pack = _pack(ready)
+    reports = pack / "reports"
+    reports.rmdir()
+    reports.symlink_to("runs/one", target_is_directory=True)
+    (ready / "src" / "runs").symlink_to("../production/runs", target_is_directory=True)
+    assert not (pack / "runs").exists()
+    stamp = _stamp(ready)
+    _recheck(ready, capsys, stamp)
+    _recheck(ready, capsys, stamp)
+    helper = pack / "runs" / "helper.py"
+    helper.write_text("value = 1\n")
+    _recheck(ready, capsys, stamp, changed=True)
+    helper.unlink()
+    _recheck(ready, capsys, stamp)
+
+
+def test_report_created_during_snapshot(ready, monkeypatch):
+    reports = _pack(ready) / "reports"
+    reports.rmdir()
+    alias = ready / "src" / "first"
+    alias.symlink_to("../production/reports", target_is_directory=True)
+    (ready / "src" / "last.json").symlink_to("../production/REPORTS/validation.json")
+    stamp = _stamp(ready)
+    pending = production_validation.production_status(ready)
+    assert pending.passed
+    original = Path.stat
+
+    def save_before_lookup(path, *args, **kwargs):
+        if path == alias and not reports.exists():
+            with monkeypatch.context() as patch:
+                patch.setattr(Path, "stat", original)
+                production_validation.save_production_report(pending, ready)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", save_before_lookup)
+    assert compute_source_fingerprint(ready) == stamp
+    assert (reports / "validation.json").is_file()
+
+
+def test_delayed_pass_cannot_overwrite_newer_failure(ready, capsys):
+    helper = ready / "src" / "helper.py"
+    helper.write_text("value = 1\n")
+    stamp = _stamp(ready)
+    pending = production_validation.production_status(ready)
+    assert pending.passed
+    helper.write_text("value = 2\n")
+    failure = _validate(ready, capsys, False)
+    saved = production_validation.save_production_report(pending, ready)
+    assert json.loads(saved.read_text()) == failure
+    assert pending.model_dump(mode="json") == failure
+    helper.write_text("value = 1\n")
+    _recheck(ready, capsys, stamp)
+
+
+def test_missing_project_still_saves_failure(tmp_path, capsys):
+    _validate(tmp_path / "absent", capsys, False)
+
+
+def test_saving_current_pass_preserves_caller_evidence(ready):
+    pending = production_validation.production_status(ready)
+    assert pending.passed
+    pending.derived_evidence["review"].append("review.json")
+    expected = pending.model_dump(mode="json")
+    saved = production_validation.save_production_report(pending, ready)
+    assert json.loads(saved.read_text()) == expected
+    assert pending.model_dump(mode="json") == expected
+
+
+def test_interrupted_save_retries_through_hard_link(ready, capsys, monkeypatch):
+    report = _pack(ready) / "reports" / "validation.json"
+    report.write_text("{}")
+    alias = ready / "src" / "last.json"
+    alias.hardlink_to(report)
+    stamp = _stamp(ready)
+    original = Path.write_text
+
+    def interrupt(path, text, *args, **kwargs):
+        if path == report:
+            original(path, text[:1])
+            raise OSError("interrupted report write")
+        return original(path, text, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_text", interrupt)
+        with pytest.raises(OSError, match="interrupted report write"):
+            production_validation.save_production_report(
+                production_validation.production_status(ready), ready,
+            )
+    _recheck(ready, capsys, stamp)
+    assert alias.samefile(report)
+
+
+def test_link_presence_when_target_already_hashed(ready, capsys):
+    src = ready / "src"
+    (src / "helper.py").write_text("value = 1\n")
+    link = src / "last.py"
+    link.symlink_to("missing/../helper.py")
+    assert not link.exists()
+    stamp = _stamp(ready)
+    _recheck(ready, capsys, stamp)
+    (src / "missing").mkdir()
+    assert link.samefile(src / "helper.py")
+    _recheck(ready, capsys, stamp, changed=True)
+    (src / "missing").rmdir()
+    _recheck(ready, capsys, stamp)
+
+
 @pytest.mark.parametrize("linked", [False, True])
 def test_source_link_to_missing_reports_directory(ready, capsys, linked):
     reports = _pack(ready) / "reports"

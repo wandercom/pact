@@ -139,22 +139,31 @@ def _hash_path(hasher: Any, root: Path, path: Path) -> None:
     hasher.update(digest.digest())
 
 
+def _matches_destination(info: os.stat_result, destinations: set[Path]) -> bool:
+    """Compare after the source lookup so a concurrent first save is visible."""
+
+    for destination in destinations:
+        try:
+            if os.path.samestat(info, destination.stat()):
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
 def _source_snapshot(root: Path, pack: Path) -> tuple[str, list[str]]:
     """Hash inputs and flag unsafe links before validation runs its file scans."""
 
     # A failed validation can leave a fallback report behind when the pack returns.
     reports = {_report_path(root, pack), _report_path(root, root / FALLBACK_PACK)}
-    report_dirs = {report.parent for report in reports}
-    outputs = reports | {(pack / REQUIRED_FILES["manifest"]).resolve()}
-    output_ids = set()
-    for output in outputs:
-        if output.is_relative_to(root):
-            try:
-                info = output.stat()
-            except FileNotFoundError:
-                continue
-            if stat.S_ISREG(info.st_mode):
-                output_ids.add((info.st_dev, info.st_ino))
+    manifest = (pack / REQUIRED_FILES["manifest"]).resolve()
+    outputs = reports | {manifest} if manifest.is_relative_to(root) else reports
+
+    # Saving a report can create any missing directory in its path. Ignore
+    # their presence through aliases, but always visit their contents.
+    report_dirs = {
+        parent for report in reports for parent in report.parents if parent.is_relative_to(root)
+    }
 
     # Visit each physical directory once, including when src points back to root.
     # Link records are independent of whether their targets were already visited.
@@ -167,7 +176,8 @@ def _source_snapshot(root: Path, pack: Path) -> tuple[str, list[str]]:
         path = pending.pop()
         name = path.relative_to(root).as_posix()
         try:
-            if path.is_symlink():
+            linked = path.is_symlink()
+            if linked:
                 target = _resolve_source_link(hasher, root, path, set())
                 if target is None:
                     unsafe.append(f"{name} resolves outside the project directory")
@@ -178,20 +188,25 @@ def _source_snapshot(root: Path, pack: Path) -> tuple[str, list[str]]:
             try:
                 info = path.stat()
             except (FileNotFoundError, NotADirectoryError):
-                # Saving creates the directory too. Still scan its files when present.
-                if target not in outputs and target not in report_dirs:
-                    hasher.update(os.fsencode(f"MISSING\0{name}\0"))
+                # A dangling link can name a future output with different casing.
+                # Record presence only after we can check filesystem identity.
                 continue
             identity = (info.st_dev, info.st_ino)
-            if target in outputs or identity in output_ids:
+            regular = stat.S_ISREG(info.st_mode)
+            if target in outputs or (regular and _matches_destination(info, outputs)):
                 if name in {"analysis.json", "checklist.json"}:
                     unsafe.append(f"{name} points to a generated production output")
                 continue
             if stat.S_ISDIR(info.st_mode):
+                track_presence = linked or name in SOURCE_FINGERPRINT_PATHS
+                if track_presence and not _matches_destination(info, report_dirs):
+                    hasher.update(os.fsencode(f"DIRECTORY\0{name}\0"))
                 if identity not in visited:
                     visited.add(identity)
                     pending.extend(sorted(target.iterdir(), reverse=True))
-            elif stat.S_ISREG(info.st_mode):
+            elif regular:
+                if linked:
+                    hasher.update(os.fsencode(f"FILE_TARGET\0{name}\0"))
                 if target not in hashed:
                     _hash_path(hasher, root, target)
                     hashed.add(target)

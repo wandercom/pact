@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fcntl
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -635,6 +637,24 @@ def save_production_report(report: ProductionValidationReport, project_dir: str 
     """Persist a machine-readable validation report under production/reports."""
 
     project = ProjectManager(project_dir)
+    # Serialize the final check and write without creating a lock file that
+    # could itself be reachable from src. A queued pass may now be stale.
+    project.project_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(project.project_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if report.passed and report.current_source_fingerprint:
+            current = validate_production_pack(project.project_dir)
+            if not current.passed or current.current_source_fingerprint != report.current_source_fingerprint:
+                # The CLI prints this same object and uses it for its exit code.
+                for field in ProductionValidationReport.model_fields:
+                    setattr(report, field, getattr(current, field))
+        return _write_production_report(report, project)
+    finally:
+        os.close(fd)
+
+
+def _write_production_report(report: ProductionValidationReport, project: ProjectManager) -> Path:
     fallback = project.project_dir / FALLBACK_PACK
     try:
         root = _configured_pack(project)
