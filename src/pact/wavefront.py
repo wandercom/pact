@@ -76,6 +76,10 @@ class WavefrontScheduler:
         max_concurrent: int = 4,
     ):
         self._advance_lock = RLock()
+        # Contract serialization can call back into readiness from another
+        # thread. Only guard publication of the changes that affect a scan.
+        self._ready_lock = RLock()
+        self._ready_revision = 0
         self.tree = tree
         self.max_concurrent = max_concurrent
         self.states: dict[str, ComponentState] = {}
@@ -93,8 +97,13 @@ class WavefrontScheduler:
 
     def set_dependencies(self, component_id: str, deps: list[str]) -> None:
         """Set contract-level dependencies for a component."""
-        if component_id in self.states:
-            self.states[component_id].dependencies = deps
+        with self._ready_lock:
+            state = self.states.get(component_id)
+            if state is None:
+                return
+            if state.dependencies != deps:
+                self._ready_revision += 1
+            state.dependencies = deps
 
     def compute_ready_set(self) -> list[tuple[str, str]]:
         """Return list of (component_id, phase) pairs ready to execute.
@@ -113,18 +122,38 @@ class WavefrontScheduler:
           - Max concurrency respects max_concurrent_agents
           - Result is sorted by dependency depth (leaves first)
         """
-        ready: list[tuple[str, str]] = []
+        # A callback can unblock a component we already skipped. Let updates
+        # run during the scan, but only return a result from one revision.
+        while True:
+            with self._ready_lock:
+                revision = self._ready_revision
 
-        for cid, state in self.states.items():
-            if state.current_phase == ComponentPhase.COMPLETE:
+            ready: list[tuple[str, str]] = []
+            dependency_checks: list[tuple[str, ComponentPhase, bool]] = []
+            for cid, state in self.states.items():
+                if state.current_phase == ComponentPhase.COMPLETE:
+                    continue
+
+                next_phase = self._next_phase(state)
+                if next_phase is None:
+                    continue
+
+                allowed = self._can_advance(cid, next_phase)
+                if next_phase in (ComponentPhase.CONTRACT, ComponentPhase.IMPLEMENT):
+                    dependency_checks.append((cid, next_phase, allowed))
+                if allowed:
+                    ready.append((cid, next_phase.value))
+
+            # A caller can edit a registered list in place without calling
+            # set_dependencies. Recheck those decisions against the live lists.
+            if any(
+                self._can_advance(cid, phase) != allowed
+                for cid, phase, allowed in dependency_checks
+            ):
                 continue
-
-            next_phase = self._next_phase(state)
-            if next_phase is None:
-                continue
-
-            if self._can_advance(cid, next_phase):
-                ready.append((cid, next_phase.value))
+            with self._ready_lock:
+                if revision == self._ready_revision:
+                    break
 
         # Sort by depth (leaves first = higher depth first in tree, or just by phase priority)
         # Sort leaves before parents, then alphabetically for stability
@@ -174,15 +203,19 @@ class WavefrontScheduler:
             if snapshot != state.contract_snapshot:
                 # Publish both together so a retry cannot see stale progress
                 # paired with the replacement contract.
-                self.states[component_id] = replace(
-                    state,
-                    current_phase=ComponentPhase.CONTRACT,
-                    contract_snapshot=snapshot,
-                )
+                with self._ready_lock:
+                    self._ready_revision += 1
+                    self.states[component_id] = replace(
+                        state,
+                        current_phase=ComponentPhase.CONTRACT,
+                        contract_snapshot=snapshot,
+                    )
                 return
 
         if PHASE_ORDER.index(phase) > PHASE_ORDER.index(state.current_phase):
-            state.current_phase = phase
+            with self._ready_lock:
+                self._ready_revision += 1
+                state.current_phase = phase
 
     def is_complete(self) -> bool:
         """Check if all components have completed."""
