@@ -1,0 +1,186 @@
+"""Content checks for production done gates and preflight rules."""
+
+from __future__ import annotations
+
+import pytest
+from pydantic import ValidationError
+
+from pact.schemas_production import ProductionGate, ProductionPreflight
+from tests.test_production import _write_yaml
+from tests.test_production_recheck import _pack, _validate, ready as ready
+from tests.test_project import tmp_project as tmp_project
+
+
+@pytest.fixture
+def external_item() -> dict:
+    return {
+        "id": "sample",
+        "category": "testing",
+        "description": "Smoke check passed.",
+        "evidence_kind": "external",
+        "status": "satisfied",
+        "evidence": ["sample.log"],
+    }
+
+
+@pytest.fixture
+def preflight() -> dict:
+    return {
+        "red_lines": [{"id": "seal", "rule": "Keep the backup."}],
+        "contingencies": [{"id": "retry", "rule": "Retry once."}],
+    }
+
+
+def _assert_field_error(report: dict, artifact_id: str, field: str) -> None:
+    errors = [finding for finding in report["findings"] if finding["severity"] == "error"]
+    assert len(errors) == 1, errors
+    assert errors[0]["artifact_id"] == artifact_id
+    assert field in errors[0]["message"].splitlines()
+
+
+@pytest.mark.parametrize("gate", [
+    pytest.param({"version": "1"}, id="missing"),
+    pytest.param({"version": "1", "items": []}, id="empty"),
+])
+def test_production_validate_requires_gate_items(ready, capsys, gate):
+    _write_yaml(_pack(ready) / "done_gate.yaml", gate)
+
+    report = _validate(ready, capsys, False)
+
+    _assert_field_error(report, "done_gate", "items")
+
+
+def test_derived_gate_item_requires_id_even_with_project_config(ready, capsys):
+    item = {
+        "id": "   ",
+        "category": "planning",
+        "description": "Project config exists.",
+        "evidence_kind": "derived",
+        "evidence_source": "project_config",
+    }
+    _write_yaml(_pack(ready) / "done_gate.yaml", {"version": "1", "items": [item]})
+
+    report = _validate(ready, capsys, False)
+
+    assert report["derived_evidence"]["project_config"]
+    _assert_field_error(report, "done_gate", "items.0.id")
+
+
+@pytest.mark.parametrize("field, value", [
+    ("description", "  tBd  "),
+    ("category", " n/A "),
+    ("id", " ToDo "),
+    ("category", ""),
+    ("description", "   "),
+    ("category", "smoke-<region>"),
+    ("description", "Confirm <owner or team> before release."),
+])
+def test_external_gate_item_rejects_unfinished_text(ready, capsys, external_item, field, value):
+    external_item[field] = value
+    _write_yaml(_pack(ready) / "done_gate.yaml", {"version": "1", "items": [external_item]})
+
+    report = _validate(ready, capsys, False)
+
+    _assert_field_error(report, "done_gate", f"items.0.{field}")
+
+
+def test_only_gate_id_prompt_blocks_valid_comparisons(ready, capsys, external_item):
+    path = _pack(ready) / "done_gate.yaml"
+    external_item["id"] = "smoke-<region|zone>-check"
+    external_item["description"] = "p95 latency < 200 ms whenever throughput > baseline"
+    gate = {"version": "1", "items": [external_item]}
+    _write_yaml(path, gate)
+
+    report = _validate(ready, capsys, False)
+    _assert_field_error(report, "done_gate", "items.0.id")
+    with pytest.raises(ValidationError) as exc:
+        ProductionGate.model_validate(gate)
+    assert [error["loc"] for error in exc.value.errors()] == [("items", 0, "id")]
+
+    external_item["id"] = "smoke-east-check"
+    _write_yaml(path, gate)
+    _validate(ready, capsys, True)
+
+
+def test_later_gate_item_checks_for_prompts_after_comparisons(external_item):
+    second = dict(
+        external_item,
+        id="capacity",
+        description="If load < limit while depth > baseline, notify <owner>.",
+    )
+
+    with pytest.raises(ValidationError) as exc:
+        ProductionGate.model_validate({"items": [external_item, second]})
+
+    assert [error["loc"] for error in exc.value.errors()] == [("items", 1, "description")]
+
+
+@pytest.mark.parametrize("evidence, message", [
+    ([], "External evidence is required."),
+    (["<sample-log>"], "External evidence contains a placeholder."),
+])
+def test_satisfied_item_needs_evidence(ready, capsys, external_item, evidence, message):
+    external_item["evidence"] = evidence
+    _write_yaml(_pack(ready) / "done_gate.yaml", {"version": "1", "items": [external_item]})
+
+    report = _validate(ready, capsys, False)
+
+    assert any(
+        finding["severity"] == "error" and finding["artifact_id"] == "done_gate"
+        and finding["item_id"] == "sample" and message in finding["message"]
+        for finding in report["findings"]
+    ), report["findings"]
+
+
+@pytest.mark.parametrize("section, field, value", [
+    ("red_lines", "rule", "   "),
+    ("red_lines", "id", " FiXmE "),
+    ("contingencies", "id", "   "),
+    ("contingencies", "rule", "<fill-rule>"),
+    ("contingencies", "rule", "Notify <owner or team> on failure."),
+    ("contingencies", "rule", "If depth < 5 whenever demand > 8, notify <owner>."),
+    ("red_lines", "rule", " nA "),
+    ("contingencies", "rule", " PlaceHolder "),
+    ("red_lines", "id", "seal-<asset>"),
+    ("red_lines", "rule", "Keep <backup name>."),
+    ("contingencies", "id", "retry-<step>"),
+])
+def test_preflight_rejects_unfinished_text(ready, capsys, preflight, section, field, value):
+    preflight[section][0][field] = value
+    _write_yaml(_pack(ready) / "preflight.yaml", preflight)
+
+    report = _validate(ready, capsys, False)
+
+    _assert_field_error(report, "preflight", f"{section}.0.{field}")
+
+
+@pytest.mark.parametrize("section", ["red_lines", "contingencies"])
+def test_later_preflight_rule_requires_text(preflight, section):
+    preflight[section].append({"id": "restore", "rule": ""})
+
+    with pytest.raises(ValidationError) as exc:
+        ProductionPreflight.model_validate(preflight)
+
+    assert [error["loc"] for error in exc.value.errors()] == [(section, 1, "rule")]
+
+
+def test_valid_gate_text_is_preserved(external_item):
+    external_item.update(
+        id="  smoke-east-check  ",
+        category="  testing  ",
+        description="  Check TODO count < limit while throughput > baseline.  ",
+    )
+    gate = ProductionGate.model_validate({"items": [external_item.copy()]})
+
+    assert gate.items[0].model_dump(include=set(external_item)) == external_item
+
+
+def test_preflight_preserves_comparisons_without_trigger_or_action(preflight):
+    preflight["contingencies"] = [{
+        "id": "  retry  ",
+        "rule": "  If depth < 5 whenever demand > 8, retry once.  ",
+    }]
+    plan = ProductionPreflight.model_validate(preflight)
+
+    assert plan.contingencies[0].id == "  retry  "
+    assert plan.contingencies[0].rule == "  If depth < 5 whenever demand > 8, retry once.  "
