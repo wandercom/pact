@@ -110,6 +110,7 @@ read_status() {
     # A verification read can also see a recovered daemon or a new phase.
     if [[ "$RUN_ID" == "$TRACKED_RUN" ]]; then
         [[ "$DAEMON" != running ]] || RESTARTED=0
+        [[ "$PENDING_RESUME" == "$STATE:$PHASE:$REASON" ]] || PENDING_RESUME=""
         if [[ "$PHASE" != "$LAST_PHASE" && ( "$STATE" == active || "$STATE" == paused ) ]]; then
             LAST_PHASE="$PHASE"
             TAIL_DUE=1
@@ -142,6 +143,7 @@ reset_tracking() {
     HISTORY=""
     LAST_PROGRESS=""
     RESTARTED=0
+    PENDING_RESUME=""
 }
 
 # JSON keeps timestamp-looking continuation lines inside their parent entry.
@@ -216,7 +218,26 @@ print_components() {
     fi
 }
 
-report_failure() {
+report_terminal() {
+    local final
+    if [[ "$STATE" != failed ]]; then
+        sep
+        echo "[$(ts)] ✅  BUILD COMPLETE"
+        sep
+        print_components
+        exit 0
+    fi
+
+    # A failure can first appear on any recheck. Fetch its final entries
+    # without letting a replacement run overwrite that outcome or its cache.
+    final=$("$PACT" log "$PROJECT" --json --tail 20) || final=""
+    if ! (verify_run) || [[ -z "$final" ]] || ! save_history "$final"; then
+        LOG_BODY=""
+        [[ -z "$HISTORY" ]] || save_history "$HISTORY"
+    fi
+    if [[ "$PHASE" == implement || "$PHASE" == integrate ]]; then
+        print_components
+    fi
     sep
     echo "[$(ts)] ❌  BUILD FAILED"
     sep
@@ -245,10 +266,23 @@ approve_interview() {
 }
 
 # Approval, component display and daemon startup can all outlive this run
-# or pause. Never resume a different pause or a now-failed build.
+# or pause. Cache any supplied audit only after verifying its run, including
+# when this is the first observation of a failure.
 still_current() {
     local state="$STATE" phase="$PHASE" reason="$REASON"
-    verify_run && [[ "$STATE" == "$state" && "$PHASE" == "$phase" && "$REASON" == "$reason" ]]
+    verify_run || return 1
+    [[ -z "${1:-}" ]] || save_history "$1"
+    if is_terminal; then
+        print_status
+        report_terminal
+    fi
+    [[ "$STATE" == "$state" && "$PHASE" == "$phase" && "$REASON" == "$reason" ]]
+}
+
+resume_after_start() {
+    still_current || return
+    PENDING_RESUME=""
+    "$PACT" resume "$PROJECT"
 }
 
 restart_daemon() {
@@ -257,30 +291,68 @@ restart_daemon() {
     still_current || return
     [[ "$DAEMON" != running || ( -n "$pid" && "$DPID" == "$pid" ) ]] || return
     RESTARTED=1
+    # If status fails after startup, only the resume is still owed.
+    PENDING_RESUME="$STATE:$PHASE:$REASON"
     echo "[$(ts)] ⚠  restarting daemon..."
     "$PACT" daemon "$PROJECT" &
     sleep 4
-    still_current || return
-    "$PACT" resume "$PROJECT" || return 1
+    resume_after_start
+}
+
+confirm_hang() {
+    local pid="$DPID" previous="$LAST_PROGRESS" history="$HISTORY" fresh
+    # The component display may have taken long enough for progress. Cache
+    # the verified reread, but leave the display cursor at the entries shown.
+    local COUNT="" AUDIT_TS="" LOG_BODY=""
+    still_current && [[ "$DPID" == "$pid" ]] || return 1
+    fresh=$("$PACT" log "$PROJECT" --json) || fresh=""
+    still_current "$fresh" || return 1
+    [[ -n "$AUDIT_TS" && "$DPID" == "$pid" ]] || return 1
+    LAST_PROGRESS="$DPID:$COUNT:$AUDIT_TS"
+    [[ "$LAST_PROGRESS" == "$previous" && "$HISTORY" == "$history" &&
+       "$HEALTH" != CRITICAL && "$HEALTH" != DEGRADED ]]
+}
+
+# Accept a single integer literal, never a shell expression. For Bash's
+# base#digits syntax, bound the digit count before arithmetic can wrap.
+timeout_seconds() {
+    local value base digits i max=9223372036854775807
+    [[ "$STUCK_TIMEOUT" =~ ^[[:space:]]*[+]?[[:space:]]*([^[:space:]]+)[[:space:]]*$ ]] || return 1
+    value="${BASH_REMATCH[1]}"
+    if [[ "$value" =~ ^([1-9][0-9]?)#0*([0-9a-zA-Z@_]+)$ ]]; then
+        base="${BASH_REMATCH[1]}"
+        digits="${BASH_REMATCH[2]}"
+        (( base >= 2 && base <= 64 )) || return 1
+        for (( i=0; i<${#digits}; i++ )); do
+            (( max /= base )) || return 1
+        done
+        printf '%s\n' "$(( value ))"
+    elif [[ "$value" == *[89]* && "$value" =~ ^0+([1-9][0-9]*)$ ]]; then
+        # Zero-padded decimals containing 8 or 9 are not octal literals.
+        printf '%d\n' "${BASH_REMATCH[1]}"
+    elif [[ "$value" =~ ^(0[xX][[:xdigit:]]+|[0-9]+)$ ]]; then
+        printf '%d\n' "$value"
+    else
+        return 1
+    fi
 }
 
 check_hang() {
-    local last now silent limit pid="$DPID" previous="$LAST_PROGRESS"
+    local last now silent previous="$LAST_PROGRESS"
     [[ "$DPID" =~ ^[1-9][0-9]{0,9}$ ]] || return
     (( DPID <= 2147483647 )) || return
     LAST_PROGRESS="$DPID:$COUNT:$AUDIT_TS"
     if (( SEEN >= 0 )) && [[ "$LAST_PROGRESS" != "$previous" ]]; then
         return
     fi
-    [[ "$STUCK_TIMEOUT" =~ ^[+]?0*([0-9]{1,18})$ ]] || return
-    limit=$(( 10#${BASH_REMATCH[1]} ))
+    [[ -n "$TIMEOUT_SECONDS" ]] || return
     last=$(date -j -f '%Y-%m-%dT%H:%M:%S' "$AUDIT_TS" '+%s' 2>/dev/null \
         || date -d "$AUDIT_TS" '+%s' 2>/dev/null) || return
     now=$(date '+%s') || return
     [[ "$last" =~ ^-?[0-9]+$ && "$now" =~ ^[0-9]+$ ]] || return
     silent=$(( now - last ))
-    if (( silent >= limit )); then
-        still_current && [[ "$DPID" == "$pid" ]] || return
+    if (( silent >= TIMEOUT_SECONDS )); then
+        confirm_hang || return
         echo "[$(ts)] ⚠  SILENT HANG — no new entries for ${silent}s — restarting"
         kill "$DPID" || return
         sleep 2
@@ -295,7 +367,7 @@ recover() {
     if [[ "$STATE" == paused && "$PHASE" == interview &&
           "$REASON" == "Interview questions pending"* ]]; then
         approve_interview || return
-        [[ "$DAEMON" != running ]] || return
+        [[ "$DAEMON" != running || -n "$PENDING_RESUME" ]] || return
     elif [[ "$STATE" == paused ]]; then
         case "$REASON" in
             [Hh]ealth\ [Cc]heck:*|[Hh]ealth\ [Gg]ate*|[Dd]ysmemic\ [Pp]ressure*) ;;
@@ -306,7 +378,9 @@ recover() {
         return
     fi
 
-    if [[ "$DAEMON" != running ]]; then
+    if [[ -n "$PENDING_RESUME" ]]; then
+        resume_after_start
+    elif [[ "$DAEMON" != running ]]; then
         restart_daemon
     elif [[ "$STATE" == paused || "$HEALTH" == CRITICAL || "$HEALTH" == DEGRADED ]]; then
         still_current || return
@@ -318,7 +392,7 @@ recover() {
 }
 
 poll() {
-    local log LOG_BODY="" AUDIT_TS="" COUNT=""
+    local log="" LOG_BODY="" AUDIT_TS="" COUNT=""
     if ! read_status; then
         echo "[$(ts)] pact status unavailable or incomplete — retrying" >&2
         return
@@ -327,28 +401,20 @@ poll() {
 
     # A forced restart clears the audit. Bracket the read with status calls
     # and never let a replacement run change a reported terminal outcome.
-    log=$("$PACT" log "$PROJECT" --json) || log=""
-    if is_terminal; then
-        (verify_run) || log=""
-    elif ! verify_run; then
-        echo "[$(ts)] could not verify run — retrying" >&2
-        return
-    elif [[ "$STATE" == failed ]]; then
-        # The verified snapshot may predate the failure. Keep it as a fallback
-        # while fetching the final entries under the same run ID.
-        [[ -z "$log" ]] || save_history "$log"
-        log=$("$PACT" log "$PROJECT" --json --tail 20) || log=""
-        (verify_run) || log=""
+    if [[ "$STATE" != failed ]]; then
+        log=$("$PACT" log "$PROJECT" --json) || log=""
+        if is_terminal; then
+            (verify_run) || log=""
+        elif ! verify_run; then
+            echo "[$(ts)] could not verify run — retrying" >&2
+            return
+        fi
     fi
     POLLS=$(( POLLS + 1 ))
     (( POLLS % 5 == 0 )) && TAIL_DUE=1
     print_status
 
-    if [[ -z "$log" ]] || ! save_history "$log"; then
-        if [[ "$STATE" == failed && -n "$HISTORY" ]]; then
-            save_history "$HISTORY"
-        fi
-    elif [[ "$STATE" != failed ]]; then
+    if [[ -n "$log" ]] && save_history "$log" && [[ "$STATE" != failed ]]; then
         if (( TAIL_DUE )); then
             print_log "(last 6 entries)"
         elif (( SEEN >= 0 && COUNT == SEEN + 1 )); then
@@ -359,18 +425,10 @@ poll() {
         TAIL_DUE=0
     fi
 
-    case "$STATE" in
-        complete|completed|certified)
-            sep
-            echo "[$(ts)] ✅  BUILD COMPLETE"
-            sep
-            print_components
-            exit 0 ;;
-    esac
+    is_terminal && report_terminal
     if [[ "$PHASE" == implement || "$PHASE" == integrate ]]; then
         print_components
     fi
-    [[ "$STATE" != failed ]] || report_failure
 
     if [[ "$STATE" != active || "$DAEMON" != running ]]; then
         LAST_PROGRESS=""
@@ -388,6 +446,10 @@ printf "  interval: %ss   hang-timeout: %ss   (Ctrl+C to stop)\n" "$INTERVAL" "$
 sep
 
 TRACKED_RUN=""
+if ! TIMEOUT_SECONDS=$(timeout_seconds 2>/dev/null); then
+    TIMEOUT_SECONDS=""
+    echo "WARNING: invalid STUCK_TIMEOUT — silent hang recovery disabled" >&2
+fi
 while true; do
     poll
     sleep "$INTERVAL"

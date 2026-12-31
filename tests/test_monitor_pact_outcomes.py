@@ -74,8 +74,8 @@ while switched.exists():
 if command == poll["switch_on"]:
     switched.touch()
     poll = poll["replacement"]
-elif command == "log" and poll["switch_on"] == "after_log":
-    # Return this snapshot's entries, then expose the next state to status.
+elif poll["switch_on"] == "after_" + command:
+    # Return this snapshot, then expose the next state to the following command.
     switched.touch()
 
 if command == "status":
@@ -122,13 +122,14 @@ elif command == "approve":
 def _poll(
     status="active", phase="decompose", *, run_id="a101a101a101", daemon=RUNNING,
     reason="", health="", details=(), extra="", plain=None, status_code=0, log_code=0,
-    approval=MISSING, switch_on="", replacement=None,
+    approval=MISSING, switch_on="", replacement=None, entries=None,
 ):
     """Model format_run_summary and cmd_status, including the last five audit details."""
-    entries = [
-        {"timestamp": f"2025-01-01T12:00:{i:02d}", "action": "analysis", "detail": detail}
-        for i, detail in enumerate(details)
-    ]
+    if entries is None:
+        entries = [
+            {"timestamp": f"2025-01-01T12:00:{i:02d}", "action": "analysis", "detail": detail}
+            for i, detail in enumerate(details)
+        ]
     lines = [
         f"Daemon: {daemon}", f"[{run_id}] {status:15s} $0.0700",
         f"  Phase: {phase}", "  Project: garden",
@@ -142,7 +143,7 @@ def _poll(
     if entries:
         lines.append(f"\nAudit trail: {len(entries)} entries")
         for entry in entries[-5:]:
-            lines.append(f"  {entry['timestamp']} {entry['action']} — {entry['detail']}")
+            lines.append(f"  {entry['timestamp'][:19]} {entry['action']} — {entry['detail']}")
     return {
         "plain": "\n".join(lines) if plain is None else plain,
         "run": {"id": run_id, "status": status, "phase": phase},
@@ -362,6 +363,64 @@ def test_a_status_error_does_not_confirm_the_end_of_an_outage(tmp_path):
     )
 
 
+@pytest.mark.parametrize("daemon", [DOWN, STALE, RUNNING])
+def test_retry_only_the_resume_after_unreadable_startup_status(tmp_path, daemon):
+    retry = _poll(daemon=daemon)
+    _monitor(
+        tmp_path, "Oak",
+        _poll(daemon=DOWN, switch_on="daemon", replacement=_poll(status_code=2)),
+        retry, retry, _poll("completed", "complete"),
+        recovery=("1 daemon", "2 resume"),
+    )
+
+
+def test_resume_waits_for_a_complete_status_after_a_hang_restart(tmp_path):
+    _monitor(
+        tmp_path, "Oak", _poll(details=["waiting"]),
+        _poll(details=["waiting"], switch_on="daemon",
+              replacement=_poll(plain="Daemon: not running\n[a101a101a101] failed")),
+        _poll(daemon=STALE), _poll(daemon="running (PID 4243)"), _poll("completed", "complete"),
+        stuck=60, recovery=("2 kill 4242", "2 daemon", "3 resume"),
+    )
+
+
+def test_failure_during_startup_preempts_the_resume(tmp_path):
+    output = _monitor(
+        tmp_path, "Oak",
+        _poll(daemon=DOWN, switch_on="daemon", replacement=_poll("failed", details=["wilt"])),
+        failed=True, recovery=("1 daemon",),
+    )
+    assert output[0].split("BUILD FAILED")[1].count("wilt") == 1
+
+
+@pytest.mark.parametrize("changed", [
+    _poll(run_id=REPLACEMENT),
+    _poll("paused", "interview", daemon=DOWN, reason="External dependency unavailable"),
+    _poll(phase="implement"),
+], ids=["run", "pause", "phase"])
+def test_deferred_resume_does_not_follow_a_changed_run_or_pause(tmp_path, changed):
+    run_id = changed["run"]["id"]
+    _monitor(
+        tmp_path, "Oak",
+        _poll(daemon=DOWN, switch_on="daemon", replacement=_poll(plain="Daemon: not running")),
+        changed, _poll(run_id=run_id), _poll("completed", "complete", run_id=run_id),
+        recovery=("1 daemon",),
+    )
+
+
+def test_deferred_resume_still_requires_interview_approval(tmp_path):
+    approved = (0, f"Already approved.\n{NO_DAEMON}")
+    _monitor(
+        tmp_path, "Lark",
+        _poll("paused", "interview", reason=PENDING, daemon=STALE, approval=approved,
+              switch_on="daemon", replacement=_poll(status_code=2)),
+        _poll("paused", "interview", reason=PENDING, daemon=DOWN, approval=MISSING),
+        _poll("paused", "interview", reason=PENDING, daemon=DOWN, approval=approved),
+        _poll("completed", "complete"),
+        recovery=("1 approve", "1 daemon", "2 approve", "3 approve", "3 resume"),
+    )
+
+
 @pytest.mark.parametrize("snapshot", [
     _poll(extra='Interview: 1 questions, 0 answered (1 pending) — not approved\n'
                 '  [pending]  "Interview questions pending?"'),
@@ -399,6 +458,129 @@ def test_silent_active_daemon_is_signaled_then_restarted_and_resumed(tmp_path):
     _monitor(
         tmp_path, "Birch", active, active, _poll("completed", "complete", details=["waiting"]),
         stuck=60, recovery=("2 kill 4242", "2 daemon", "2 resume"),
+    )
+
+
+@pytest.mark.parametrize("progress", [True, False], ids=["test-run", "silent"])
+def test_hang_check_uses_progress_during_components(tmp_path, progress):
+    initial = [{"timestamp": "2025-01-01T12:00:00", "action": "implementation",
+                "detail": "petal attempt 1: 1 files"}]
+    latest = initial.copy()
+    if progress:
+        latest.append({"timestamp": "2025-01-01T12:01:13", "action": "test_run",
+                       "detail": "petal: 1/1 passed"})
+    output = _monitor(
+        tmp_path, "Birch", _poll(phase="implement", entries=initial),
+        _poll(phase="implement", entries=initial, switch_on="components",
+              replacement=_poll(phase="implement", entries=latest)),
+        _poll("completed", "complete", entries=latest), stuck=60,
+        recovery=() if progress else ("2 kill 4242", "2 daemon", "2 resume"),
+    )
+    assert (tmp_path / "switched-2").exists()
+    assert ("SILENT HANG" in output[1]) == (not progress)
+    assert "".join(output).count("petal: 1/1 passed") == int(progress)
+
+
+@pytest.mark.parametrize("reread", [
+    _poll(phase="implement", details=["trim"], log_code=1),
+    _poll(phase="implement"),
+    _poll(phase="implement", details=["trim"], switch_on="after_log",
+          replacement=_poll(phase="implement", status_code=2)),
+    _poll(phase="implement", details=["trim"], switch_on="after_log",
+          replacement=_poll(phase="implement", details=["trim"], daemon="running (PID 4243)")),
+    _poll(phase="implement", details=["trim"], switch_on="after_log",
+          replacement=_poll("paused", "implement", details=["trim"], reason="Review required")),
+    _poll(phase="implement", details=["trim"], switch_on="after_log",
+          replacement=_poll(phase="implement", details=["trim"], health="CRITICAL")),
+], ids=["log-error", "empty", "status-error", "new-pid", "paused", "health-gate"])
+def test_hang_requires_a_verified_unchanged_audit_and_daemon(tmp_path, reread):
+    output = _monitor(
+        tmp_path, "Birch", _poll(phase="implement", details=["trim"]),
+        _poll(phase="implement", details=["trim"], switch_on="components", replacement=reread),
+        _poll("completed", "complete"), stuck=60,
+    )
+    assert "SILENT HANG" not in output[1]
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_hang_reread_updates_only_verified_failure_history(tmp_path, verified):
+    entry = {"timestamp": "2025-01-01T12:00:00.123456", "action": "analysis", "detail": "trim"}
+    after = _poll(phase="integrate", entries=[entry, entry], status_code=0 if verified else 2)
+    reread = _poll(phase="integrate", entries=[entry, entry], switch_on="after_log",
+                   replacement=after)
+    output = _monitor(
+        tmp_path, "Cedar", _poll(phase="integrate", entries=[entry]),
+        _poll(phase="integrate", entries=[entry], switch_on="components", replacement=reread),
+        _poll("failed", "integrate", log_code=1), stuck=60, failed=True,
+    )
+    assert (tmp_path / "switched-2-next").exists()
+    assert output[-1].split("BUILD FAILED")[1].count("trim") == (2 if verified else 1)
+
+
+@pytest.mark.parametrize("outcome", ["failed", "completed", "certified"])
+def test_terminal_hang_recheck_survives_immediate_run_replacement(tmp_path, outcome):
+    terminal = _poll(outcome, "implement", details=["trim"], switch_on="after_status",
+                     replacement=_poll(run_id=REPLACEMENT, details=["graft"]))
+    output = _monitor(
+        tmp_path, "Cedar", _poll(phase="implement", details=["trim"]),
+        _poll(phase="implement", details=["trim"], switch_on="components", replacement=terminal),
+        stuck=60, failed=outcome == "failed",
+    )
+    assert (tmp_path / "switched-2-next").exists()
+    assert "graft" not in output[1]
+    if outcome == "failed":
+        assert output[1].split("BUILD FAILED")[1].count("trim") == 1
+    else:
+        assert "Petal" not in output[1].split("BUILD COMPLETE")[1]
+
+
+def test_failure_seen_before_kill_reads_the_final_audit(tmp_path):
+    output = _monitor(
+        tmp_path, "Cedar", _poll(phase="implement", details=["trim"]),
+        _poll(phase="implement", details=["trim"], switch_on="components",
+              replacement=_poll("failed", "implement", details=["trim", "wilt\nbrown leaf"])),
+        stuck=60, failed=True,
+    )
+    report = output[1].split("BUILD FAILED")[1]
+    assert re.findall(r"trim|wilt|brown leaf", report) == ["trim", "wilt", "brown leaf"]
+
+
+@pytest.mark.parametrize("timeout", [
+    " 60 ", "\t+0060\t", "\n60\n", "0100", "0x3c", "0X3C", "10#60", "2#111100",
+])
+def test_integer_timeouts_preserve_hang_recovery(tmp_path, timeout):
+    active = _poll(details=["waiting"])
+    _monitor(
+        tmp_path, "Birch", active, active, _poll("completed", "complete"),
+        stuck=timeout, recovery=("2 kill 4242", "2 daemon", "2 resume"),
+    )
+
+
+def test_zero_padded_decimal_timeout_with_non_octal_digits(tmp_path):
+    active = _poll(details=["waiting"])
+    _monitor(
+        tmp_path, "Birch", active, active, _poll("completed", "complete"),
+        stuck="00068", recovery=("2 kill 4242", "2 daemon", "2 resume"),
+    )
+
+
+@pytest.mark.parametrize("timeout", ["   ", "-1", "6 0", "60s", "2#2"])
+def test_invalid_timeout_warns_without_killing_the_daemon(tmp_path, timeout):
+    active = _poll(details=["waiting"])
+    output = _monitor(tmp_path, "Birch", active, active, _poll("completed", "complete"), stuck=timeout)
+    assert "invalid STUCK_TIMEOUT" in output[0]
+
+
+@pytest.mark.parametrize("timeout", ["", "18446744073709551616", "16#10000000000000000"])
+def test_default_and_large_timeouts_do_not_trigger_an_early_kill(tmp_path, timeout):
+    active = _poll(details=["waiting"])
+    _monitor(tmp_path, "Birch", active, active, _poll("completed", "complete"), stuck=timeout)
+
+
+def test_zero_timeout_still_recovers_a_confirmed_hang(tmp_path):
+    _monitor(
+        tmp_path, "Birch", _poll(details=["waiting"]), _poll("completed", "complete"),
+        stuck=0, recovery=("1 kill 4242", "1 daemon", "1 resume"),
     )
 
 
