@@ -14,8 +14,9 @@ Example for tree with components A(root), B(leaf), C(leaf), D(depends on B):
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from threading import RLock
 
 from pact.schemas import DecompositionTree
 
@@ -41,6 +42,17 @@ PHASE_ORDER = [
 ]
 
 
+def _freeze(value: object) -> object:
+    """Keep YAML keys and scalars intact while freezing nested containers."""
+    if isinstance(value, dict):
+        return (dict, frozenset((_freeze(k), _freeze(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return (type(value), tuple(_freeze(item) for item in value))
+    if isinstance(value, (set, frozenset)):
+        return (set, frozenset(_freeze(item) for item in value))
+    return value
+
+
 @dataclass
 class ComponentState:
     """Tracks a single component's phase progress."""
@@ -49,6 +61,7 @@ class ComponentState:
     is_leaf: bool = True
     dependencies: list[str] = field(default_factory=list)
     children: list[str] = field(default_factory=list)
+    contract_snapshot: object = field(default=None, repr=False)
 
 
 class WavefrontScheduler:
@@ -62,6 +75,7 @@ class WavefrontScheduler:
         tree: DecompositionTree,
         max_concurrent: int = 4,
     ):
+        self._advance_lock = RLock()
         self.tree = tree
         self.max_concurrent = max_concurrent
         self.states: dict[str, ComponentState] = {}
@@ -91,9 +105,8 @@ class WavefrontScheduler:
           - TEST: component's CONTRACT phase is complete
           - IMPLEMENT: component's TEST phase is complete AND
                        all dependencies have completed IMPLEMENT
-          - INTEGRATE: component's IMPLEMENT is complete (for leaves) OR
-                       all children have completed IMPLEMENT (for parents)
-          - COMPLETE: INTEGRATE is done
+          - INTEGRATE: parent has implemented and all children are complete
+          - COMPLETE: automatic after leaf implementation, otherwise after integration
 
         Postconditions:
           - No two entries have a blocking dependency relationship
@@ -134,17 +147,42 @@ class WavefrontScheduler:
           - Updates component state
           - May unblock downstream components
         """
-        state = self.states.get(component_id)
-        if not state:
+        with self._advance_lock:
+            self._advance(component_id, completed_phase)
+
+    def _advance(self, component_id: str, completed_phase: str) -> None:
+        if component_id not in self.states:
             return
 
         phase = ComponentPhase(completed_phase)
-        state.current_phase = phase
+        snapshot = None
+        if phase == ComponentPhase.CONTRACT:
+            contract = self.tree.nodes[component_id].contract
+            if contract is not None:
+                snapshot = _freeze(contract.model_dump())
 
-        # If implementation is complete for a leaf, jump to COMPLETE
-        # (leaves don't need integration)
-        if phase == ComponentPhase.IMPLEMENT and state.is_leaf and not state.children:
-            state.current_phase = ComponentPhase.COMPLETE
+        # Snapshotting can itself trigger another completion. Compare against
+        # the latest state and keep the comparison and update under one lock.
+        state = self.states[component_id]
+        if state.is_leaf and not state.children:
+            if phase == ComponentPhase.INTEGRATE:
+                return
+            if phase == ComponentPhase.IMPLEMENT:
+                phase = ComponentPhase.COMPLETE
+
+        if phase == ComponentPhase.CONTRACT:
+            if snapshot != state.contract_snapshot:
+                # Publish both together so a retry cannot see stale progress
+                # paired with the replacement contract.
+                self.states[component_id] = replace(
+                    state,
+                    current_phase=ComponentPhase.CONTRACT,
+                    contract_snapshot=snapshot,
+                )
+                return
+
+        if PHASE_ORDER.index(phase) > PHASE_ORDER.index(state.current_phase):
+            state.current_phase = phase
 
     def is_complete(self) -> bool:
         """Check if all components have completed."""
