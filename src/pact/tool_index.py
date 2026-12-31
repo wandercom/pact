@@ -411,7 +411,10 @@ def _walk_tree_sitter(node, rel_path: str, symbols: list[TreeSitterSymbol]) -> N
             parent_name = ""
             parent_kind = ""
             p = node.parent
-            if p and p.type in ("block", "declaration_list"):
+            # Unwrap Python decorators, then look past only the immediate body.
+            while p and p.type == "decorated_definition":
+                p = p.parent
+            if p and p.type in ("block", "declaration_list", "class_body"):
                 p = p.parent
             if p and p.type in _CLASS_DEF_TYPES:
                 for child in p.children:

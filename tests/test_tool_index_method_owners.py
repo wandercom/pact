@@ -1,0 +1,154 @@
+"""Check tree-sitter method ownership without installing language grammars."""
+
+from __future__ import annotations
+
+import pytest
+
+from pact.schemas_testgen import ToolIndex, TreeSitterSymbol
+from pact.tool_index import _walk_tree_sitter, render_tool_index_context
+
+
+class _Node:
+    """Minimal tree-sitter node with parent links and zero-based leaf rows."""
+
+    start_point: tuple[int, int]
+    end_point: tuple[int, int]
+
+    def __init__(self, kind: str, *children: _Node, text: bytes = b"", row: int = 0):
+        self.type = kind
+        self.text = text
+        self.children = list(children)
+        self.parent: _Node | None = None
+        self.start_point = children[0].start_point if children else (row, 0)
+        self.end_point = children[-1].end_point if children else (row, len(text))
+        for child in children:
+            child.parent = self
+
+
+def _symbols(root: _Node, path: str) -> list[TreeSitterSymbol]:
+    symbols: list[TreeSitterSymbol] = []
+    _walk_tree_sitter(root, path, symbols)
+    return symbols
+
+
+def _python_class(
+    owner: bytes, decorator: bytes, name: bytes, *body: _Node, row: int = 0,
+) -> _Node:
+    method = _Node(
+        "function_definition",
+        _Node("identifier", text=name, row=row + 2),
+        _Node("block", *body, row=row + 3),
+    )
+    decorated = _Node(
+        "decorated_definition",
+        _Node("decorator", text=decorator, row=row + 1),
+        method,
+    )
+    return _Node(
+        "class_definition",
+        _Node("identifier", text=owner, row=row),
+        _Node("block", decorated),
+    )
+
+
+def _script_class(owner: bytes, name: bytes, identifier: str, row: int = 0) -> _Node:
+    method = _Node(
+        "method_definition",
+        _Node("property_identifier", text=name, row=row + 1),
+    )
+    return _Node(
+        "class_declaration",
+        _Node(identifier, text=owner, row=row),
+        _Node("class_body", _Node("{", row=row), method, _Node("}", row=row + 2)),
+    )
+
+
+def test_python_classmethod_keeps_owner_and_definition_span():
+    root = _python_class(b"Tray", b"@classmethod", b"build")
+
+    build, = [s for s in _symbols(root, "tray.py") if s.name == "build"]
+
+    assert build.kind == "function_definition"
+    assert (build.parent, build.parent_kind) == ("Tray", "class")
+    assert (build.start_line, build.end_line) == (3, 4)
+
+
+def test_python_property_renders_with_its_owner():
+    root = _python_class(b"Meter", b"@property", b"reading")
+    index = ToolIndex(tree_sitter_symbols=_symbols(root, "meter.py"))
+
+    text = render_tool_index_context(index, file_path="meter.py")
+
+    assert "- reading (in Meter) [meter.py:L3-4]" in text.splitlines()
+    reading, = [s for s in index.tree_sitter_symbols if s.name == "reading"]
+    assert (reading.parent, reading.parent_kind) == ("Meter", "class")
+
+
+def test_decorated_method_belongs_to_the_innermost_class():
+    inner = _python_class(b"Dial", b"@classmethod", b"reset", row=1)
+    root = _Node(
+        "class_definition",
+        _Node("identifier", text=b"Panel"),
+        _Node("block", inner),
+    )
+
+    reset, = [s for s in _symbols(root, "panel.py") if s.name == "reset"]
+
+    assert (reset.parent, reset.parent_kind) == ("Dial", "class")
+
+
+def test_javascript_method_in_class_body_has_class_owner():
+    root = _script_class(b"Lantern", b"dim", "identifier")
+
+    dim, = [s for s in _symbols(root, "lantern.js") if s.name == "dim"]
+
+    assert (dim.parent, dim.parent_kind) == ("Lantern", "class")
+    assert (dim.start_line, dim.end_line) == (2, 2)
+
+
+def test_typescript_same_named_methods_keep_distinct_owners():
+    root = _Node(
+        "program",
+        _script_class(b"Cabinet", b"open", "type_identifier"),
+        _script_class(b"Locker", b"open", "type_identifier", row=4),
+    )
+
+    symbols = _symbols(root, "storage.ts")
+
+    assert sorted(
+        (s.start_line, s.parent, s.parent_kind) for s in symbols if s.name == "open"
+    ) == [(2, "Cabinet", "class"), (6, "Locker", "class")]
+    text = render_tool_index_context(ToolIndex(tree_sitter_symbols=symbols))
+    assert "- open (in Cabinet) [storage.ts:L2]" in text.splitlines()
+    assert "- open (in Locker) [storage.ts:L6]" in text.splitlines()
+
+
+def test_local_helper_stays_out_of_the_class_method_list():
+    helper = _Node("function_definition", _Node("identifier", text=b"fold", row=3))
+    root = _python_class(b"Parcel", b"@staticmethod", b"pack", helper)
+
+    symbols = _symbols(root, "parcel.py")
+
+    assert [(s.name, s.parent) for s in symbols if s.parent_kind == "class"] == [
+        ("pack", "Parcel"),
+    ]
+    fold, = [s for s in symbols if s.name == "fold"]
+    assert fold.kind == "function_definition"
+    assert fold.parent != "Parcel"
+
+
+@pytest.mark.parametrize(
+    "scope, parent_kind",
+    [("impl_item", "impl"), ("trait_item", "class")],
+)
+def test_rust_method_keeps_declaration_list_scope(scope, parent_kind):
+    method = _Node("function_item", _Node("identifier", text=b"turn", row=1))
+    root = _Node(
+        scope,
+        _Node("type_identifier", text=b"Dial"),
+        _Node("declaration_list", method),
+    )
+
+    turn, = [s for s in _symbols(root, "dial.rs") if s.name == "turn"]
+
+    assert (turn.parent, turn.parent_kind) == ("Dial", parent_kind)
