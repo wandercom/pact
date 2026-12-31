@@ -1,5 +1,6 @@
 """Contract readiness for explicitly registered wavefront dependencies."""
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import pytest
 
@@ -167,6 +168,74 @@ def test_shared_dependency_edit_during_ready_query(monkeypatch):
     ready = _ready_during_update(monkeypatch, ws, "label", deps.clear)
     assert ready in (before, after)
     assert ws.compute_ready_set() == after
+
+
+def _paint_and_mix():
+    ws = _scheduler("paint", "mix", max_concurrent=1)
+    root = _make_contract("root", dependencies=["paint", "mix"])
+    paint = _make_contract("paint", dependencies=["mix"])
+    mix = _make_contract("mix")
+    for contract in (root, paint, mix):
+        ws.tree.nodes[contract.component_id].contract = contract
+        ws.set_dependencies(contract.component_id, contract.dependencies)
+    return ws, paint, mix
+
+
+def test_dependency_reversal_between_ready_queries():
+    ws, paint, mix = _paint_and_mix()
+    assert ws.compute_ready_set() == [("mix", "contract")]
+    paint.dependencies.clear()
+    assert ws.compute_ready_set() == [("mix", "contract")]
+    mix.dependencies.append("paint")
+    assert ws.compute_ready_set() == [("paint", "contract")]
+
+
+@pytest.mark.parametrize("during", ["list_copy", "state_copy"])
+@pytest.mark.parametrize("reregister", [None, "paint", "mix"])
+def test_dependency_reversal_during_ready_query(monkeypatch, during, reregister):
+    ws, paint, mix = _paint_and_mix()
+
+    def reverse_dependency():
+        paint.dependencies.clear()
+        mix.dependencies.append("paint")
+
+    def update():
+        # Registration can reenter the scheduler. Ordinary in-place edits can
+        # also come from another thread without taking the scheduler's lock.
+        if reregister == "paint":
+            paint.dependencies = []
+            ws.set_dependencies("paint", paint.dependencies)
+            mix.dependencies.append("paint")
+        elif reregister == "mix":
+            paint.dependencies.clear()
+            mix.dependencies = ["paint"]
+            ws.set_dependencies("mix", mix.dependencies)
+        else:
+            worker.submit(reverse_dependency).result(timeout=5)
+
+    def copy_dependencies(deps):
+        snapshot = list(deps)
+        if deps is paint.dependencies and snapshot:
+            update()
+        return snapshot
+
+    def update_after_paint(state, **changes):
+        snapshot = replace(state, **changes)
+        if state.component_id == "paint" and paint.dependencies:
+            update()
+        return snapshot
+
+    with ThreadPoolExecutor(max_workers=1) as worker, monkeypatch.context() as patch:
+        if during == "list_copy":
+            patch.setattr("pact.wavefront.list", copy_dependencies, raising=False)
+        else:
+            patch.setattr("pact.wavefront.replace", update_after_paint)
+        ready = ws.compute_ready_set()
+
+    # All three graphs have a ready leaf. Only a mix of the two lists blocks both.
+    assert ready in ([("mix", "contract")], [("paint", "contract")])
+    assert not ws.is_complete()
+    assert ws.compute_ready_set() == [("paint", "contract")]
 
 
 @pytest.mark.parametrize("deps", [["mix", "mix"], ("mix", "mix")])

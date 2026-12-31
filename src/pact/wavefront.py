@@ -98,6 +98,35 @@ class WavefrontScheduler:
             if component_id in self.states:
                 self.states[component_id].dependencies = deps
 
+    def _ready_snapshot(self) -> tuple[dict[str, ComponentState], int]:
+        """Capture phases and dependencies together before selecting work."""
+        while True:
+            with self._advance_lock:
+                # Bind each component to its list once. A reentrant registration
+                # can replace the list while we copy the component states.
+                registered = {cid: s.dependencies for cid, s in self.states.items()}
+                sources = {id(deps): deps for deps in registered.values()}
+
+                # In-place edits bypass the lock. Read each distinct list once
+                # per pass and retry if the two batches disagree.
+                copies = list(map(list, sources.values()))
+                max_concurrent = self.max_concurrent
+                if copies != list(map(list, sources.values())):
+                    continue
+                # Both reads could agree on a list that was just replaced.
+                if any(
+                    registered[cid] is not state.dependencies
+                    for cid, state in self.states.items()
+                ):
+                    continue
+
+                dependencies = dict(zip(sources, copies, strict=True))
+                states = {
+                    cid: replace(state, dependencies=dependencies[id(registered[cid])])
+                    for cid, state in self.states.items()
+                }
+                return states, max_concurrent
+
     def compute_ready_set(self) -> list[tuple[str, str]]:
         """Return list of (component_id, phase) pairs ready to execute.
 
@@ -115,18 +144,7 @@ class WavefrontScheduler:
           - Max concurrency respects max_concurrent_agents
           - Result is sorted by dependency depth (leaves first)
         """
-        # Use one view for phase selection and dependency checks. advance() can
-        # update a state in place or replace it while the ready set is computed.
-        with self._advance_lock:
-            states: dict[str, ComponentState] = {}
-            # Several components can register the same mutable dependency list.
-            dependency_lists: dict[int, list[str]] = {}
-            for cid, state in self.states.items():
-                deps_id = id(state.dependencies)
-                if deps_id not in dependency_lists:
-                    dependency_lists[deps_id] = list(state.dependencies)
-                states[cid] = replace(state, dependencies=dependency_lists[deps_id])
-            max_concurrent = self.max_concurrent
+        states, max_concurrent = self._ready_snapshot()
 
         ready: list[tuple[str, str]] = []
         for cid, state in states.items():
