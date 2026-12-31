@@ -20,7 +20,8 @@ import os
 import re
 from typing import TypeVar
 
-from pydantic import BaseModel, ValidationError
+from pydantic import AliasPath, BaseModel, ValidationError
+from pydantic_core import PydanticUndefined
 
 from pact.budget import BudgetExceeded, BudgetTracker
 
@@ -135,7 +136,7 @@ class AnthropicBackend:
                 )
             missed_tool_call = False
 
-            raw_input = self._coerce_fields(raw_input)
+            raw_input = self._coerce_fields(raw_input, schema)
 
             try:
                 parsed = schema.model_validate(raw_input)
@@ -197,49 +198,182 @@ class AnthropicBackend:
         return "\n".join(lines)
 
     @classmethod
-    def _coerce_fields(cls, data):
-        """Recursively parse string fields that look like JSON.
+    def _coerce_fields(cls, data, schema: type[BaseModel]):
+        """Decode containers according to the requested model, before validation.
 
-        LLMs sometimes return structured fields (lists, dicts) as JSON
-        strings instead of native objects.  This walks the entire tree
-        so nested structures are also fixed.
+        Read Pydantic's validation schema because the JSON sent to the tool
+        can omit accepted aliases and union members. Never mutate the schema
+        or run a caller's validators to guess which branch to use.
         """
-        if isinstance(data, dict):
-            return {k: cls._coerce_fields(v) for k, v in data.items()}
-        if isinstance(data, list):
-            return [cls._coerce_fields(item) for item in data]
-        if isinstance(data, str):
-            stripped = data.strip()
-            if stripped and stripped[0] in ("[", "{"):
-                try:
-                    parsed = json.loads(stripped)
-                    return cls._coerce_fields(parsed)
-                except (json.JSONDecodeError, ValueError):
-                    pass
-                # Common LLM JSON malformations: trailing commas, control chars
-                repaired = cls._repair_json(stripped)
-                if repaired is not None:
-                    return cls._coerce_fields(repaired)
-        return data
+        definitions = {}
+
+        def alternatives(node, value):
+            kind = node["type"]
+            if kind == "definitions":
+                definitions.update((d["ref"], d) for d in node["definitions"])
+                yield from alternatives(node["schema"], value)
+            elif kind == "definition-ref":
+                yield from alternatives(definitions[node["schema_ref"]], value)
+            elif kind in ("union", "tagged-union"):
+                choices = node["choices"]
+                if kind == "tagged-union":
+                    tag = node["discriminator"]
+                    key = None
+                    if isinstance(value, dict) and isinstance(tag, str):
+                        key = value.get(tag)
+                    if isinstance(key, (str, int)) and key in choices:
+                        choices = [choices[key]]
+                    else:
+                        choices = choices.values()
+                for child in choices:
+                    # A union choice can carry a label for validation errors.
+                    yield from alternatives(child[0] if isinstance(child, tuple) else child, value)
+            elif kind == "model" and not node.get("root_model"):
+                for fields in alternatives(node["schema"], value):
+                    yield {**fields, "config": node.get("config", {})}
+            elif kind == "json-or-python":
+                yield from alternatives(node["json_schema"], value)
+            elif kind == "lax-or-strict":
+                yield from alternatives(node["lax_schema"], value)
+            elif "json_schema_input_schema" in node:
+                yield from alternatives(node["json_schema_input_schema"], value)
+            elif "schema" in node and kind != "json":
+                # Models, defaults, nullable fields and validator wrappers.
+                yield from alternatives(node["schema"], value)
+            else:
+                yield node
+
+        def item_schema(node, index):
+            items = node.get("items_schema")
+            if isinstance(items, list):  # Positional or variadic tuple.
+                index = node.get("variadic_item_index", index)
+                return items[index] if index < len(items) else None
+            return items
+
+        def input_path(name, field, value, config):
+            alias = field.get("validation_alias")
+            if not config.get("validate_by_alias", True):
+                return (name,)
+            if isinstance(alias, str) and alias in value:
+                return (alias,)
+            if isinstance(alias, list) and alias:
+                paths = alias if isinstance(alias[0], list) else [alias]
+                for path in paths:
+                    if AliasPath(*path).search_dict_for_path(value) is not PydanticUndefined:
+                        return tuple(path)
+            by_name = config.get("validate_by_name", config.get("populate_by_name", False))
+            if alias is not None and not by_name:
+                return ()
+            return (name,)
+
+        def walk(value, nodes, remaining=()):
+            # Only copy the ancestors selected by a nested validation alias.
+            if remaining:
+                if not isinstance(value, (dict, list)):
+                    return value
+                result = value.copy()
+                key = remaining[0]
+                result[key] = walk(value[key], nodes, remaining[1:])
+                return result
+
+            if not nodes or None in nodes or not isinstance(value, (str, list, dict)):
+                return value
+            options = [opt for node in nodes for opt in alternatives(node, value)]
+            if any(n["type"] == "any" for n in options):
+                return value
+
+            arrays = [n for n in options if n["type"] in ("list", "tuple", "set", "frozenset")]
+            objects = [n for n in options if n["type"] in ("model-fields", "typed-dict", "dict")]
+            if isinstance(value, str):
+                if not (arrays or objects) or any(
+                    n["type"] in ("str", "bytes", "json", "enum") or value in n.get("expected", ())
+                    for n in options
+                ):
+                    return value
+                text = value.strip()
+                # Let Pydantic reject an object supplied for a list before
+                # a string fallback can turn it into an empty list.
+                if text.startswith(("[", "{")):
+                    parsed = cls._repair_json(text)
+                    if parsed is not None:
+                        return walk(parsed, nodes)
+            elif isinstance(value, list) and arrays:
+                return [
+                    walk(item, [item_schema(node, i) for node in arrays])
+                    for i, item in enumerate(value)
+                ]
+            elif isinstance(value, dict) and objects:
+                fields = {}
+                for node in objects:
+                    if node["type"] == "dict":
+                        for key in value:
+                            fields.setdefault((key,), []).append(node.get("values_schema"))
+                    else:
+                        for name, field in node["fields"].items():
+                            path = input_path(name, field, value, node.get("config", {}))
+                            if path and path[0] in value:
+                                fields.setdefault(path, []).append(field)
+
+                result = value.copy()
+                for path, children in fields.items():
+                    key = path[0]
+                    result[key] = walk(result[key], children, path[1:])
+                return result
+            return value
+
+        return walk(data, [schema.__pydantic_core_schema__])
 
     @staticmethod
     def _repair_json(s: str):
-        """Attempt common repairs on malformed JSON from LLMs."""
-        # Remove trailing commas before ] or }
-        fixed = re.sub(r",\s*([}\]])", r"\1", s)
-        # Replace unescaped control characters (tabs, newlines inside strings)
-        # by walking through and escaping bare control chars
+        """Parse a container, tolerating trailing commas and mixed delimiters."""
         try:
-            parsed = json.loads(fixed)
-            return parsed
-        except (json.JSONDecodeError, ValueError):
+            return json.loads(s)
+        except RecursionError:
+            return None
+        except ValueError:
             pass
-        # Try replacing single quotes with double quotes (only outer-level)
-        try:
-            parsed = json.loads(fixed.replace("'", '"'))
-            return parsed
-        except (json.JSONDecodeError, ValueError):
-            pass
+
+        # Match strings as units so commas in values like "a,]" stay put.
+        double = r'"(?:\\.|[^"\\])*"'
+        single = r"'(?:\\.|[^'\\])*'"
+        mixed = r"""["'](?:\\.|[^"'\\])*["']"""
+        comma = r",\s*(?=[}\]])"
+        boundary = r"(?=\s*[:,}\]])"
+
+        def escape(match):
+            # A word-internal apostrophe is literal. In a stringified
+            # child, \' can stand for \" around a key. Keep its escape.
+            if match[0] == r"\'":
+                start, end = match.span()
+                text = match.string
+                if text[start - 1:start].isalnum() and text[end:end + 1].isalnum():
+                    return "'"
+                return r'\"'
+            return r'\"' if match[0] == '"' else match[0]
+
+        def normalize(match):
+            token = match[0]
+            if token.startswith(","):
+                return ""
+            if strings == double or token.startswith("\\"):
+                return token
+            return '"' + re.sub(r'\\.|"', escape, token[1:-1]) + '"'
+
+        # With mismatched delimiters, a value like "O'Reed' ends before
+        # the next key. Don't consume that key looking for a closing ".
+        next_key = rf"(?=\s*,\s*{mixed}\s*:)"
+        before_key = r'"(?:\\.|[^"\\])*?' + "'" + next_key
+        quoted = f"{mixed}|{before_key}|{double}|{single}"
+        # Try commas alone, then mixed delimiters. Finally protect whole
+        # double-quoted values with delimiter-like text such as ['].
+        whole_value = double + r"(?=\s*[,}\]])"
+        for strings in (double, quoted, f"{whole_value}|{quoted}"):
+            fixed = re.sub(f"(?:{strings}){boundary}|{comma}" + r"|\\.", normalize, s)
+            if fixed != s:
+                try:
+                    return json.loads(fixed)
+                except (ValueError, RecursionError):
+                    pass
         return None
 
     async def _call_llm(
@@ -555,7 +689,7 @@ class AnthropicBackend:
                 )
             missed_tool_call = False
 
-            raw_input = self._coerce_fields(raw_input)
+            raw_input = self._coerce_fields(raw_input, schema)
 
             try:
                 parsed = schema.model_validate(raw_input)
