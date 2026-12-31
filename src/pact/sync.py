@@ -97,17 +97,20 @@ def _verified_hard_links(audit_tests: Path) -> set[tuple[int, int]]:
     }
 
 
-def _copy_test(source: Path, target: Path) -> None:
+def _copy_test(source: Path, target: Path, *, read_only: bool) -> None:
     # Stage each copy separately so a retry or concurrent sync never writes
     # through a destination link or exposes a partially copied file.
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
         pending = Path(temp.name)
-    try:
-        shutil.copy2(source, pending, follow_symlinks=False)
-        pending.replace(target)
-    finally:
-        pending.unlink(missing_ok=True)
+        try:
+            shutil.copy2(source, pending, follow_symlinks=False)
+            if read_only:
+                fd = temp.fileno()
+                os.fchmod(fd, stat.S_IMODE(os.fstat(fd).st_mode) & ~0o222)
+            pending.replace(target)
+        finally:
+            pending.unlink(missing_ok=True)
 
 
 def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
@@ -126,6 +129,7 @@ def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
     if synced_tests is None or audit_tests.is_symlink() or not audit_tests.is_dir():
         return {}
 
+    read_only = project.load_config().audit_mode == "code"
     results: dict[str, str] = {}
     verified_links: set[tuple[int, int]] | None = None
     blocked = synced_tests.is_symlink() or (
@@ -152,7 +156,7 @@ def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
                     verified_links = _verified_hard_links(audit_tests)
                 if (info.st_dev, info.st_ino) not in verified_links:
                     continue
-            _copy_test(cid_dir / name, dest / name)
+            _copy_test(cid_dir / name, dest / name, read_only=read_only)
             results[cid] = "synced"
 
     count = sum(status == "synced" for status in results.values())
