@@ -30,18 +30,30 @@ Diagnosis categories: implementation_bug, contract_bug, glue_bug, design_bug.
 Be precise — identify the specific component and function where divergence occurs."""
 
 
+def _format_nested_value(value: str, indent: str) -> str:
+    """Quote each line so field labels and call markers in a value stay literal."""
+    return f"\n{indent}  | ".join(repr(line) for line in value.split("\n"))
+
+
 def _format_traces(io_traces: list[IOTrace]) -> str:
     """Show each call followed by its descendants in recorded order."""
+    nested = any(t.sub_traces for t in io_traces)
     lines = []
     ancestors: list[IOTrace] = []
     pending = [(t, 0) for t in reversed(io_traces)]
     while pending:
         t, depth = pending.pop()
         indent = "  " * (depth + 1)
+        if nested:
+            output = _format_nested_value(t.output, indent)
+            error = f" error={_format_nested_value(t.error, indent)}" if t.error else ""
+        else:
+            # Preserve the original flat prompt byte for byte.
+            output = t.output
+            error = f" ERROR: {t.error}" if t.error else ""
         lines.append(
             f"{indent}- {t.component_id}.{t.function}: "
-            f"inputs={t.inputs} -> output={t.output}"
-            + (f" ERROR: {t.error}" if t.error else "")
+            f"inputs={t.inputs} -> output={output}{error}"
         )
         if t.sub_traces:
             # Track only this path so sibling calls can reuse a record.

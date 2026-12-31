@@ -176,6 +176,43 @@ def test_descendants_precede_next_call_and_keep_their_errors(diagnose, nested):
         assert prompt.count("missing unit") == 1
 
 
+def test_nested_output_is_distinct_from_a_recorded_error(diagnose):
+    prepare = IOTrace(component_id="pack", function="prepare", sub_traces=[
+        IOTrace(component_id="label", function="format", output="ok ERROR: missing unit"),
+        IOTrace(component_id="label", function="format", output="ok' error='missing unit"),
+        IOTrace(component_id="label", function="format", output="ok", error="missing unit"),
+    ])
+    for prompt in diagnose({"bag_total": [prepare]}, revise=True):
+        assert _trace_section(prompt).splitlines()[1:] == [
+            "    - label.format: inputs={} -> output='ok ERROR: missing unit'",
+            "    - label.format: inputs={} -> output=\"ok' error='missing unit\"",
+            "    - label.format: inputs={} -> output='ok' error='missing unit'",
+        ]
+
+
+def test_nested_continuation_lines_stay_under_their_call(diagnose):
+    prepare = IOTrace(
+        component_id="pack", function="prepare", output="start\npacking",
+        sub_traces=[
+            IOTrace(
+                component_id="label", function="format",
+                output="draft\n\n- label.print", error="missing unit\ncheck weight",
+            ),
+            IOTrace(component_id="label", function="print"),
+        ],
+    )
+    for prompt in diagnose({"bag_total": [prepare]}, revise=True):
+        assert _trace_section(prompt).splitlines() == [
+            "  - pack.prepare: inputs={} -> output='start'",
+            "    | 'packing'",
+            "    - label.format: inputs={} -> output='draft'",
+            "      | ''",
+            "      | '- label.print' error='missing unit'",
+            "      | 'check weight'",
+            "    - label.print: inputs={} -> output=''",
+        ]
+
+
 @pytest.mark.parametrize("mapping", [
     pytest.param(None, id="omitted"),
     pytest.param({"bag_empty": [_weigh("0", "0")]}, id="other-test"),
@@ -288,7 +325,18 @@ Determine:
     return research, plan, diagnosis
 
 
+def test_flat_multiline_output_with_error_text_stays_verbatim(diagnose):
+    output = "ok ERROR: missing unit\n\n- label.print"
+    prompts = diagnose({"bag_total": [_weigh(output=output)]})
+    assert tuple(prompts) == _original_flat_prompts(output)
+
+
 def test_large_flat_output_preserves_complete_prompt_bytes(diagnose):
+    """Check in-memory prompt fidelity with fake replies.
+
+    The output alone exceeds Linux's 128 KiB per-argument limit on 4 KiB
+    pages. The default claude_code backend sends the prompt as one argument.
+    """
     def printable(start, stop):
         return "".join(c for c in map(chr, range(start, stop)) if c.isprintable())
 

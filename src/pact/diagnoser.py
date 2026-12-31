@@ -45,6 +45,11 @@ async def diagnose_failure(
     For parent components: glue_bug, contract_bug, or design_bug.
     traces_by_test_id supplies observed calls keyed by exact failing test ID.
 
+    The default claude_code backend passes the full prompt as one argument.
+    On Linux with 4 KiB pages, the 128 KiB limit includes the terminating NUL.
+    Larger prompts can fail with E2BIG before research starts. Use a backend
+    without this argument limit before forwarding large traces.
+
     Returns:
         TraceDiagnosis if diagnosis was performed, None if no failures.
     """
