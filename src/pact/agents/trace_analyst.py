@@ -7,6 +7,7 @@ point when parent-level tests fail.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable, Iterator
 
 from pact.agents.base import AgentBase
 from pact.agents.research import plan_and_evaluate, research_phase
@@ -30,19 +31,37 @@ Diagnosis categories: implementation_bug, contract_bug, glue_bug, design_bug.
 Be precise — identify the specific component and function where divergence occurs."""
 
 
-def _format_traces(io_traces: list[IOTrace]) -> str:
+def _format_traces(io_traces: Iterable[IOTrace]) -> str:
     """Show calls in recorded order, with descendants beneath each caller."""
     lines = []
-    pending = [(trace, 1) for trace in reversed(io_traces)]
-    while pending:
-        trace, depth = pending.pop()
+    # Track identity only along the current path. A shared call can occur
+    # again under a sibling or as a later top-level observation.
+    ancestors: dict[int, int] = {}
+    stack: list[tuple[IOTrace | None, Iterator[IOTrace]]] = [(None, iter(io_traces))]
+    while stack:
+        parent, siblings = stack[-1]
+        try:
+            trace = next(siblings)
+        except StopIteration:
+            stack.pop()
+            if parent is not None:
+                del ancestors[id(parent)]
+            continue
+
+        depth = len(stack)
         indent = "  " * depth
+        ancestor_depth = ancestors.get(id(trace))
+        if ancestor_depth is not None:
+            lines.append(f"{indent}[cycle to call at depth {ancestor_depth}]")
+            continue
+
         lines.append(
             f"{indent}- {trace.component_id}.{trace.function}: "
             f"inputs={trace.inputs} -> output={trace.output}"
             + (f" ERROR: {trace.error}" if trace.error else "")
         )
-        pending.extend((child, depth + 1) for child in reversed(trace.sub_traces))
+        ancestors[id(trace)] = depth
+        stack.append((trace, iter(trace.sub_traces)))
     return "\n".join(lines) or "  No observed trace is available."
 
 
@@ -51,7 +70,7 @@ async def analyze_trace(
     parent_contract: ComponentContract,
     child_contracts: dict[str, ComponentContract],
     failing_test: TestFailure,
-    io_traces: list[IOTrace],
+    io_traces: Iterable[IOTrace],
     sops: str = "",
     max_plan_revisions: int = 2,
 ) -> tuple[TraceDiagnosis, ResearchReport, PlanEvaluation]:

@@ -230,6 +230,107 @@ def test_descendants_follow_their_caller_with_only_the_recorded_error(diagnose):
         assert prompt.count("missing unit") == 1
 
 
+def test_shared_trace_repeats_with_its_children_after_each_return(diagnose):
+    shared = _weigh("12")
+    shared.sub_traces.append(_weigh("17"))
+    calls = [
+        IOTrace(component_id="pack", function="prepare", sub_traces=[shared, shared]),
+        shared,
+    ]
+    for prompt in diagnose(calls, traces_by_test_id={"bag_total": calls}, revise=True):
+        assert _traces(prompt).splitlines() == [
+            "  - pack.prepare: inputs={} -> output=",
+            "    - scale.weigh: inputs={'count': '3'} -> output=12",
+            "      - scale.weigh: inputs={'count': '3'} -> output=17",
+            "    - scale.weigh: inputs={'count': '3'} -> output=12",
+            "      - scale.weigh: inputs={'count': '3'} -> output=17",
+            "  - scale.weigh: inputs={'count': '3'} -> output=12",
+            "    - scale.weigh: inputs={'count': '3'} -> output=17",
+        ]
+
+
+@pytest.fixture
+def glue_bug_agent(recording_agent):
+    agent, assess = recording_agent
+    diagnosis = TraceDiagnosis(
+        failing_test="bag_total", root_cause="glue_bug", component_id="bag",
+        explanation="Wrong count",
+    )
+    assess.side_effect = [
+        (ResearchReport(task_summary="Bag total"), 100, 20),
+        (PlanEvaluation(plan_summary="Inspect calls"), 100, 20),
+        (diagnosis, 100, 20),
+    ]
+    return agent, assess, diagnosis
+
+
+def test_direct_analyst_keeps_flat_iterator_order(glue_bug_agent):
+    agent, assess, diagnosis = glue_bug_agent
+    result, _, _ = asyncio.run(analyze_trace(
+        agent, _make_contract("bag"), {}, _failures("bag_total").failure_details[0],
+        iter([_weigh("12"), _weigh("17")]),
+    ))
+    assert result == diagnosis
+    assert assess.await_count == 3
+    _assert_weights([call.args[1] for call in assess.await_args_list], ("3", "12"), ("3", "17"))
+
+
+def _diagnose_cycle(bag, glue_bug_agent, calls):
+    # Bound a regression without a timeout or letting the prompt grow indefinitely.
+    reads = 0
+
+    def guarded_read(trace, name):
+        nonlocal reads
+        if name == "sub_traces":
+            reads += 1
+            assert reads <= 8, "repeated descent into the same trace cycle"
+        return object.__getattribute__(trace, name)
+
+    agent, assess, diagnosis = glue_bug_agent
+    with patch.object(IOTrace, "__getattribute__", guarded_read):
+        result = asyncio.run(diagnose_failure(
+            agent, bag, "bag", _failures("bag_total"), traces_by_test_id={"bag_total": calls},
+        ))
+    assert result == diagnosis
+    record, = bag.load_design_doc().failure_history
+    assert (record.component_id, record.failure_type) == ("bag", "glue_bug")
+    assert assess.await_count == 3
+    return [_traces(call.args[1]).splitlines() for call in assess.await_args_list]
+
+
+def test_shallow_copy_cycle_preserves_both_observed_calls(bag, glue_bug_agent):
+    t = IOTrace(component_id="scale", function="weigh", output="12")
+    t.sub_traces.append(t.model_copy(update={"output": "17"}))
+    child, = t.sub_traces
+    assert child.sub_traces is t.sub_traces
+
+    prompts = _diagnose_cycle(bag, glue_bug_agent, [t])
+    assert child.sub_traces is t.sub_traces
+    assert child.sub_traces[0] is child
+    for lines in prompts:
+        assert lines == [
+            "  - scale.weigh: inputs={} -> output=12",
+            "    - scale.weigh: inputs={} -> output=17",
+            "      [cycle to call at depth 2]",
+        ]
+
+
+def test_cycle_to_earlier_caller_keeps_later_siblings_and_roots(bag, glue_bug_agent):
+    caller = _weigh("12")
+    child = _weigh("17")
+    caller.sub_traces.append(child)
+    child.sub_traces.extend([caller, IOTrace(component_id="label", function="print", error="jam")])
+    calls = [caller, IOTrace(component_id="pack", function="close", output="closed")]
+    for lines in _diagnose_cycle(bag, glue_bug_agent, calls):
+        assert lines == [
+            "  - scale.weigh: inputs={'count': '3'} -> output=12",
+            "    - scale.weigh: inputs={'count': '3'} -> output=17",
+            "      [cycle to call at depth 1]",
+            "      - label.print: inputs={} -> output= ERROR: jam",
+            "  - pack.close: inputs={} -> output=closed",
+        ]
+
+
 @pytest.mark.parametrize("mapping", [
     pytest.param(None, id="omitted"),
     pytest.param({}, id="empty-mapping"),
