@@ -8,7 +8,7 @@ import re
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -360,7 +360,8 @@ def test_interrupted_delivery(tmp_path, tracker):
     assert len(tracker.requests) == len(tracker.issues) == 2
 
 
-def test_overlapping_deliveries(tmp_path, tracker, caplog):
+@pytest.mark.parametrize("clock_jump", [False, True])
+def test_overlapping_deliveries(tmp_path, tracker, caplog, monkeypatch, clock_jump):
     project = save(tmp_path, node("r"))
     a, b = bus(project), bus(project)
 
@@ -369,10 +370,17 @@ def test_overlapping_deliveries(tmp_path, tracker, caplog):
         tracker.started = asyncio.Event()
         tracker.committed = asyncio.Event()
         tracker.release = asyncio.Event()
-        tracker.first = asyncio.create_task(deliver(a))
-        started = asyncio.create_task(tracker.started.wait())
-        await asyncio.wait([started, tracker.first], return_when=asyncio.FIRST_COMPLETED)
+        # Only seed A's reservation. B must recover it independently.
+        with patch("pact.human.linear.uuid4", return_value=UUID(SHARED), create=True):
+            tracker.first = asyncio.create_task(deliver(a))
+            started = asyncio.create_task(tracker.started.wait())
+            await asyncio.wait([started, tracker.first], return_when=asyncio.FIRST_COMPLETED)
         assert tracker.started.is_set(), "first delivery never attempted creation"
+        if clock_jump:
+            # Simulate a stalled runner while A waits, without sleeping.
+            loop = asyncio.get_running_loop()
+            now = loop.time
+            monkeypatch.setattr(loop, "time", lambda: now() + 11)
         second = asyncio.create_task(deliver(b))
         committed = asyncio.create_task(tracker.committed.wait())
         try:
@@ -383,12 +391,16 @@ def test_overlapping_deliveries(tmp_path, tracker, caplog):
             tracker.release.set()
         return first_result, await second
 
-    first, second = asyncio.run(asyncio.wait_for(overlap(), timeout=10))
+    first, second = asyncio.run(overlap())
     assert len(tracker.issues) == 1
     key = next(iter(tracker.issues))
+    assert key == SHARED
     assert first == second == {"r": key}
     assert 2 <= len(tracker.requests) <= 3
     assert all(req.get("id") == key for req in tracker.requests)
+    first_create = tracker.history.index(("create", key))
+    second_create = tracker.history.index(("create", key), first_create + 1)
+    assert ("lookup", key) in tracker.history[first_create + 1:second_create]
     last_create = len(tracker.history) - 1 - tracker.history[::-1].index(("create", key))
     assert ("lookup", key) in tracker.history[last_create + 1:]
     assert not reported(caplog, "r")
@@ -447,6 +459,20 @@ def test_identity_scope(tmp_path, tracker, change):
     assert tracker.issues[second["r"]]["team"] == {"id": team}
     assert sync(project, team) == second
     assert len(tracker.issues) == 2
+
+
+def test_task_change_with_identical_tree(tmp_path, tracker):
+    project = save(tmp_path, node("r"))
+    project.task_path.write_text("Parse dates")
+    first = sync(project)
+    assert sync(project) == first
+    project.task_path.write_text("Export reports")
+    second = sync(project)
+    assert first["r"] != second["r"]
+    assert sync(project) == second
+    project.task_path.write_text("Parse dates")
+    assert sync(project) == first
+    assert len(tracker.requests) == len(tracker.issues) == 2
 
 
 def test_progress_preserves_identity(tmp_path, tracker):
