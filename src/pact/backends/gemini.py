@@ -19,16 +19,21 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
 
+def _token_count(usage: object, field: str) -> int:
+    count = getattr(usage, field, None)
+    return count if isinstance(count, int) and count > 0 else 0
+
+
 def _serialize_parsed(parsed: object) -> str:
     """Supply text for token estimation when Gemini only returns a parsed result."""
     if parsed is None:
         return ""
     try:
         if isinstance(parsed, BaseModel):
-            return parsed.model_dump_json()
+            return parsed.model_dump_json(exclude_unset=True)
         return json.dumps(parsed)
     except (TypeError, ValueError):
-        # A valid model can have non-JSON defaults, such as binary data.
+        # A valid model can contain non-JSON values, such as binary data.
         return str(parsed)
 
 
@@ -94,11 +99,13 @@ class GeminiBackend:
             usage = getattr(response, "usage_metadata", None)
             parsed = getattr(response, "parsed", None)
             text = getattr(response, "text", None)
-            in_tok = max(estimated_in, getattr(usage, "prompt_token_count", None) or 0)
+            in_tok = max(estimated_in, _token_count(usage, "prompt_token_count"))
             out_tok = max(
                 estimate_tokens(text or _serialize_parsed(parsed)),
-                getattr(usage, "candidates_token_count", None) or 0,
+                _token_count(usage, "candidates_token_count"),
             )
+            # Gemini reports thinking tokens separately from the visible reply.
+            out_tok += _token_count(usage, "thoughts_token_count")
 
             if not self._budget.record_tokens(in_tok, out_tok):
                 raise BudgetExceeded(f"Budget exceeded after {in_tok}+{out_tok} tokens")

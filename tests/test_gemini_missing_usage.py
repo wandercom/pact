@@ -153,3 +153,46 @@ def test_invalid_name_and_parsed_retry_exceed_budget_before_return(gemini):
 
     assert generate.await_count == 2
     assert budget.is_exceeded()
+
+
+def test_parsed_pitch_fits_budget_for_only_the_supplied_fields(gemini):
+    backend, generate, budget = gemini
+    pitch = ShapingPitch(problem="Sort jars", appetite=Appetite.small)
+    expected = estimate_tokens('{"problem":"Sort jars","appetite":"small"}')
+    budget.output_cost_per_million = 1.0
+    budget.per_project_cap = budget.tokens_to_dollars(250, expected)
+    generate.return_value = _make_mock_response(parsed=pitch, prompt_tokens=250)
+
+    result, in_tok, out_tok = asyncio.run(backend.assess(ShapingPitch, "Sort jars", "Plan"))
+
+    assert result == pitch
+    assert (in_tok, out_tok) == budget.project_tokens == (250, expected)
+    generate.assert_awaited_once()
+
+
+def test_thinking_tokens_exceed_budget_before_retry_without_candidate_count(gemini):
+    backend, generate, budget = gemini
+    budget.output_cost_per_million = 1.0
+    budget.per_project_cap = budget.tokens_to_dollars(10, 80)
+    text = '{"name":'
+    generate.return_value = _make_mock_response(text=text, prompt_tokens=10)
+    generate.return_value.usage_metadata.thoughts_token_count = 80
+
+    with pytest.raises(BudgetExceeded):
+        asyncio.run(backend.assess(Place, "label", ""))
+
+    generate.assert_awaited_once()
+    assert budget.project_tokens == (10, estimate_tokens(text) + 80)
+
+
+def test_thinking_tokens_are_added_to_reported_candidate_count(gemini):
+    backend, generate, budget = gemini
+    generate.return_value = _make_mock_response(
+        text='{"name": "fern"}', prompt_tokens=10, output_tokens=90,
+    )
+    generate.return_value.usage_metadata.thoughts_token_count = 30
+
+    result, in_tok, out_tok = asyncio.run(backend.assess(Place, "label", ""))
+
+    assert result.name == "fern"
+    assert (in_tok, out_tok) == budget.project_tokens == (10, 120)
