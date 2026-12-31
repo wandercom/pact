@@ -207,9 +207,21 @@ def publish_decomposition(tree_json: str, tags: list[str] | None = None) -> int:
             for child in node.get("children", []):
                 yield from _walk_nested(child)
 
-        # A nested root can carry extra metadata alongside its own fields.
-        nested = "id" in data or "name" in data or "children" in data
-        if not nested and ("root_id" in data or "nodes" in data):
+        saved = "root_id" in data or "nodes" in data
+        if saved and ("id" in data or "name" in data or "children" in data):
+            # Both formats allow extra fields. Only a real saved root takes
+            # precedence over a nested component with unrelated metadata.
+            from pydantic import ValidationError
+
+            from pact.schemas import DecompositionTree
+
+            try:
+                tree = DecompositionTree.model_validate(data)
+                saved = tree.root_id in tree.nodes
+            except ValidationError:
+                saved = False
+
+        if saved:
             # Saved trees index each component once, even for shared children.
             nodes = data.get("nodes")
             if not isinstance(nodes, dict):

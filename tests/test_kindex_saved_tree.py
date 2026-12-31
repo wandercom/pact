@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -64,6 +65,47 @@ class TestPublishSavedTree:
 
         _assert_components(mock_store, {"harbor": "Routes parcels"})
         assert count == 1
+
+    @pytest.mark.parametrize("extra", [
+        {},
+        {"children": []},
+        {"children": [{"id": "unrelated"}]},
+        {"id": "summary"},
+        {"name": "Overview"},
+    ])
+    def test_saved_tree_ignores_extra_root_fields(self, mock_store, extra):
+        tree = {
+            "root_id": "harbor",
+            "nodes": {
+                "harbor": {"component_id": "harbor", "name": "Hub", "description": "Routes parcels"},
+            },
+            **extra,
+        }
+
+        tree_json = json.dumps(tree, separators=(",", ":"))
+        count = ki.publish_decomposition(tree_json, tags=["pact", "quay"])
+
+        assert count == 1
+        mock_store.add_node.assert_called_once()
+        write = mock_store.add_node.call_args.kwargs
+        assert write["title"] == "Component: harbor"
+        assert write["content"] == "Routes parcels"
+        assert write["domains"] == ["pact", "quay", "harbor"]
+
+    @pytest.mark.parametrize("nodes", [{}, {"orchard": {"count": 2}}])
+    def test_nested_tree_with_unrelated_node_metadata(self, mock_store, nodes):
+        tree = {
+            "name": "orchard",
+            "description": "Grows fruit",
+            "root_id": "orchard",
+            "nodes": nodes,
+            "children": [{"id": "basket", "description": "Holds fruit"}],
+        }
+
+        count = ki.publish_decomposition(json.dumps(tree), tags=["pact", "test-project"])
+
+        _assert_components(mock_store, {"orchard": "Grows fruit", "basket": "Holds fruit"})
+        assert count == 2
 
     def test_publishes_root_intermediate_and_leaves_once(self, tmp_project, mock_store):
         tree = _make_tree([
