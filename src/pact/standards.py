@@ -88,7 +88,11 @@ def collect_standards(
     type_usage: Counter[str] = Counter()
     type_defs: dict[str, str] = {}
     for contract in contracts.values():
+        seen_types: set[str] = set()
         for t in contract.types:
+            if t.name in seen_types:
+                continue
+            seen_types.add(t.name)
             type_usage[t.name] += 1
             if t.name not in type_defs:
                 if t.fields:
@@ -115,16 +119,16 @@ def collect_standards(
     # Extract shared validator patterns
     validator_patterns: Counter[str] = Counter()
     for contract in contracts.values():
+        patterns: set[str] = set()
         for func in contract.functions:
             for inp in func.inputs:
                 for v in inp.validators:
-                    pattern = f"{v.kind}({v.expression})"
-                    validator_patterns[pattern] += 1
+                    patterns.add(f"{v.kind}({v.expression})")
         for t in contract.types:
             for f_spec in t.fields:
                 for v in f_spec.validators:
-                    pattern = f"{v.kind}({v.expression})"
-                    validator_patterns[pattern] += 1
+                    patterns.add(f"{v.kind}({v.expression})")
+        validator_patterns.update(patterns)
 
     standards.validators = sorted(
         pattern for pattern, count in validator_patterns.items()
