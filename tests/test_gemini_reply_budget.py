@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from pydantic import ValidationError, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from pact.adopt import adopt_codebase
 from pact.agents.base import AgentBase
@@ -81,6 +82,81 @@ def _assess(budget, prompt=PROMPT, system="", schema=Place):
     return asyncio.run(backend.assess(schema, prompt, system))
 
 
+@pytest.mark.parametrize("strict, source", [
+    (True, "both"), (False, "both"), (True, "text"), (True, "parsed"),
+])
+def test_agent_validates_date_as_json_once(generate_content, budget, strict, source):
+    class Dated(BaseModel):
+        when: date = Field(strict=strict)
+
+    raw = '{"when":"2026-12-31"}'
+    usage = SimpleNamespace(prompt_token_count=100, candidates_token_count=10)
+
+    def reply(*, model, contents, config):
+        text = None if source == "parsed" else raw
+        parsed = None if source == "text" else _sdk_parse(config, raw)
+        return _reply(text, usage, parsed=parsed)
+
+    generate_content.side_effect = reply
+    with patch("pact.backends.gemini.os", environ={"GEMINI_API_KEY": "fake"}):
+        agent = AgentBase(budget=budget, model=MODEL, backend="gemini")
+        result, in_tok, out_tok = asyncio.run(agent.assess(Dated, PROMPT, ""))
+
+    generate_content.assert_awaited_once()
+    assert result.when == date(2026, 12, 31)
+    assert (in_tok, out_tok) == budget.project_tokens == (100, 10)
+    assert budget.records == [(100, 10)]
+
+
+@pytest.mark.parametrize("spend, cap, remaining", [
+    ("0.21999999999999999", "0.22", True),
+    ("0.22", "0.22000000000000001", True),
+    ("0.22", "0.22", False),
+])
+def test_phase_budget_preserves_json_digits(generate_content, budget, spend, cap, remaining):
+    raw = f'{{"phase_spend":{{"shape":{spend}}},"phase_caps":{{"shape":{cap}}}}}'
+
+    def reply(*, model, contents, config):
+        return _reply(raw, parsed=_sdk_parse(config, raw))
+
+    generate_content.side_effect = reply
+    result, in_tok, out_tok = _assess(budget, schema=PhaseBudget)
+
+    generate_content.assert_awaited_once()
+    assert result.check_phase_budget("shape", 1.00) is remaining
+    assert (in_tok, out_tok) == budget.project_tokens == (100, estimate_tokens(raw))
+    assert budget.records == [(100, estimate_tokens(raw))]
+
+
+def test_parsed_phase_values_keep_precision_without_text(generate_content, budget):
+    raw = '{"phase_spend":{"shape":0.21999999999999999},"phase_caps":{"shape":0.22}}'
+    fields = dict(PhaseBudget.model_validate_json(raw))
+    generate_content.return_value = _reply(None, parsed=fields)
+
+    result, in_tok, out_tok = _assess(budget, schema=PhaseBudget)
+
+    generate_content.assert_awaited_once()
+    assert result.check_phase_budget("shape", 1.00) is True
+    compact = json.dumps(fields, separators=(",", ":"))
+    assert (in_tok, out_tok) == budget.project_tokens == (100, estimate_tokens(compact))
+
+
+@pytest.mark.parametrize("depth", [2, 550])
+def test_parsed_nested_json_keeps_valid_fields(generate_content, budget, depth):
+    class MappingResponse(BaseModel):
+        fields: dict
+
+    values = "[" * depth + "0" + "]" * depth
+    raw = '{"fields":{"values":' + values + "}}"
+    generate_content.return_value = _reply(None, parsed=json.loads(raw))
+
+    result, in_tok, out_tok = _assess(budget, schema=MappingResponse)
+
+    generate_content.assert_awaited_once()
+    assert json.dumps(result.fields["values"]) == values
+    assert (in_tok, out_tok) == budget.project_tokens == (100, estimate_tokens(raw))
+
+
 @pytest.mark.parametrize("metadata", [{}, {"usage_metadata": None}], ids=["absent", "null"])
 def test_unreported_usage(generate_content, budget, metadata):
     generate_content.return_value = SimpleNamespace(
@@ -119,6 +195,52 @@ def test_parsed_reply_excludes_persistence_metadata(generate_content, budget):
 
     assert result is parsed
     assert (in_tok, out_tok) == budget.project_tokens == (100, estimate_tokens(raw))
+
+
+@pytest.mark.parametrize("raw", ["{}", '{"risks":[]}', '{"questions":["Sort?"]}'])
+def test_preconstructed_interview_excludes_bound_defaults(generate_content, budget, raw):
+    parsed = InterviewResult.model_validate_json(raw)
+    generate_content.return_value = _reply(None, parsed=parsed)
+
+    result, in_tok, out_tok = _assess(budget, schema=InterviewResult)
+
+    generate_content.assert_awaited_once()
+    assert result is parsed
+    assert (in_tok, out_tok) == budget.project_tokens == (100, estimate_tokens(raw))
+    assert budget.records == [(100, estimate_tokens(raw))]
+
+
+@pytest.mark.parametrize("identifier, questions, added", [
+    ("q_007", ["Sort?"], 1),
+    ("q_007", ["Sort?", "Sort?"], 2),
+    (" Q1 ", ["Sort?"], 0),
+])
+def test_preconstructed_interview_counts_only_supplied_audits(
+    generate_content, budget, identifier, questions, added,
+):
+    # An explicit unknown answer can look exactly like a locally appended one.
+    data = {
+        "questions": questions,
+        "user_answers": {"Sort?": "yes"},
+        "audited_answers": [
+            {
+                "question_id": identifier, "answer": "yes",
+                "source": "user_interactive", "confidence": 1.0,
+            },
+            {"question_id": "q_000", "answer": "yes", "source": "unknown", "confidence": 0.0},
+        ],
+    }
+    raw = json.dumps(data, separators=(",", ":"))
+    parsed = InterviewResult.model_validate_json(raw)
+    generate_content.return_value = _reply(None, parsed=parsed)
+
+    result, in_tok, out_tok = _assess(budget, schema=InterviewResult)
+
+    generate_content.assert_awaited_once()
+    assert result is parsed
+    assert len(result.audited_answers) == 2 + added
+    assert (in_tok, out_tok) == budget.project_tokens == (100, estimate_tokens(raw))
+    assert budget.records == [(100, estimate_tokens(raw))]
 
 
 @pytest.mark.parametrize("raw, audits", [

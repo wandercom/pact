@@ -10,15 +10,40 @@ import logging
 import os
 from typing import TypeVar
 
-from pydantic import BaseModel, RootModel
+from pydantic import BaseModel, RootModel, ValidationError
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import to_jsonable_python
 
 from pact.budget import BudgetExceeded, BudgetTracker, estimate_tokens
+from pact.schemas import AnswerSource, AuditedAnswer, InterviewResult
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
+
+
+def _supplied_audits(value: InterviewResult) -> list[AuditedAnswer]:
+    """Exclude the placeholders bind_questions appends for unplaced answers."""
+    audits = value.audited_answers
+    unplaced = {audit.answer for audit in audits if not audit.row_id}
+    if not unplaced:
+        return audits
+
+    # Only remove a matching suffix. An explicit UNKNOWN audit can have the
+    # same fields as a generated one, even for the same question.
+    expected = [
+        (row.id, answer) for row in value.question_rows
+        if (answer := value.user_answers.get(row.text)) in unplaced
+    ]
+    if expected:
+        tail = audits[-len(expected):]
+        placeholders = [
+            (audit.row_id, audit.answer) for audit in tail
+            if audit.source == AnswerSource.UNKNOWN and audit.confidence == 0.0
+        ]
+        if placeholders == expected:
+            return audits[:-len(expected)]
+    return audits
 
 
 def _response_fields(value: object) -> object:
@@ -32,6 +57,13 @@ def _response_fields(value: object) -> object:
     for name, item in value:
         if name not in value.model_fields_set:
             continue
+        if isinstance(value, InterviewResult):
+            # Binding assigns questions even when omitted. Raw SDK dictionaries
+            # retain explicit empty lists before this model-only fallback.
+            if name == "questions" and not item:
+                continue
+            if name == "audited_answers":
+                item = _supplied_audits(value)
         field = type(value).model_fields.get(name)
         if field is not None:
             if any(isinstance(meta, SkipJsonSchema) for meta in field.metadata):
@@ -42,20 +74,44 @@ def _response_fields(value: object) -> object:
     return result
 
 
-def _estimate_output(text: str | None, parsed: object) -> int:
-    if text:
-        return estimate_tokens(text)
-    if parsed is None:
-        return 0
+def _response_json(text: str | None, parsed: object) -> str:
+    """Keep the original JSON for both counting and validation when available."""
+    if text or parsed is None:
+        return text or ""
     try:
-        compact = json.dumps(
+        return json.dumps(
             parsed, default=_response_fields, ensure_ascii=False, separators=(",", ":"),
         )
     except (TypeError, ValueError, RecursionError):
         # Still charge the input and any reported output for an unusable reply.
         logger.warning("Could not estimate tokens for parsed Gemini response")
-        return 0
-    return estimate_tokens(compact)
+        return ""
+
+
+def _is_plain_json(value: object) -> bool:
+    """A parsed model or numeric subclass can lose information on a JSON round trip."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if type(item) is dict:
+            if any(type(key) is not str for key in item):
+                return False
+            pending.extend(item.values())
+        elif type(item) is list:
+            pending.extend(item)
+        elif item is not None and type(item) not in (str, int, float, bool):
+            return False
+    return True
+
+
+def _validate_json(schema: type[T], raw: str) -> T:
+    try:
+        # Match the SDK's JSON validation, including strict dates and
+        # models that recover precise numbers from the original text.
+        return schema.model_validate_json(raw)
+    except ValidationError:
+        # Preserve the text fallback used when the SDK returned no model.
+        return schema.model_validate(json.loads(raw))
 
 
 class GeminiBackend:
@@ -130,8 +186,9 @@ class GeminiBackend:
             reported_out = getattr(usage, "candidates_token_count", None) or 0
             text = getattr(response, "text", None)
             parsed = getattr(response, "parsed", None)
+            raw = _response_json(text, parsed)
             in_tok = max(reported_in, estimated_in)
-            out_tok = max(reported_out, _estimate_output(text, parsed))
+            out_tok = max(reported_out, estimate_tokens(raw))
             if not self._budget.record_tokens(in_tok, out_tok):
                 raise BudgetExceeded(f"Budget exceeded after {in_tok}+{out_tok} tokens")
 
@@ -144,8 +201,9 @@ class GeminiBackend:
                 raise RuntimeError(f"Empty response for {schema.__name__}")
 
             try:
-                raw = parsed if parsed is not None else json.loads(text)
-                return schema.model_validate(raw), in_tok, out_tok
+                if not text and (not raw or not _is_plain_json(parsed)):
+                    return schema.model_validate(parsed), in_tok, out_tok
+                return _validate_json(schema, raw), in_tok, out_tok
             except (AttributeError, TypeError, ValueError) as e:
                 # Before-validators may assume a mapping even for malformed JSON shapes.
                 if attempt < 2:
