@@ -110,6 +110,8 @@ class _Project:
             assert self.contracts[finding.component_id].functions[0].name in description
             reference = f"{owner}.{name}"
             assert re.search(rf"{re.escape(reference)}(?![\w\]])", description)
+            assert f"reference '{reference}'" in description
+            assert f"missing type '{name}'" in description
             assert "unknown component" not in description.lower()
             assert "type" in description.lower()
             assert "|" not in description
@@ -183,6 +185,7 @@ def test_union_after_bracket_export(project):
     (" shell.ts", " shell"),
     ("app/(admin)/shell.ts", "app_(admin)_shell"),
     ("app/[id]/shell.ts", "app_[id]_shell"),
+    ("legacy's.ts", "legacy's"),
     ("legacy,shell.ts", "legacy,shell"),
 ])
 def test_adopted_component(tmp_path, source, owner):
@@ -198,6 +201,10 @@ def test_adopted_component(tmp_path, source, owner):
     project.input("root", f"{owner}.Outline")
     assert project.analyze().findings == []
     project.input("root", f"{owner}.Outlinex")
+    project.check_missing(project.analyze(), owner, "Outlinex", "root")
+    project.input("root", f"list[{owner}.Outline]")
+    assert project.analyze().findings == []
+    project.input("root", f"list[{owner}.Outlinex]")
     project.check_missing(project.analyze(), owner, "Outlinex", "root")
 
 
@@ -270,6 +277,8 @@ def test_unknown_component_keeps_whole_reference(project, reference):
     "(tuple[str, ...] | shell.Outline)",
     'list["shell.Outline"]',
     "list[dict[str, shell.Outline]]",
+    'list["dict[str, shell.Outline]"]',
+    'list["shell.Outline | str"]',
     'Annotated["shell.Outline", "label"]',
 ])
 def test_nested_second_reference(project, nested):
@@ -284,3 +293,32 @@ def test_nested_second_reference(project, nested):
 def test_non_type_arguments_are_ignored(project, value):
     project.input("ridge", f"shell.Outline | {value}")
     assert project.analyze().findings == []
+
+
+@pytest.mark.parametrize("expression, reference", [
+    ("list[legacy,shell.Outline]", "legacy,shell.Outline"),
+    ('" shell.Outline"', " shell.Outline"),
+])
+def test_unknown_owner_inside_expression(project, expression, reference):
+    project.input("ridge", expression)
+    finding, = project.analyze().findings
+    assert "unknown component" in finding.description
+    assert f"'{reference}'" in finding.description
+    assert f"'{reference}'" in finding.suggestion
+
+
+@pytest.mark.parametrize("expression, name, prefix", [
+    ("shell.v2.(draft)[id]", "v2.(draft)[id]", "v2.(draft)"),
+    ('"shell.Outline "', "Outline ", "Outline"),
+])
+def test_export_prefix_is_insufficient(project, expression, name, prefix):
+    project.input("ridge", expression)
+    project.exports("shell", prefix)
+    project.check_missing(project.analyze(), "shell", name, "ridge")
+    project.exports("shell", name)
+    assert project.analyze().findings == []
+
+
+def test_repeated_reference_warns_once_per_function(project):
+    project.input("ridge", "shell.Outlinex | list[shell.Outlinex]")
+    project.check_missing(project.analyze(), "shell", "Outlinex", "ridge")

@@ -195,6 +195,7 @@ def _matching_delimiters(expression: str) -> dict[int, int]:
     quote = ""
     start = 0
     escaped = False
+    boundary = True
     for i, char in enumerate(expression):
         if quote:
             if escaped:
@@ -204,14 +205,24 @@ def _matching_delimiters(expression: str) -> dict[int, int]:
             elif char == quote:
                 pairs[start] = i
                 quote = ""
-        elif char in ("'", '"'):
+        elif boundary and char in ("'", '"'):
             quote = char
             start = i
         elif char in closing:
             stack.append(i)
         elif stack and char == closing[expression[stack[-1]]]:
             pairs[stack.pop()] = i
+        if not char.isspace():
+            boundary = char in "([,{|"
     return pairs
+
+
+# A comma inside a single type argument belongs to the reference.
+_SINGLE_ARGUMENT = {
+    "list", "List", "set", "Set", "frozenset", "FrozenSet", "Optional",
+    "Iterator", "Sequence", "Iterable", "Awaitable", "AsyncIterator",
+    "type", "Type", "ClassVar", "Final", "Required", "NotRequired",
+}
 
 
 def _qualified_references(
@@ -224,16 +235,19 @@ def _qualified_references(
 
     pairs = _matching_delimiters(expression)
     references: list[tuple[str, str | None]] = []
+    quote_ends: set[int] = set()
     pending = [(0, len(expression), "")]
     while pending:
         start, end, container = pending.pop()
+        # Quoted forward references preserve their outer whitespace.
+        quoted = start > 0 and expression[start - 1] in ("'", '"')
         # Try the intact ID before treating leading spaces as formatting.
         owner = None
         while start < end:
             owner = next((
                 cid for cid in components if expression.startswith(cid + ".", start, end)
             ), None)
-            if owner is not None or not expression[start].isspace():
+            if quoted or owner is not None or not expression[start].isspace():
                 break
             start += 1
         if start == end:
@@ -243,22 +257,30 @@ def _qualified_references(
         # only inside containers, and never inside a recognized owner.
         i = start if owner is None else start + len(owner) + 1
         bracket = None
+        split_args = container and container not in _SINGLE_ARGUMENT
         while i < end:
             char = expression[i]
-            if char == "|" or (char == "," and container):
+            if char == "|" or (char == "," and split_args):
                 if char != "," or container != "Annotated":
                     pending.append((i + 1, end, container))
                 end = i
                 break
-            if char == "[":
+            # Only a type identifier can introduce generic arguments.
+            # A suffix such as (draft)[id] is part of the exported name.
+            if char == "[" and expression[start:i].rstrip().rsplit(".", 1)[-1].isidentifier():
                 bracket = i
             i = pairs.get(i, i) + 1
 
-        while end > start and expression[end - 1].isspace():
+        while end > start and end not in quote_ends and expression[end - 1].isspace():
             end -= 1
         if end == start:
             continue
         if owner is None and pairs.get(start) == end - 1:
+            if expression[start] in ("'", '"'):
+                # The outer scan treated the quoted region as opaque.
+                quote_ends.add(end - 1)
+                inner = _matching_delimiters(expression[start + 1:end - 1])
+                pairs.update({start + 1 + a: start + 1 + b for a, b in inner.items()})
             pending.append((start + 1, end - 1, "[]" if expression[start] == "[" else ""))
         elif bracket is not None and pairs.get(bracket) == end - 1:
             base = expression[start:bracket].rstrip()
@@ -308,8 +330,12 @@ def _check_consistency(
 
         # Cross-boundary type references should resolve
         for fn in contract.functions:
+            seen: set[str] = set()
             for inp in fn.inputs:
                 for ref, owner in _qualified_references(inp.type_ref, components):
+                    if ref in seen:
+                        continue
+                    seen.add(ref)
                     if owner is None:
                         problem = "references unknown component"
                         suggestion = f"Check the component and type in '{ref}'"
