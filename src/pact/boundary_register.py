@@ -21,8 +21,8 @@ Invariants upheld here:
   hand-edit it to fit.
 - ``relation: equal`` requires one authority side (defines|grants) and one
   user side (consumes|presents), with byte-identical values.
-- ``relation: absent`` proves isolation: the subject value must NOT occur as
-  a token in any denies-side record.
+- ``relation: absent`` requires each denies-side record to cite its policy or
+  resource as a token and exclude the subject token from the entire record.
 - Placeholder values are refused; a value nobody can cite is an open question,
   not a register entry.
 """
@@ -286,19 +286,21 @@ class _FileCache:
             return None, "record path is empty"
         posix, win = PurePosixPath(rel), PureWindowsPath(rel)
         if posix.is_absolute() or win.is_absolute() or win.drive or rel.startswith("~"):
-            return None, f"record path '{rel}' must be relative to the project root"
+            return None, f"record path {rel!r} must be relative to the project root"
         if ".." in posix.parts or ".." in win.parts:
-            return None, f"record path '{rel}' must not contain '..'"
+            return None, f"record path {rel!r} must not contain '..'"
         candidate = self.root / rel
         try:
             resolved = candidate.resolve(strict=True)
+        except ValueError:
+            return None, f"record path {rel!r} is invalid"
         except (OSError, RuntimeError):
-            return None, f"record file '{rel}' does not exist"
+            return None, f"record file {rel!r} does not exist"
         if resolved != self.root and self.root not in resolved.parents:
             return None, f"record path '{rel}' resolves outside the project root"
-        if not resolved.is_file():
-            return None, f"record path '{rel}' is not a regular file"
         try:
+            if not resolved.is_file():
+                return None, f"record path '{rel}' is not a regular file"
             with resolved.open("rb") as fh:
                 data = fh.read(MAX_RECORD_BYTES + 1)
         except OSError as exc:
@@ -327,13 +329,11 @@ def _verify_record(
     where: str,
     value: str,
     files: _FileCache,
-    mode: str,
+    forbidden_subject: str | None = None,
 ) -> list[str]:
-    """Verify one record.
+    """Verify the side's value as a token at the cited place.
 
-    ``mode`` is ``"present"`` (the side's value must occur as a token at the
-    cited place) or ``"absent"`` (``value`` is the subject and must NOT occur
-    anywhere in the record's bytes).
+    For a denial, also check the entire record for the forbidden subject.
     """
     if error := _record_kind_error(rec, where):
         return [error]
@@ -342,13 +342,13 @@ def _verify_record(
     path = rec.get("path")
     sha = rec.get("sha256")
     if not isinstance(sha, str) or not SHA256_RE.match(sha):
-        errors.append(f"{where}: sha256 must be 64 hex characters (got {sha!r})")
+        errors.append(f"{where}: sha256 must be 64 hex characters (got {_field_text(sha)})")
 
     line_no: int | None = None
     if kind == "file":
         line = rec.get("line")
         if isinstance(line, bool) or not isinstance(line, int) or line < 1:
-            errors.append(f"{where}: file record needs 'line' as a 1-based integer (got {line!r})")
+            errors.append(f"{where}: file record needs 'line' as a 1-based integer (got {_field_text(line)})")
         else:
             line_no = line
     else:
@@ -359,7 +359,7 @@ def _verify_record(
         if not _valid_rfc3339(observed_at):
             errors.append(
                 f"{where}: observation record needs 'observed_at' as an RFC3339 timestamp "
-                f"(got {observed_at!r})"
+                f"(got {_field_text(observed_at)})"
             )
 
     data, reason = files.read(path if isinstance(path, str) else "")
@@ -380,31 +380,24 @@ def _verify_record(
         return errors
 
     text = data.decode("utf-8", errors="replace")
-    if mode == "absent":
-        if contains_token(text, value):
-            errors.append(
-                f"{where}: isolation violated: subject {value!r} occurs as a token in "
-                f"'{path}', which this side cites as proof of absence"
-            )
-        if kind == "file" and line_no is not None:
-            count = len(text.split("\n"))
-            if line_no > count:
-                errors.append(f"{where}: line {line_no} is beyond the end of '{path}' ({count} lines)")
-        return errors
+    if forbidden_subject and contains_token(text, forbidden_subject):
+        errors.append(
+            f"{where}: isolation violated: subject {forbidden_subject!r} occurs as a token in "
+            f"'{path}', which this side cites as proof of absence"
+        )
 
     if kind == "file":
         if line_no is None:
             return errors
         lines = text.split("\n")
         if line_no > len(lines):
-            errors.append(f"{where}: line {line_no} is beyond the end of '{path}' ({len(lines)} lines)")
+            errors.append(
+                f"{where}: line {_field_text(line_no)} is beyond the end of '{path}' ({len(lines)} lines)"
+            )
             return errors
         cited = lines[line_no - 1].rstrip("\r")
         if not contains_token(cited, value):
-            errors.append(
-                f"{where}: '{path}' line {line_no} does not contain {value!r} as a token "
-                f"(line reads: {cited.strip()[:160]!r})"
-            )
+            errors.append(f"{where}: '{path}' line {line_no} does not contain {value!r} as a token")
     else:
         if not contains_token(text, value):
             errors.append(f"{where}: observation '{path}' does not contain {value!r} as a token")
@@ -570,7 +563,7 @@ def _check_equal(label: str, sides: list, well_formed: list, files: _FileCache) 
         for r_index, rec in enumerate(side["records"]):
             errors.extend(_verify_record(
                 rec, where=f"{s_label} record[{r_index}]",
-                value=side["value"], files=files, mode="present",
+                value=side["value"], files=files,
             ))
     return errors
 
@@ -590,18 +583,20 @@ def _check_absent(label: str, sides: list, well_formed: list, files: _FileCache)
     if others:
         errors.append(f"{label}: relation 'absent' allows only presents and denies sides (got {others})")
 
-    subject = presents[0].get("value") if len(presents) == 1 else None
+    # Multiple presenters are invalid, but they can still name one exact subject.
+    subject = presents[0].get("value") if presents else None
+    if not isinstance(subject, str) or any(p.get("value") != subject for p in presents):
+        subject = None
     for s_index, side, s_label in well_formed:
         role = side.get("role")
+        forbidden = subject if role == "denies" else None
         for r_index, rec in enumerate(side["records"]):
             where = f"{s_label} record[{r_index}]"
-            if role == "presents":
+            # Without a unique subject, check only the shape of denial records.
+            if role == "presents" or forbidden:
                 errors.extend(_verify_record(
-                    rec, where=where, value=side["value"], files=files, mode="present",
-                ))
-            elif role == "denies" and isinstance(subject, str) and subject:
-                errors.extend(_verify_record(
-                    rec, where=where, value=subject, files=files, mode="absent",
+                    rec, where=where, value=side["value"], files=files,
+                    forbidden_subject=forbidden,
                 ))
             elif error := _record_kind_error(rec, where):
                 errors.append(error)
