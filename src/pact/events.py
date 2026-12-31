@@ -83,6 +83,7 @@ class EventBus:
         self.linear = LinearClient(api_key=linear_api_key)
         self.git = GitManager(project_dir if _is_git_repo(project_dir) else None)
         self._project_dir = project_dir
+        self._audit_dir = project_config.audit_dir
         self._project_name = project_dir.name
 
         # Issue map for Linear: component_id -> linear_issue_id
@@ -92,6 +93,16 @@ class EventBus:
     def _linear_tree_path(self) -> Path:
         from pact.project import ProjectManager
 
+        if self._audit_dir:
+            # Prefer the project-relative config. The audit CLI also accepts
+            # paths relative to its working directory.
+            audit_dir = Path(self._audit_dir)
+            for root in (self._project_dir / audit_dir, audit_dir):
+                path = ProjectManager(self._project_dir, audit_dir=root).tree_path
+                if path.exists():
+                    return path
+                if audit_dir.is_absolute():
+                    break
         path = ProjectManager(self._project_dir).tree_path
         if path.exists():
             return path
@@ -109,7 +120,9 @@ class EventBus:
                 else:
                     path = self._linear_tree_path()
                     self._linear_issue_map = (
-                        load_linear_issue_map(path, self._linear_team_id) if path.exists() else {}
+                        load_linear_issue_map(
+                            path, self._linear_team_id, project_dir=self._project_dir,
+                        ) if path.exists() else {}
                     )
             except Exception:
                 logger.warning("Could not load Linear mapping for component %r", component_id)
@@ -167,7 +180,9 @@ class EventBus:
                 tree_path = self._linear_tree_path()
                 if tree_path.exists():
                     # Bind this run to the same snapshot used for creation.
-                    path, plan = _issue_plan(tree_path, self._linear_team_id)
+                    path, plan = _issue_plan(
+                        tree_path, self._linear_team_id, project_dir=self._project_dir,
+                    )
                     self._linear_ledger = path
                     self._linear_issue_map = await sync_linear_plan(
                         self.linear, path, plan, self._linear_team_id,

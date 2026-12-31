@@ -417,7 +417,9 @@ class LinearClient:
             return False
 
 
-def _issue_plan(tree_path: Path, team_id: str) -> tuple[Path, dict]:
+def _issue_plan(
+    tree_path: Path, team_id: str, *, project_dir: Path | None = None,
+) -> tuple[Path, dict]:
     """Resolve listing edges before following any recorded parent chains."""
     tree = json.loads(tree_path.read_text())
     nodes = tree["nodes"]
@@ -466,18 +468,20 @@ def _issue_plan(tree_path: Path, team_id: str) -> tuple[Path, dict]:
         plan[key] = (parent, f"[CF] {node.get('name', key)}", node.get("description", ""))
         queue.extend(node.get("children", []))
 
-    # A linked tree or decomposition directory can be shared by projects.
-    # Resolve the owning project only after removing the tree layout.
-    project = tree_path.parent
-    if project.name == "decomposition":
-        project = project.parent
-    if project.name == ".pact":
-        project = project.parent
-    project = project.resolve()
+    # An audit tree may be shared. Only infer the owner for local layouts,
+    # stripping the layout before resolving any linked tree or directory.
+    if project_dir is None:
+        project_dir = tree_path.parent
+        if project_dir.name == "decomposition":
+            project_dir = project_dir.parent
+        if project_dir.name == ".pact" and not (project_dir / "task.md").exists():
+            project_dir = project_dir.parent
+    project = project_dir.resolve()
     task_path = project / "task.md"
     task = task_path.read_text() if task_path.exists() else ""
-    # Only task and effective issue content participate, never progress or results.
-    content = json.dumps([team_id, task, plan], sort_keys=True)
+    # A copied checkout can contain another project's ledger. Scope it to
+    # the resolved owner, team, task and issue content, never progress or results.
+    content = json.dumps([str(project), team_id, task, plan], sort_keys=True)
     digest = hashlib.sha256(content.encode()).hexdigest()
     return project / ".pact-linear" / f"{digest}.sqlite3", plan
 
@@ -486,8 +490,10 @@ def _confirmed(db: sqlite3.Connection) -> dict[str, str]:
     return dict(db.execute("SELECT component, issue FROM issues WHERE issue IS NOT NULL"))
 
 
-def load_linear_issue_map(tree_path: Path, team_id: str) -> dict[str, str]:
-    path, _ = _issue_plan(tree_path, team_id)
+def load_linear_issue_map(
+    tree_path: Path, team_id: str, *, project_dir: Path | None = None,
+) -> dict[str, str]:
+    path, _ = _issue_plan(tree_path, team_id, project_dir=project_dir)
     return load_linear_ledger(path)
 
 
@@ -561,12 +567,17 @@ async def sync_tree_to_linear(
     client: LinearClient,
     tree_path: Path,
     team_id: str,
+    *,
+    project_dir: Path | None = None,
 ) -> dict[str, str]:
-    """Reserve IDs before sending creates and checkpoint each confirmation."""
+    """Reserve IDs before sending creates and checkpoint each confirmation.
+
+    For a separate audit tree, pass the code project's directory as project_dir.
+    """
     if not client.configured:
         return {}
 
-    path, plan = _issue_plan(tree_path, team_id)
+    path, plan = _issue_plan(tree_path, team_id, project_dir=project_dir)
     return await sync_linear_plan(client, path, plan, team_id)
 
 

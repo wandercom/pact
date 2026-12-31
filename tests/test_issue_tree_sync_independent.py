@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -181,6 +182,10 @@ def save(tmp_path, *nodes):
 
 
 def sync(project, team="T"):
+    if project.has_audit_repo:
+        return asyncio.run(sync_tree_to_linear(
+            LinearClient("fake"), project.tree_path, team, project_dir=project.project_dir,
+        ))
     return asyncio.run(sync_tree_to_linear(LinearClient("fake"), project.tree_path, team))
 
 
@@ -473,6 +478,102 @@ def test_task_change_with_identical_tree(tmp_path, tracker):
     project.task_path.write_text("Parse dates")
     assert sync(project) == first
     assert len(tracker.requests) == len(tracker.issues) == 2
+
+
+@pytest.mark.parametrize("audit_dir", ["", "audit"])
+def test_task_owner_with_identical_saved_tree(tmp_path, tracker, audit_dir):
+    code = tmp_path / "code"
+    code.mkdir()
+    project = ProjectManager(code, audit_dir=tmp_path / audit_dir if audit_dir else None)
+    config = ProjectConfig(
+        linear_api_key="fake", linear_team_id="T",
+        audit_dir=str(project.audit_root) if audit_dir else "",
+    )
+    mappings = []
+    for task in ("Parse dates", "Export reports"):
+        project.task_path.write_text(task)
+        project.save_tree(DecompositionTree(root_id="r", nodes={"r": node("r")}))
+        mappings.append(sync(project))
+    assert mappings[0]["r"] != mappings[1]["r"]
+    assert asyncio.run(deliver(EventBus(code, GlobalConfig(), config))) == mappings[1]
+    complete(EventBus(code, GlobalConfig(), config), "r")
+    assert tracker.attempts == [(mappings[1]["r"], "Done")]
+    assert len(tracker.requests) == len(tracker.issues) == 2
+
+
+@pytest.mark.parametrize("audit_dir", ["../audit", "audit"])
+def test_fresh_audit_handlers(tmp_path, tracker, monkeypatch, audit_dir):
+    monkeypatch.chdir(tmp_path)
+    code = tmp_path / "code"
+    code.mkdir()
+    project = ProjectManager(code, audit_dir=tmp_path / "audit")
+    config = ProjectConfig(linear_api_key="fake", linear_team_id="T", audit_dir=audit_dir)
+    ids = []
+    for task in ("Parse dates", "Export reports"):
+        project.task_path.write_text(task)
+        project.save_tree(DecompositionTree(root_id="r", nodes={"r": node("r")}))
+        mapping = asyncio.run(deliver(EventBus(code, GlobalConfig(), config)))
+        assert set(mapping) == {"r"}
+        ids.append(mapping["r"])
+        complete(EventBus(code, GlobalConfig(), config), "r")
+    assert len(set(ids)) == len(tracker.requests) == 2
+    assert tracker.attempts == [(key, "Done") for key in ids]
+
+
+def test_projects_sharing_linked_audit_tree(tmp_path, tracker):
+    audit = tmp_path / "Shared Audit"
+    save(audit, node("r"))
+    link = tmp_path / "link"
+    link.symlink_to(audit, target_is_directory=True)
+    config = ProjectConfig(linear_api_key="fake", linear_team_id="T", audit_dir=str(link))
+    ids = []
+    for name in ("first", "second"):
+        code = tmp_path / name
+        save(code, node("r", "s"), node("s", parent="r"))
+        project = ProjectManager(code, audit_dir=audit)
+        project.task_path.write_text("Parse dates")
+        mapping = sync(project)
+        ids.append(mapping["r"])
+        (audit / "task.md").write_text(name)
+        assert asyncio.run(deliver(EventBus(code, GlobalConfig(), config))) == mapping
+        complete(EventBus(code, GlobalConfig(), config), "r")
+    assert len(set(ids)) == len(tracker.requests) == 2
+    assert tracker.attempts == [(key, "Done") for key in ids]
+    assert not (audit / ".pact-linear").exists()
+
+
+def test_copied_project_does_not_adopt_original_ledger(tmp_path, tracker):
+    project = save(tmp_path / "original", node("r"))
+    original = sync(project)
+    copy = ProjectManager(shutil.copytree(project.project_dir, tmp_path / "copy"))
+    complete(bus(copy), "r")
+    assert tracker.attempts == []
+    copied = sync(copy)
+    assert copied["r"] != original["r"]
+    alias = tmp_path / "alias"
+    alias.symlink_to(copy.project_dir, target_is_directory=True)
+    config = ProjectConfig(linear_api_key="fake", linear_team_id="T")
+    assert asyncio.run(deliver(EventBus(alias, GlobalConfig(), config))) == copied
+    complete(bus(copy), "r")
+    complete(bus(project), "r")
+    assert tracker.attempts == [(copied["r"], "Done"), (original["r"], "Done")]
+    assert len(tracker.requests) == 2
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_pact_directory_as_legacy_layout_or_code_root(tmp_path, tracker, legacy):
+    saved = save(tmp_path / ".pact", node("r"))
+    code = tmp_path if legacy else saved.project_dir
+    project = ProjectManager(code)
+    ids = []
+    for task in ("Parse dates", "Export reports"):
+        project.task_path.write_text(task)
+        mapping = sync(saved)
+        ids.append(mapping["r"])
+        assert asyncio.run(deliver(bus(project))) == mapping
+        complete(bus(project), "r")
+    assert len(set(ids)) == len(tracker.requests) == 2
+    assert tracker.attempts == [(key, "Done") for key in ids]
 
 
 @pytest.mark.parametrize("link", ["tree", "directory"])
