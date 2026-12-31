@@ -233,15 +233,19 @@ def _openapi_results(root: Path) -> list[StaticCheckResult]:
             if not isinstance(responses, dict):
                 missing_errors += 1
                 continue
-            status_codes = {str(code) for code in responses}
-            if not any(code.startswith(("4", "5")) or code == "default" for code in status_codes):
-                missing_errors += 1
-            if "429" in status_codes:
+            has_error_response = False
+            for code, response in responses.items():
+                status_code = str(code)
+                if status_code.startswith(("4", "5")) or status_code == "default":
+                    has_error_response = True
+                if status_code != "429":
+                    continue
                 has_429 = True
-                response = responses["429"]
                 headers = response.get("headers", {}) if isinstance(response, dict) else {}
                 if not isinstance(headers, dict) or "Retry-After" not in headers:
                     missing_retry_after = True
+            if not has_error_response:
+                missing_errors += 1
         if missing_errors:
             results.append(
                 StaticCheckResult(

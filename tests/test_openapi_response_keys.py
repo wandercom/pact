@@ -1,0 +1,125 @@
+"""Every YAML 429 response must document Retry-After, regardless of key type."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from pact.production_static import run_static_checks
+from pact.schemas_production import StaticCheckResult
+from tests.test_production import _write_yaml
+from tests.test_production_static import _result
+
+
+_WITH_RETRY_AFTER = {
+    "description": "rate limited",
+    "headers": {"Retry-After": {"schema": {"type": "integer"}}},
+}
+_WITHOUT_RETRY_AFTER = {"description": "rate limited"}
+
+
+def _rate_limit_result(
+    root: Path,
+    paths: dict,
+    filename: str = "openapi.yaml",
+) -> StaticCheckResult:
+    spec = {
+        "openapi": "3.0.3",
+        "info": {"title": "API", "version": "1"},
+        "paths": paths,
+    }
+    _write_yaml(root / filename, spec)
+
+    results = run_static_checks(root)
+
+    assert _result(results, "static.openapi_valid").status == "pass"
+    errors = _result(results, "static.openapi_error_responses")
+    assert isinstance(errors, StaticCheckResult)
+    assert errors.status == "pass"
+    assert errors.evidence == [filename]
+    (result,) = [r for r in results if r.check_id == "static.openapi_rate_limit_shape"]
+    assert isinstance(result, StaticCheckResult)
+    assert result.evidence == [filename]
+    return result
+
+
+def _assert_missing_retry_after(result: StaticCheckResult) -> None:
+    assert result.status == "fail"
+    assert result.severity == "warning"
+    assert "Retry-After" in result.reason
+
+
+def test_unquoted_429_with_retry_after(tmp_path: Path) -> None:
+    responses = {200: {"description": "ok"}, 429: _WITH_RETRY_AFTER}
+    paths = {"/seeds": {"get": {"responses": responses}}}
+
+    result = _rate_limit_result(tmp_path, paths)
+
+    assert result.status == "pass"
+
+
+def test_unquoted_429_without_headers(tmp_path: Path) -> None:
+    paths = {"/pots": {"post": {"responses": {429: _WITHOUT_RETRY_AFTER}}}}
+
+    result = _rate_limit_result(tmp_path, paths, "openapi.yml")
+
+    _assert_missing_retry_after(result)
+
+
+def test_unquoted_429_with_null_headers(tmp_path: Path) -> None:
+    response = {"description": "rate limited", "headers": None}
+    paths = {"/leaves": {"get": {"responses": {429: response}}}}
+
+    result = _rate_limit_result(tmp_path, paths)
+
+    _assert_missing_retry_after(result)
+
+
+def test_unquoted_429_with_header_list_keeps_relative_evidence(tmp_path: Path) -> None:
+    (tmp_path / "api").mkdir()
+    response = {"description": "rate limited", "headers": ["Retry-After"]}
+    paths = {"/leaves": {"get": {"responses": {429: response}}}}
+
+    result = _rate_limit_result(tmp_path, paths, "api/openapi.yaml")
+
+    _assert_missing_retry_after(result)
+
+
+@pytest.mark.parametrize(
+    "order",
+    [("/north", "/south"), ("/south", "/north")],
+    ids=["north-first", "south-first"],
+)
+def test_missing_retry_after_fails_in_either_path_order(
+    tmp_path: Path,
+    order: tuple[str, str],
+) -> None:
+    paths = {
+        "/north": {"get": {"responses": {"429": _WITH_RETRY_AFTER}}},
+        "/south": {"get": {"responses": {429: _WITHOUT_RETRY_AFTER}}},
+    }
+
+    result = _rate_limit_result(tmp_path, {path: paths[path] for path in order})
+
+    _assert_missing_retry_after(result)
+
+
+@pytest.mark.parametrize(
+    "responses",
+    [
+        {429: _WITHOUT_RETRY_AFTER, "429": _WITH_RETRY_AFTER},
+        {"429": _WITH_RETRY_AFTER, 429: _WITHOUT_RETRY_AFTER},
+        {429: _WITH_RETRY_AFTER, "429": _WITHOUT_RETRY_AFTER},
+    ],
+    ids=["numeric-first", "numeric-last", "quoted-missing-header"],
+)
+def test_both_429_keys_in_one_response_map_are_checked(
+    tmp_path: Path,
+    responses: dict,
+) -> None:
+    paths = {"/seeds": {"get": {"responses": responses}}}
+
+    result = _rate_limit_result(tmp_path, paths)
+
+    _assert_missing_retry_after(result)
