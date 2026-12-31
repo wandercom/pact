@@ -383,3 +383,218 @@ def test_threshold_sequence(shallow_project, sample, seed):
                 f"| read{i}.py | 1 | 0 | 1.0 | 0 | 1 |" for i in range(6)
             ]
         assert report.model_dump_json() == snapshot
+
+
+@pytest.mark.parametrize("source", [
+    "import sample.core\n",
+    "from sample import core\n",
+    "from sample.core import item\n",
+])
+def test_checkout_name_does_not_hide_real_package(tmp_path, source):
+    root = tmp_path / "sample"
+    _make_py(root, "core.py", "def item(): return 1\n")
+    _make_py(root, "sample/__init__.py", "")
+    _make_py(root, "sample/core.py", "def item(): return 2\n")
+    _compare_readers(root, source, ["sample/core.py"], {"core.py": 0, "sample/core.py": 6})
+
+
+@pytest.mark.parametrize("package", ["sample", "."])
+def test_initializer_reads_its_current_value_before_deleting_it(sample, package):
+    _make_py(sample, "__init__.py", (
+        "core = 'runtime'\n"
+        f"from {package} import core as saved\n"
+        "del core\n"
+    ))
+    _make_py(sample, "core.py", "from sample import saved\n")
+    _write_readers(sample, "from sample import core\n")
+    for threshold in (8, 5):
+        report = assess_codebase(sample, thresholds={"hub_fan_in_warning": threshold})
+        modules = {m.path: m for m in report.module_metrics}
+        assert modules["__init__.py"].imports == []
+        assert modules["__init__.py"].fan_in == 1
+        assert modules["core.py"].imports == ["__init__.py"]
+        assert modules["core.py"].fan_in == 6
+        for i in range(6):
+            assert modules[f"read{i}.py"].imports == ["core.py"]
+        assert not any(f.category == AssessmentCategory.tight_coupling for f in report.findings)
+        hubs = [
+            (f.module_path, f.metric_value, f.severity)
+            for f in report.findings if f.category == AssessmentCategory.hub_dependency
+        ]
+        assert hubs == ([] if threshold == 8 else [("core.py", 6, FindingSeverity.warning)])
+
+
+@pytest.mark.parametrize("initializer", [
+    pytest.param(
+        "ready = False\n"
+        "try:\n"
+        "    if not ready:\n"
+        "        ready = True\n"
+        "        from inspect import getargspec\n"
+        "except ImportError:\n"
+        "    if ready:\n"
+        "        core = 'runtime'\n",
+        id="nested-import-failure",
+    ),
+    pytest.param(
+        "ready = False\n"
+        "try:\n"
+        "    try:\n"
+        "        ready = True\n"
+        "        from inspect import getargspec\n"
+        "    except ValueError:\n"
+        "        pass\n"
+        "except ImportError:\n"
+        "    if ready:\n"
+        "        core = 'runtime'\n",
+        id="outer-import-handler",
+    ),
+    pytest.param(
+        "def configure():\n"
+        "    global core\n"
+        "    core = 'runtime'\n"
+        "configure()\n",
+        id="called-helper",
+    ),
+    pytest.param(
+        "enabled = True\n"
+        "pending = ((enabled := False) for _ in (1,))\n"
+        "if enabled:\n"
+        "    core = 'runtime'\n",
+        id="unconsumed-generator",
+    ),
+    pytest.param(
+        "enabled = False\n"
+        "pending = ((enabled := True) for _ in (1,))\n"
+        "next(pending)\n"
+        "if enabled:\n"
+        "    core = 'runtime'\n",
+        id="consumed-generator",
+    ),
+    pytest.param(
+        "for value in ('runtime',):\n"
+        "    core = value\n"
+        "    break\n"
+        "else:\n"
+        "    del core\n",
+        id="for-break",
+    ),
+    pytest.param(
+        "while True:\n"
+        "    core = 'runtime'\n"
+        "    if core:\n"
+        "        break\n"
+        "else:\n"
+        "    del core\n",
+        id="while-break",
+    ),
+])
+def test_reachable_initializer_value_keeps_readers(sample, initializer):
+    _make_py(sample, "__init__.py", initializer)
+    _compare_readers(
+        sample, "from sample import core\ncore.upper()\n",
+        ["__init__.py"], {"__init__.py": 6, "core.py": 0},
+    )
+
+
+@pytest.mark.parametrize("initializer", [
+    pytest.param(
+        "def configure():\n"
+        "    global core\n"
+        "    core = 'runtime'\n",
+        id="uncalled-helper",
+    ),
+    pytest.param(
+        "def configure():\n"
+        "    core = 'local variable'\n"
+        "configure()\n",
+        id="local-variable",
+    ),
+    pytest.param(
+        "from typing import TYPE_CHECKING\n"
+        "def configure():\n"
+        "    global core\n"
+        "    if not TYPE_CHECKING:\n"
+        "        return\n"
+        "    core = 'type only'\n"
+        "configure()\n",
+        id="helper-returns-before-write",
+    ),
+    pytest.param(
+        "ready = True\n"
+        "try:\n"
+        "    if ready:\n"
+        "        ready = False\n"
+        "        from inspect import getargspec\n"
+        "except ImportError:\n"
+        "    if ready:\n"
+        "        core = 'unreachable'\n",
+        id="flag-cleared-before-failure",
+    ),
+    pytest.param(
+        "enabled = False\n"
+        "pending = ((enabled := True) for _ in (1,))\n"
+        "if enabled:\n"
+        "    core = 'runtime'\n",
+        id="deferred-assignment",
+    ),
+    pytest.param(
+        "for value in ('runtime',):\n"
+        "    core = value\n"
+        "else:\n"
+        "    del core\n",
+        id="normal-completion",
+    ),
+    pytest.param(
+        "ready = False\n"
+        "while True:\n"
+        "    if ready:\n"
+        "        break\n"
+        "    ready = True\n"
+        "else:\n"
+        "    core = 'unreachable'\n",
+        id="break-on-second-iteration",
+    ),
+])
+def test_initializer_does_not_leave_a_package_value(sample, initializer):
+    _make_py(sample, "__init__.py", initializer)
+    _compare_readers(
+        sample, "from sample import core\ncore.item()\n",
+        ["core.py"], {"__init__.py": 0, "core.py": 6},
+    )
+
+
+@pytest.mark.parametrize("earlier, later, target, initializer_count, child_count", [
+    ("", "", "core.py", 0, 7),
+    ("", "core = 'replacement'\nimport sample.core as again\n", "__init__.py", 6, 1),
+    (
+        "import sys\n"
+        "if sys.platform == 'win32':\n"
+        "    import sample.core as first\n",
+        "", "core.py", 0, 7,
+    ),
+])
+def test_first_child_load_installs_package_attribute(
+    sample, earlier, later, target, initializer_count, child_count,
+):
+    _make_py(sample, "__init__.py", (
+        "core = 'initial package value'\n"
+        f"{earlier}"
+        "import sample.core as loaded\n"
+        f"{later}"
+    ))
+    _write_readers(sample, "from sample import core\n")
+    for threshold in (8, 5):
+        report = assess_codebase(sample, thresholds={"hub_fan_in_warning": threshold})
+        modules = {m.path: m for m in report.module_metrics}
+        assert modules["__init__.py"].imports == ["core.py"]
+        assert modules["__init__.py"].fan_in == initializer_count
+        assert modules["core.py"].fan_in == child_count
+        for i in range(6):
+            assert modules[f"read{i}.py"].imports == [target]
+        hubs = [
+            (f.module_path, f.metric_value, f.severity)
+            for f in report.findings if f.category == AssessmentCategory.hub_dependency
+        ]
+        count = max(initializer_count, child_count)
+        assert hubs == ([] if threshold == 8 else [(target, count, FindingSeverity.warning)])

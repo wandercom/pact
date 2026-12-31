@@ -13,9 +13,10 @@ Usage:
 from __future__ import annotations
 
 import ast
+import builtins
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.util import resolve_name
 from pathlib import Path
 
@@ -178,11 +179,86 @@ def _resolve_import(
     return None
 
 
+def _import_base(module: str, package: str, root_alias: str | None) -> str:
+    """Normalize imports to dotted paths relative to the assessed directory."""
+    if module.startswith("."):
+        # Anchor relative imports even when the package is the root itself.
+        anchor = f"root.{package}" if package else "root"
+        return resolve_name(module, anchor).partition(".")[2]
+    prefix, _, rest = module.partition(".")
+    return rest if prefix == root_alias else module
+
+
 @dataclass(frozen=True)
 class _Child:
     """A module re-exported by its own package."""
 
     name: str
+    conditional: bool = False
+
+
+@dataclass
+class _BindingState:
+    """One possible point in an initializer, including its import cache."""
+
+    names: dict[str, object] = field(default_factory=dict)
+    loaded: set[str] = field(default_factory=set)
+    local: dict[str, object] = field(default_factory=dict)
+
+    def copy(self) -> _BindingState:
+        return _BindingState(self.names.copy(), self.loaded.copy(), self.local.copy())
+
+    def export(self, name: str) -> object:
+        if name in self.names:
+            return self.names[name]
+        if "*" in self.names or "__getattr__" in self.names:
+            return None
+        return _Child(name)
+
+    def child_on_import(self, name: str) -> bool:
+        """An explicit import only replaces a value on the first load."""
+        value = self.export(name)
+        return name not in self.loaded or (isinstance(value, _Child) and value.name == name)
+
+    def merge(self, other: _BindingState) -> _BindingState:
+        """Keep a child only if every reachable branch leaves it available."""
+
+        def common(a: object, b: object) -> object:
+            # Equal but distinct dictionaries can be mutated through different aliases.
+            if a is b or (not isinstance(a, dict) and a == b):
+                return a
+            return None
+
+        names = {
+            name: common(self.export(name), other.export(name))
+            for name in self.names.keys() | other.names.keys()
+        }
+        loaded = self.loaded | other.loaded
+        for name in loaded & names.keys():
+            # If only the paths that haven't loaded the child still shadow
+            # it, a subsequent unconditional import will expose it everywhere.
+            if names[name] is None and self.child_on_import(name) and other.child_on_import(name):
+                names[name] = _Child(name, conditional=True)
+        local = {
+            name: common(self.local.get(name), other.local.get(name))
+            for name in self.local.keys() | other.local.keys()
+        }
+        return _BindingState(names, loaded, local)
+
+
+class _Flow(dict[str, _BindingState]):
+    """Merge paths with the same exit and retain the others for their handlers."""
+
+    def add(self, reason: str, state: _BindingState) -> None:
+        self[reason] = self[reason].merge(state) if reason in self else state
+
+    def include(self, paths: _Flow) -> None:
+        for reason, state in paths.items():
+            self.add(reason, state)
+
+    def redirect(self, reason: str, destination: str) -> None:
+        if reason in self:
+            self.add(destination, self.pop(reason))
 
 
 class _PackageBindings(ast.NodeVisitor):
@@ -195,50 +271,62 @@ class _PackageBindings(ast.NodeVisitor):
 
     _typing = object()
     _namespace = object()
+    _consumers = frozenset({
+        "all", "any", "dict", "frozenset", "list", "max", "min", "next",
+        "set", "sorted", "sum", "tuple",
+    })
 
-    def __init__(self, package: str, bare: str) -> None:
+    def __init__(self, package: str, root_alias: str | None) -> None:
         self.package = package
-        self.bare = bare
-        self.values: dict[str, object] = {}
+        self.root_alias = root_alias
         self.imported_children: set[str] = set()
+        self.flow = _Flow(normal=_BindingState())
+        self._try_depth = 0
+        self._calls: set[ast.FunctionDef] = set()
+        self._globals: set[str] | None = None
 
-    @staticmethod
-    def _export(values: dict[str, object], name: str) -> object:
-        if name in values:
-            return values[name]
-        if "*" in values or "__getattr__" in values:
-            return None
-        return _Child(name)
+    @property
+    def state(self) -> _BindingState:
+        return self.flow["normal"]
+
+    def _scope(self, name: str, state: _BindingState | None = None) -> dict[str, object]:
+        if state is None:
+            state = self.state
+        if self._globals is None or name in self._globals:
+            return state.names
+        return state.local
 
     def exposes_child(self, name: str) -> bool:
-        return self._export(self.values, name) == _Child(name)
+        return "normal" in self.flow and self.state.export(name) == _Child(name)
 
     def _visit_all(self, nodes: Sequence[ast.AST]) -> None:
         for node in nodes:
+            if "normal" not in self.flow:
+                break
             self.visit(node)
 
-    def _merge(self, *outcomes: dict[str, object]) -> dict[str, object]:
-        """Keep a child only if every reachable branch leaves it available."""
-        merged = {}
-        for name in {key for outcome in outcomes for key in outcome}:
-            values = [self._export(outcome, name) for outcome in outcomes]
-            first = values[0]
-            # Equal but distinct dictionaries can be mutated through different aliases.
-            if isinstance(first, dict):
-                agreed = all(v is first for v in values)
-            else:
-                agreed = all(v == first for v in values)
-            merged[name] = first if agreed else None
-        return merged
+    def visit_Module(self, node: ast.Module) -> None:
+        self._visit_all(node.body)
+
+    def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
+        self._visit_all(node.items)
+        self._visit_all(node.body)
+
+    visit_AsyncWith = visit_With
+
+    def _block(self, nodes: Sequence[ast.AST], start: _BindingState) -> _Flow:
+        outer = self.flow
+        self.flow = _Flow(normal=start)
+        try:
+            self._visit_all(nodes)
+            return self.flow
+        finally:
+            self.flow = outer
 
     def _alternatives(self, *branches: Sequence[ast.AST]) -> None:
-        before = self.values
-        outcomes = []
+        before = self.flow.pop("normal")
         for branch in branches:
-            self.values = before.copy()
-            self._visit_all(branch)
-            outcomes.append(self.values)
-        self.values = self._merge(*outcomes)
+            self.flow.include(self._block(branch, before.copy()))
 
     @staticmethod
     def _truth(value: object) -> bool | None:
@@ -260,16 +348,63 @@ class _PackageBindings(ast.NodeVisitor):
         self._alternatives([node.body], [node.orelse])
         return None
 
+    def visit_Break(self, node: ast.Break) -> None:
+        self.flow.redirect("normal", "break")
+
+    def visit_Continue(self, node: ast.Continue) -> None:
+        self.flow.redirect("normal", "continue")
+
+    def _loop(
+        self, node: ast.While | ast.For | ast.AsyncFor, enters: bool | None,
+    ) -> None:
+        if enters is False:
+            self._visit_all(node.orelse)
+            return
+
+        body: Sequence[ast.AST] = node.body
+        if not isinstance(node, ast.While):
+            body = [node.target, *node.body]
+        before = self.flow.pop("normal")
+        exits = self._block(body, before.copy())
+        exits.redirect("continue", "normal")
+
+        # In a constant true loop, reaching the end starts another iteration.
+        # Follow changed bindings until they stabilize. Only a break can exit.
+        if isinstance(node, ast.While) and isinstance(node.test, ast.Constant):
+            while "normal" in exits:
+                entry = before.merge(exits.pop("normal"))
+                if entry == before:
+                    break
+                before = entry
+                exits.include(self._block(body, before.copy()))
+                exits.redirect("continue", "normal")
+
+        stopped = exits.pop("break", None)
+        if enters is None:
+            exits.add("normal", before)
+        if "normal" in exits:
+            exits.include(self._block(node.orelse, exits.pop("normal")))
+        if stopped is not None:
+            exits.add("normal", stopped)
+        self.flow.include(exits)
+
     def visit_While(self, node: ast.While) -> None:
-        if self._truth(self.visit(node.test)) is not False:
-            self._alternatives([], node.body)
-        self._visit_all(node.orelse)
+        self._loop(node, self._truth(self.visit(node.test)))
+
+    @staticmethod
+    def _nonempty(iterable: ast.expr) -> bool | None:
+        if isinstance(iterable, (ast.List, ast.Tuple, ast.Set)):
+            if not iterable.elts:
+                return False
+            if any(not isinstance(item, ast.Starred) for item in iterable.elts):
+                return True
+        return None
 
     def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
-        self.visit(node.iter)
-        if not (isinstance(node.iter, (ast.List, ast.Tuple)) and not node.iter.elts):
-            self._alternatives([], [node.target, *node.body])
-        self._visit_all(node.orelse)
+        iterable = self.visit(node.iter)
+        if isinstance(iterable, ast.GeneratorExp):
+            self._consume_generator(iterable)
+        self._loop(node, self._nonempty(node.iter))
 
     visit_AsyncFor = visit_For
 
@@ -280,71 +415,140 @@ class _PackageBindings(ast.NodeVisitor):
     def visit_match_case(self, node: ast.match_case) -> None:
         for pattern in ast.walk(node.pattern):
             if isinstance(pattern, (ast.MatchAs, ast.MatchStar)) and pattern.name:
-                self.values[pattern.name] = None
+                self._scope(pattern.name)[pattern.name] = None
             elif isinstance(pattern, ast.MatchMapping) and pattern.rest:
-                self.values[pattern.rest] = None
+                self._scope(pattern.rest)[pattern.rest] = None
         if node.guard is None or self._truth(self.visit(node.guard)) is not False:
             self._visit_all(node.body)
 
+    def visit_Raise(self, node: ast.Raise) -> None:
+        self.generic_visit(node)
+        exc = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+        missing = isinstance(exc, ast.Name) and exc.id == "ImportError"
+        self.flow.redirect("normal", "import_error" if missing else "raise")
+
+    @staticmethod
+    def _handles_import(exc: ast.expr | None) -> bool | None:
+        """Can this handler catch all, none, or some possible import failures?"""
+        if exc is None:
+            return True
+        if isinstance(exc, ast.Tuple):
+            matches = [_PackageBindings._handles_import(item) for item in exc.elts]
+            if True in matches:
+                return True
+            return None if None in matches else False
+        if isinstance(exc, ast.Name):
+            error = vars(builtins).get(exc.id)
+            if isinstance(error, type) and issubclass(error, BaseException):
+                if issubclass(ImportError, error):
+                    return True
+                if not issubclass(error, ImportError):
+                    return False
+        return None
+
     def visit_Try(self, node: ast.Try | ast.TryStar) -> None:
-        # An import can fail even when its module exists (missing attribute).
-        failure = self.values.copy()
-        for statement in node.body:
-            if isinstance(statement, (ast.Import, ast.ImportFrom, ast.Raise)):
-                failure = self._merge(failure, self.values)
-            self.visit(statement)
-        self._visit_all(node.orelse)
-        if node.handlers:
-            success = self.values
-            self.values = failure
-            self._alternatives(*([h] for h in node.handlers))
-            self.values = self._merge(success, self.values)
-        self._visit_all(node.finalbody)
+        self._try_depth += 1
+        paths = self._block(node.body, self.flow.pop("normal"))
+        self._try_depth -= 1
+        failure = paths.pop("raise", None) if node.handlers else None
+        missing = paths.pop("import_error", None) if node.handlers else None
+        if "normal" in paths:
+            paths.include(self._block(node.orelse, paths.pop("normal")))
+        for handler in node.handlers:
+            start = failure
+            if missing is not None:
+                catches = self._handles_import(handler.type)
+                if catches is not False:
+                    start = missing.merge(start) if start is not None else missing
+                if catches:
+                    missing = None
+            if start is not None:
+                paths.include(self._block([handler], start.copy()))
+        if missing is not None:
+            paths.add("import_error", missing)
+
+        if not node.finalbody:
+            self.flow.include(paths)
+            return
+        # A finally suite also runs when leaving through a break or return.
+        for reason, state in paths.items():
+            exits = self._block(node.finalbody, state)
+            if reason != "normal":
+                exits.redirect("normal", reason)
+            self.flow.include(exits)
 
     visit_TryStar = visit_Try
 
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
         if node.name:
-            self.values[node.name] = None
+            self._scope(node.name)[node.name] = None
         self._visit_all(node.body)
         if node.name:
-            self.values.pop(node.name, None)
+            for state in self.flow.values():
+                self._scope(node.name, state).pop(node.name, None)
+
+    def _possible_failure(self, reason: str) -> None:
+        # Even a known module can lack an imported name. Record the bindings
+        # here, inside any nested branch, before the successful import binds.
+        if self._try_depth:
+            self.flow.add(reason, self.state.copy())
+
+    def _load_child(self, module: str) -> object:
+        """The first explicit load installs the child on its parent package."""
+        base = _import_base(module, self.package, self.root_alias)
+        prefix = f"{self.package}." if self.package else ""
+        if not base.startswith(prefix) or (not prefix and module == base):
+            return None
+        name, _, nested = base.removeprefix(prefix).partition(".")
+        if not name:
+            return None
+        if self.state.child_on_import(name):
+            self.state.names[name] = _Child(name)
+            self.state.loaded.add(name)
+        return None if nested else self.state.export(name)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
-            package, _, name = alias.name.rpartition(".")
+            self._possible_failure("import_error")
             local = alias.asname or alias.name.split(".")[0]
+            child = self._load_child(alias.name)
             if alias.name in ("typing", "typing_extensions"):
-                self.values[local] = self._typing
-            elif alias.asname and package and package in (self.package, self.bare):
-                self.values[local] = _Child(name)
+                value = self._typing
             else:
-                self.values[local] = None
+                value = child if alias.asname else None
+            self._scope(local)[local] = value
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        module = resolve_name("." * node.level + (node.module or ""), self.package)
-        for alias in node.names:
+        source = "." * node.level + (node.module or "")
+        module = _import_base(source, self.package, self.root_alias)
+        self._possible_failure("import_error")
+        self._load_child(source)
+        for index, alias in enumerate(node.names):
+            if index:
+                self._possible_failure("import_error")
             local = alias.asname or alias.name
             if alias.name == "*":
-                self.values = {"*": None}
-            elif module in ("typing", "typing_extensions") and alias.name == "TYPE_CHECKING":
-                self.values[local] = False
-            elif module in (self.package, self.bare):
-                # An initializer can import a child and later replace its value.
-                value = self._export(self.values, alias.name)
+                self.state.names = {"*": None}
+                continue
+            if source in ("typing", "typing_extensions") and alias.name == "TYPE_CHECKING":
+                value = False
+            elif module == self.package:
+                value = self.state.export(alias.name)
                 if value == _Child(alias.name):
                     self.imported_children.add(alias.name)
-                    self.values[alias.name] = value
-                self.values[local] = value
+                    self.state.loaded.add(alias.name)
+                    self.state.names[alias.name] = value
             else:
-                self.values[local] = None
+                value = None
+            self._scope(local)[local] = value
 
     def visit_Name(self, node: ast.Name) -> object:
+        scope = self._scope(node.id)
         if isinstance(node.ctx, ast.Store):
-            self.values[node.id] = None
+            scope[node.id] = None
         elif isinstance(node.ctx, ast.Del):
-            self.values.pop(node.id, None)
-        return self.values.get(node.id)
+            scope.pop(node.id, None)
+        return scope.get(node.id, self.state.names.get(node.id))
 
     def visit_Assign(self, node: ast.Assign | ast.AnnAssign | ast.NamedExpr) -> object:
         if node.value is None:  # An annotation alone does not assign a value.
@@ -353,7 +557,7 @@ class _PackageBindings(ast.NodeVisitor):
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
         for target in targets:
             if isinstance(target, ast.Name):
-                self.values[target.id] = value
+                self._scope(target.id)[target.id] = value
             elif isinstance(target, ast.Subscript):
                 self._assign_item(target, value)
             else:
@@ -368,9 +572,9 @@ class _PackageBindings(ast.NodeVisitor):
         key = self.visit(target.slice)
         if mapping is self._namespace:
             if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                self.values[key.value] = value
+                self.state.names[key.value] = value
             else:
-                self.values = {"*": None}
+                self.state.names = {"*": None}
         elif isinstance(mapping, dict):
             updated = {**mapping, key.value: value} if isinstance(key, ast.Constant) else None
             self._replace_mapping(mapping, updated)
@@ -379,9 +583,10 @@ class _PackageBindings(ast.NodeVisitor):
         self, mapping: dict[object, object], updated: dict[object, object] | None,
     ) -> None:
         # A mutation affects every alias in this branch, but no other branch.
-        for name, current in self.values.items():
-            if current is mapping:
-                self.values[name] = updated
+        for scope in (self.state.names, self.state.local):
+            for name, current in scope.items():
+                if current is mapping:
+                    scope[name] = updated
 
     def visit_FunctionDef(
         self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
@@ -392,13 +597,39 @@ class _PackageBindings(ast.NodeVisitor):
             self._visit_all(node.keywords)
         else:
             self.visit(node.args)
-        self.values[node.name] = None  # The body has its own scope.
+        # Save synchronous helpers for direct calls. Defining one does not
+        # execute its body, nor does constructing a coroutine or generator.
+        self._scope(node.name)[node.name] = node if isinstance(node, ast.FunctionDef) else None
 
     visit_AsyncFunctionDef = visit_FunctionDef
     visit_ClassDef = visit_FunctionDef
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
         self.visit(node.args)
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> ast.GeneratorExp:
+        # Only the outermost iterable is evaluated when creating a generator.
+        self.visit(node.generators[0].iter)
+        return node
+
+    def _consume_generator(self, node: ast.GeneratorExp) -> None:
+        before = self.state.copy()
+        can_skip = False
+        for index, clause in enumerate(node.generators):
+            if index:
+                self.visit(clause.iter)
+            nonempty = self._nonempty(clause.iter)
+            if nonempty is False:
+                return
+            can_skip |= nonempty is None
+            for condition in clause.ifs:
+                test = self._truth(self.visit(condition))
+                if test is False:
+                    return
+                can_skip |= test is None
+        self.visit(node.elt)
+        if can_skip:
+            self.flow["normal"] = before.merge(self.state)
 
     def visit_comprehension(self, node: ast.comprehension) -> None:
         # The loop target is local to the comprehension.
@@ -436,12 +667,12 @@ class _PackageBindings(ast.NodeVisitor):
             if value is None:
                 # A later assignment expression may be short-circuited.
                 if skipped is None:
-                    skipped = self.values.copy()
+                    skipped = self.state.copy()
                 else:
-                    skipped = self._merge(skipped, self.values)
+                    skipped = skipped.merge(self.state)
                 result = None
         if skipped is not None:
-            self.values = self._merge(skipped, self.values)
+            self.flow["normal"] = skipped.merge(self.state)
         return result
 
     def visit_Compare(self, node: ast.Compare) -> bool | None:
@@ -480,9 +711,56 @@ class _PackageBindings(ast.NodeVisitor):
                 return mapping.get(key.value)
         return None
 
+    def visit_Return(self, node: ast.Return) -> None:
+        if node.value:
+            self.visit(node.value)
+        self.flow.redirect("normal", "return")
+
+    def _call_helper(
+        self, function: ast.FunctionDef, args: list[object], keywords: dict[str, object],
+    ) -> None:
+        if function in self._calls:
+            return
+
+        # Global declarations apply throughout this scope, including when
+        # nested under a condition. Nested definitions have their own scope.
+        declared: set[str] = set()
+        pending: list[ast.AST] = list(function.body)
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (ast.Yield, ast.YieldFrom)):
+                return
+            if isinstance(node, ast.Global):
+                declared.update(node.names)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            pending.extend(ast.iter_child_nodes(node))
+
+        params = [*function.args.posonlyargs, *function.args.args]
+        start = self.state.copy()
+        start.local = {param.arg: None for param in [*params, *function.args.kwonlyargs]}
+        start.local.update((param.arg, arg) for param, arg in zip(params, args))
+        start.local.update(keywords)
+        outer = self._globals
+        self._globals = declared
+        self._calls.add(function)
+        paths = self._block(function.body, start)
+        self._calls.remove(function)
+        self._globals = outer
+
+        for state in paths.values():
+            state.local = self.state.local.copy()
+        paths.redirect("return", "normal")
+        if "normal" in paths:
+            self.flow.pop("normal")
+        self.flow.include(paths)
+
     def visit_Call(self, node: ast.Call) -> object:
-        if isinstance(node.func, ast.Name) and node.func.id in ("globals", "locals"):
+        name = node.func.id if isinstance(node.func, ast.Name) else None
+        if name == "globals":
             return self._namespace
+        if name == "locals":
+            return self._namespace if self._globals is None else None
         if (
             isinstance(node.func, ast.Attribute) and node.func.attr == "get"
             and len(node.args) in (1, 2) and not node.keywords
@@ -492,16 +770,28 @@ class _PackageBindings(ast.NodeVisitor):
             default = self.visit(node.args[1]) if len(node.args) == 2 else ast.Constant(value=None)
             if isinstance(mapping, dict) and isinstance(key, ast.Constant):
                 return mapping.get(key.value, default)
+            return None
+
+        function = self.visit(node.func)
+        args = [self.visit(arg) for arg in node.args]
+        keywords = {}
+        for keyword in node.keywords:
+            value = self.visit(keyword.value)
+            if keyword.arg is not None:
+                keywords[keyword.arg] = value
+        if isinstance(function, ast.FunctionDef):
+            self._call_helper(function, args, keywords)
         else:
-            self.generic_visit(node)
+            if name in self._consumers and args and isinstance(args[0], ast.GeneratorExp):
+                self._consume_generator(args[0])
+            self._possible_failure("raise")
         return None
 
 
-def _package_bindings(init: Path, root: Path) -> _PackageBindings:
+def _package_bindings(init: Path, root: Path, root_alias: str | None) -> _PackageBindings:
     """Find names that may shadow child modules, even in a tiny __init__.py."""
-    bare = _module_path_to_import_name(init, root)
-    package = f"{root.name}.{bare}" if bare else root.name
-    bindings = _PackageBindings(package, bare)
+    package = _module_path_to_import_name(init, root)
+    bindings = _PackageBindings(package, root_alias)
     try:
         if init.is_file():
             tree = ast.parse(init.read_text(encoding="utf-8", errors="replace"))
@@ -509,7 +799,8 @@ def _package_bindings(init: Path, root: Path) -> _PackageBindings:
             return bindings
     except (OSError, SyntaxError, ImportError, RecursionError):
         logger.debug("Could not analyze package bindings in %s", init)
-    bindings.values = {"*": None}  # Cannot rule out a package binding.
+    # Cannot rule out a package binding.
+    bindings.flow = _Flow(normal=_BindingState(names={"*": None}))
     return bindings
 
 
@@ -523,11 +814,6 @@ def _build_import_graph(
     Returns dict mapping relative file path -> set of imported file paths.
     Only includes imports that resolve to files within the project.
     """
-    # Build lookup: dotted name -> relative path
-    # Register both the bare name (e.g., "health") and with root dir as
-    # package prefix (e.g., "pact.health") so we match either style.
-    root_pkg = root.name  # e.g., "pact" if root is src/pact
-
     # Structural initializers can supply names without having a metrics row.
     initializers = (
         path for path in root.rglob("__init__.py")
@@ -537,17 +823,17 @@ def _build_import_graph(
         _module_path_to_import_name(path, root): str(path.relative_to(root))
         for path in [*modules, *initializers]
     }
-    known_modules.update({
-        f"{root_pkg}.{name}" if name else root_pkg: path
-        for name, path in known_modules.items()
-    })
+    # A checkout can contain a real package with the same name. Only use
+    # the directory name as a package alias when it cannot shadow that tree.
+    top_level = {name.partition(".")[0] for name in known_modules}
+    root_alias = None if root.name in top_level else root.name
 
     bindings: dict[str, _PackageBindings] = {}
 
     def resolve(module: str, name: str | None, importer: str) -> str | None:
         if not name or name == "*":
             return _resolve_import(module, known_modules)
-        child = known_modules.get(f"{module}.{name}")
+        child = known_modules.get(f"{module}.{name}" if module else name)
         if child is None:
             return _resolve_import(module, known_modules)
         base = known_modules.get(module)
@@ -556,10 +842,12 @@ def _build_import_graph(
         if Path(base).name != "__init__.py":
             return base
         if base not in bindings:
-            bindings[base] = _package_bindings(root / base, root)
+            bindings[base] = _package_bindings(root / base, root, root_alias)
         package = bindings[base]
-        if importer == base and name in package.imported_children:
-            return child
+        if importer == base:
+            # The initializer saw the value at the import statement. Later
+            # assignments and deletions affect only its external readers.
+            return child if name in package.imported_children else base
         return child if package.exposes_child(name) else base
 
     graph: dict[str, set[str]] = {m.path: set() for m in metrics.values()}
@@ -571,10 +859,10 @@ def _build_import_graph(
         except (SyntaxError, Exception):
             continue
 
-        package = ".".join((root_pkg, *mod_path.parent.relative_to(root).parts))
+        package = ".".join(mod_path.parent.relative_to(root).parts)
         for module_name, names in _extract_imports(tree):
             try:
-                module_name = resolve_name(module_name, package)
+                module_name = _import_base(module_name, package, root_alias)
             except ImportError:  # Relative import beyond the assessed root.
                 continue
             for name in names or [None]:
