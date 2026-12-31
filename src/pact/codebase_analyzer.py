@@ -2151,6 +2151,7 @@ def analyze_codebase(
     4. Map test coverage
     5. Detect security patterns
     6. Assign risk levels
+    7. Build the optional tool index unless the project disables it
 
     Args:
         root: Project root directory.
@@ -2238,9 +2239,13 @@ def analyze_codebase(
     # Step 7: Build tool index (optional enrichment from ctags/cscope/tree-sitter/kindex)
     tool_idx = None
     try:
-        from pact.tool_index import build_tool_index
-        all_function_names = [f.name for sf in source_files for f in sf.functions]
-        tool_idx = build_tool_index(root, language, function_names=all_function_names)
+        from pact.config import load_project_config
+
+        if load_project_config(root).tool_index_enabled is not False:
+            from pact.tool_index import build_tool_index
+
+            all_function_names = [f.name for sf in source_files for f in sf.functions]
+            tool_idx = build_tool_index(root, language, function_names=all_function_names)
     except Exception:
         logger.debug("Tool index build failed, continuing without it", exc_info=True)
 
