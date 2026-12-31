@@ -60,31 +60,56 @@ def _check_artifact_consistency(
                 artifacts=[path],
             ))
 
-    if contract is not None:
-        check_id(f"contracts/{node_id}/interface.json", contract.component_id)
-    if suite is not None:
-        path = f"tests/{node_id}/contract_test_suite.json"
-        check_id(path, suite.component_id)
-        if contract is None:
-            return findings
+    contract_path = f"contracts/{node_id}/interface.json"
+    suite_path = f"tests/{node_id}/contract_test_suite.json"
+    if contract is None or suite is None:
+        if contract is not None:
+            check_id(contract_path, contract.component_id)
+        if suite is not None:
+            check_id(suite_path, suite.component_id)
+        return findings
 
-        # Report the values we compare even if another thread updates either model.
-        actual_version = suite.contract_version
-        expected_version = contract.version
-        if actual_version != expected_version:
-            # Decimal formats even versions beyond Python's integer string limit.
-            findings.append(AnalysisFinding(
-                id=_next_id(counter),
-                severity=FindingSeverity.error,
-                category=FindingCategory.consistency,
-                component_id=node_id,
-                description=(
-                    f"{path} contract_version mismatch "
-                    f"(expected {Decimal(expected_version)}, actual {Decimal(actual_version)})"
-                ),
-                suggestion="Regenerate the test suite from the current contract",
-                artifacts=[path],
-            ))
+    # Read both declarations twice in the same order. An ID can change
+    # before its version, or even change back while we read the versions.
+    # Retry once if the two reads disagree.
+    for _ in range(2):
+        ids = contract.component_id, suite.component_id
+        actual_version, expected_version = suite.contract_version, contract.version
+        latest_ids = contract.component_id, suite.component_id
+        latest_actual, latest_expected = suite.contract_version, contract.version
+        if ids == latest_ids and (
+            (actual_version, expected_version) == (latest_actual, latest_expected)
+            # A correction must not erase a mismatch already observed.
+            or (actual_version != expected_version and latest_actual == latest_expected)
+        ):
+            break
+    else:
+        # Prefer a complete mismatched reading under sustained updates.
+        # If both reads looked valid at different versions, the latest
+        # suite still disagrees with the first contract version.
+        planned_ids = node_id, node_id
+        if ids == planned_ids and actual_version == expected_version:
+            ids, actual_version = latest_ids, latest_actual
+            if ids != planned_ids or latest_actual != latest_expected:
+                expected_version = latest_expected
+
+    contract_id, suite_id = ids
+    check_id(contract_path, contract_id)
+    check_id(suite_path, suite_id)
+    if actual_version != expected_version:
+        # Decimal formats even versions beyond Python's integer string limit.
+        findings.append(AnalysisFinding(
+            id=_next_id(counter),
+            severity=FindingSeverity.error,
+            category=FindingCategory.consistency,
+            component_id=node_id,
+            description=(
+                f"{suite_path} contract_version mismatch "
+                f"(expected {Decimal(expected_version)}, actual {Decimal(actual_version)})"
+            ),
+            suggestion="Regenerate the test suite from the current contract",
+            artifacts=[suite_path],
+        ))
 
     return findings
 

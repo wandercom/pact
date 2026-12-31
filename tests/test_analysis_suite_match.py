@@ -129,6 +129,150 @@ def test_version_error_uses_the_values_compared_during_an_update(monkeypatch, fi
     assert analyze_project(tree, contracts, suites).findings == []
 
 
+@pytest.mark.parametrize("field, initial, updated", [
+    ("contract_version", ("fern", 3), ("moss", 4)),
+    ("contract_version", ("moss", 4), ("fern", 3)),
+    ("version", ("fern", 4), ("moss", 3)),
+    ("version", ("moss", 3), ("fern", 4)),
+])
+@pytest.mark.parametrize("version_first", [False, True], ids=["id-first", "version-first"])
+def test_reassignment_cannot_mix_id_and_version(
+    monkeypatch, field, initial, updated, version_first,
+):
+    tree = _tree("fern")
+    contracts = {"fern": _counter("fern", 4, "fold")}
+    suites = {"fern": _cases("fern", 3, "fold")}
+    artifact = suites["fern"] if field == "contract_version" else contracts["fern"]
+    artifact.component_id = initial[0]
+    setattr(artifact, field, initial[1])
+    read = type(artifact).__getattribute__
+    changes = [("component_id", updated[0]), (field, updated[1])]
+    if version_first:
+        changes.reverse()
+    first, replacement = changes[0]
+
+    def reassign():
+        for name, value in changes:
+            setattr(artifact, name, value)
+
+    def read_then_reassign(self, name):
+        value = read(self, name)
+        if self is artifact and name == first and value != replacement:
+            # Complete both writes before the analyzer can read another field.
+            worker.submit(reassign).result()
+        return value
+
+    before = analyze_project(tree, contracts, suites)
+    with ThreadPoolExecutor(max_workers=1) as worker, monkeypatch.context() as patch:
+        patch.setattr(type(artifact), "__getattribute__", read_then_reassign)
+        report = analyze_project(tree, contracts, suites)
+
+    assert (artifact.component_id, getattr(artifact, field)) == updated
+    after = analyze_project(tree, contracts, suites)
+    assert len(before.errors) == len(after.errors) == 1
+    assert report.findings in (before.findings, after.findings)
+
+
+@pytest.mark.parametrize("field, updated", [("contract_version", 4), ("version", 3)])
+@pytest.mark.parametrize("repeat", [False, True], ids=["restore", "move-again"])
+def test_temporary_reassignment_never_matches_fern(monkeypatch, field, updated, repeat):
+    tree = _tree("fern")
+    contracts = {"fern": _counter("fern", 4, "fold")}
+    suites = {"fern": _cases("fern", 3, "fold")}
+    artifact = suites["fern"] if field == "contract_version" else contracts["fern"]
+    original = getattr(artifact, field)
+    read = type(artifact).__getattribute__
+
+    def move():
+        artifact.component_id = "moss"
+        setattr(artifact, field, updated)
+
+    def restore():
+        setattr(artifact, field, original)
+        artifact.component_id = "fern"
+
+    def advance():
+        # Both versions advance while the owner remains moss.
+        contracts["fern"].version = updated + 1
+        suites["fern"].contract_version = updated + 1
+
+    changes = iter([move, restore, move, advance] if repeat else [move, restore])
+
+    def read_owner(self, name):
+        if self is artifact and name == "component_id":
+            # Only moss ever has the matching version, even if fern is
+            # restored just before the analyzer checks the ID again.
+            change = next(changes, None)
+            if change is restore:
+                worker.submit(change).result()
+            elif change is not None:
+                value = read(self, name)
+                worker.submit(change).result()
+                return value
+        return read(self, name)
+
+    with ThreadPoolExecutor(max_workers=1) as worker, monkeypatch.context() as patch:
+        patch.setattr(type(artifact), "__getattribute__", read_owner)
+        report = analyze_project(tree, contracts, suites)
+
+    if not repeat:
+        _assert_mismatches(report, "fern", versions=(4, 3))
+    elif field == "version":
+        _assert_mismatches(report, "fern", contract_id="moss")
+    else:
+        _assert_mismatches(report, "fern", suite_id="moss")
+
+
+def test_moving_suite_stays_ahead_of_the_contract(monkeypatch):
+    tree = _tree("fern")
+    contract = _counter("fern", 3, "fold")
+    suite = _cases("fern", 4, "fold")
+    read = ContractTestSuite.__getattribute__
+
+    def advance(version):
+        suite.contract_version = version + 1
+        contract.version = version
+
+    def read_then_advance(self, name):
+        value = read(self, name)
+        if self is suite and name == "contract_version" and value < 8:
+            # Even the intermediate state has a newer suite. Only a stale
+            # suite version and the next contract version appear to match.
+            worker.submit(advance, value).result()
+        return value
+
+    with ThreadPoolExecutor(max_workers=1) as worker, monkeypatch.context() as patch:
+        patch.setattr(ContractTestSuite, "__getattribute__", read_then_advance)
+        report = analyze_project(tree, {"fern": contract}, {"fern": suite})
+
+    assert suite.contract_version == contract.version + 1
+    assert len(report.errors) == 1
+    assert report.findings in [
+        analyze_project(
+            tree, {"fern": _counter("fern", version, "fold")},
+            {"fern": _cases("fern", version + 1, "fold")},
+        ).findings
+        for version in range(3, contract.version + 1)
+    ]
+
+
+def test_reassigned_suite_matches_only_when_both_fields_agree():
+    tree = _tree("fern")
+    contracts = {"fern": _counter("fern", 4, "fold")}
+    suite = _cases("fern", 3, "fold")
+    suites = {"fern": suite}
+
+    _assert_mismatches(analyze_project(tree, contracts, suites), "fern", versions=(4, 3))
+    suite.component_id = "moss"
+    _assert_mismatches(
+        analyze_project(tree, contracts, suites), "fern", suite_id="moss", versions=(4, 3),
+    )
+    suite.contract_version = 4
+    _assert_mismatches(analyze_project(tree, contracts, suites), "fern", suite_id="moss")
+    suite.component_id = "fern"
+    assert analyze_project(tree, contracts, suites).findings == []
+
+
 def test_matching_versions_with_complete_coverage_have_no_findings():
     report = analyze_project(
         _tree("fern"), {"fern": _counter("fern", 4, "fold")},
