@@ -325,6 +325,8 @@ def test_missing_response(tmp_path, reviewer, response):
     '{"persona_reports":[null]}',
     '{"persona_reports":[{"error":"Unavailable"}]}',
     '{"persona_reports":[{"summary":" Error: unavailable"}]}',
+    '{"persona_reports":[{"error":"Unavailable","findings":[]}]}',
+    '{"persona_reports":[{"summary":" Error: unavailable","findings":[]}]}',
     '{"persona_reports":[{"findings":null}]}',
     '{"persona_reports":[{"findings":[null]}]}',
     '{"findings":{}}',
@@ -596,8 +598,13 @@ print(json.dumps(run_reviews(folder, claim="Ready", output_dir=folder, run_advoc
         assert artifact.read_bytes() == b"x" * 8192 + b"\nReject\n"
 
 
-@pytest.mark.parametrize("name", ["advocate", "simulacrum"])
-def test_invalid_stderr(tmp_path, monkeypatch, name):
+@pytest.mark.parametrize(("name", "provider"), [
+    pytest.param("advocate", "openai", id="advocate"),
+    pytest.param("advocate", "auto", id="advocate-auto"),
+    pytest.param("simulacrum", "auto", id="simulacrum"),
+])
+def test_invalid_stderr(tmp_path, monkeypatch, name, provider):
+    monkeypatch.setenv("PACT_ADVOCATE_PROVIDER", provider)
     command = [
         sys.executable, "-c",
         r"import sys; sys.stderr.buffer.write(b'Cannot read \xff\n'); sys.exit(17)",
@@ -612,6 +619,7 @@ def test_invalid_stderr(tmp_path, monkeypatch, name):
          patch("pact.review.subprocess.run", side_effect=run):
         report = run_reviews(
             tmp_path, output_dir=tmp_path, claim="Ready",
+            advocate_provider="openai",
             run_advocate=name == "advocate", run_simulacrum=name == "simulacrum",
         )
     assert report["ok"] is False
