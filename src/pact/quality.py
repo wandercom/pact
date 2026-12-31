@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import logging
 
-from pact.schemas import ComponentContract
+from pact.schemas import ComponentContract, FieldSpec
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +45,13 @@ def audit_contract_specificity(contract: ComponentContract) -> list[str]:
                     f"be specific about what this means"
                 )
 
+    def check_fields(fields: list[FieldSpec], path: str) -> None:
+        for i, field in enumerate(fields):
+            field_path = f"{path}[{i}]"
+            check(field.description, f"{field_path}.description")
+            for vi, validator in enumerate(field.validators):
+                check(validator.error_message, f"{field_path}.validators[{vi}].error_message")
+
     # Check contract-level fields
     check(contract.description, f"{contract.component_id}.description")
 
@@ -55,6 +62,7 @@ def audit_contract_specificity(contract: ComponentContract) -> list[str]:
     # Check functions
     for fi, func in enumerate(contract.functions):
         check(func.description, f"{contract.component_id}.functions[{fi}].description")
+        check_fields(func.inputs, f"{contract.component_id}.functions[{fi}].inputs")
         for pi, pre in enumerate(func.preconditions):
             check(pre, f"{contract.component_id}.functions[{fi}].preconditions[{pi}]")
         for pi, post in enumerate(func.postconditions):
@@ -62,8 +70,10 @@ def audit_contract_specificity(contract: ComponentContract) -> list[str]:
         for ei, ec in enumerate(func.error_cases):
             check(ec.condition, f"{contract.component_id}.functions[{fi}].error_cases[{ei}].condition")
 
-    # Check type descriptions
+    # Check type descriptions and struct fields
     for ti, t in enumerate(contract.types):
         check(t.description, f"{contract.component_id}.types[{ti}].description")
+        if t.kind == "struct":
+            check_fields(t.fields, f"{contract.component_id}.types[{ti}].fields")
 
     return warnings
