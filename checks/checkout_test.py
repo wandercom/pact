@@ -7,6 +7,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -28,21 +29,30 @@ def _checkout(tmp_path: Path, name: str) -> Path:
 
 
 def _run(root: Path, *command: str, **environment: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        command, cwd=root, capture_output=True,
-        # Make can echo non-UTF-8 recipe bytes alongside the install command.
-        encoding="utf-8", errors="surrogateescape",
-        env={
-            **environment,
-            "HOME": str(root),
-            "PATH": str(root / ".venv/bin") + os.pathsep + os.defpath,
-            "PYTHONPATH": os.pathsep.join(sys.path),
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
-            "PYTEST_ADDOPTS": "-p no:cacheprovider",
-            "PIP_NO_INDEX": "1",
-        },
-    )
+    # PYTHONPATH cannot escape a path separator inside a directory name.
+    # Give those entries relative names for the lifetime of the child process.
+    with tempfile.TemporaryDirectory(dir=root) as links:
+        paths = sys.path.copy()
+        for index, entry in enumerate(paths):
+            if os.pathsep in entry:
+                link = Path(links) / str(index)
+                link.symlink_to(Path(entry).absolute())
+                paths[index] = os.path.relpath(link, root)
+        return subprocess.run(
+            command, cwd=root, capture_output=True,
+            # Make can echo non-UTF-8 recipe bytes alongside the install command.
+            encoding="utf-8", errors="surrogateescape",
+            env={
+                **environment,
+                "HOME": str(root),
+                "PATH": ".venv/bin" + os.pathsep + os.defpath,
+                "PYTHONPATH": os.pathsep.join(paths),
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                "PYTEST_ADDOPTS": "-p no:cacheprovider",
+                "PIP_NO_INDEX": "1",
+            },
+        )
 
 
 def _dependencies(root: Path, *specs: str) -> set[str]:
@@ -277,10 +287,54 @@ def test_ci_and_documented_commands_run_both_suites(tmp_path, source):
 def test_checkout_commands_across_locales(tmp_path, locale_name, utf8):
     # Python chooses its default encoding at startup. Keep the ASCII case
     # effective even on hosts that fall back to the C locale.
+    # Keep checkout names containing "[" or "::" out of pytest's selectors.
+    # ROOT resolves the link to find the checkout's actual files.
+    check = tmp_path / "checkout_test.py"
+    check.symlink_to(Path(__file__).resolve())
     result = _run(
         tmp_path, sys.executable, "-m", "pytest",
-        f"{__file__}::test_ci_and_documented_commands_run_both_suites",
-        f"{__file__}::test_make_dev_with_non_ascii_text",
+        f"{check.name}::test_ci_and_documented_commands_run_both_suites",
+        f"{check.name}::test_make_dev_with_non_ascii_text",
         LC_ALL=locale_name, PYTHONUTF8=utf8, PYTHONCOERCECLOCALE="0",
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("name", ["Pact [dev]", "Pact::dev", "Pact dev"])
+def test_make_test_runs_locale_checks_in_named_checkout(tmp_path, name):
+    root = _prepared_checkout(tmp_path, name)
+    (root / "tests/oak_test.py").write_text("def test_oak(): pass\n")
+    (root / ".github/workflows").mkdir(parents=True)
+    for filename in ("checks/checkout_test.py", ".github/workflows/ci.yml", "CLAUDE.md"):
+        shutil.copyfile(ROOT / filename, root / filename)
+
+    # Exercise the real locale checks through Make without recursing into this test.
+    locale_check = test_checkout_commands_across_locales.__name__
+    result = _run(
+        root, "make", "test",
+        f"PYTEST_ADDOPTS=-p no:cacheprovider -k 'test_oak or {locale_check}'",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sorted((root / "outcomes").read_text().splitlines()) == [
+        f"checks/checkout_test.py::{locale_check}[en_US.US-ASCII-0] passed",
+        f"checks/checkout_test.py::{locale_check}[en_US.UTF-8-1] passed",
+        "tests/oak_test.py::test_oak passed",
+    ], result.stdout
+
+
+@pytest.mark.parametrize("name", ["Pact:dev", "Pact::dev", "Pact dev"])
+def test_make_test_keeps_checkout_packages_on_pythonpath(tmp_path, monkeypatch, name):
+    root = _prepared_checkout(tmp_path, name)
+    packages = root / ".venv/site-packages"
+    packages.mkdir()
+    (packages / "oak_helper.py").write_text("VALUE = 42\n")
+    monkeypatch.syspath_prepend(packages)
+    (root / "tests/oak_test.py").write_text(
+        "from oak_helper import VALUE\n"
+        "def test_oak(): assert VALUE == 42\n"
+    )
+    result = _run(Path(os.path.relpath(root)), "make", "test")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (root / "outcomes").read_text().splitlines() == [
+        "tests/oak_test.py::test_oak passed",
+    ], result.stdout
