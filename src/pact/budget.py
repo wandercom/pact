@@ -11,11 +11,13 @@ import logging
 import math
 import time
 from dataclasses import dataclass, field
+from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 from threading import RLock
+from typing import Annotated
 
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, ValidatorFunctionWrapHandler, WrapValidator
 
 logger = logging.getLogger(__name__)
 
@@ -109,8 +111,24 @@ _Amount = Fraction | float
 _spend_lock = RLock()
 
 
+class _PreciseFloat(float):
+    """Carry extra digits with a rate, quote, or phase total across copies and pickle."""
+
+    exact: Decimal | Fraction
+
+    def __new__(cls, exact: Decimal | Fraction) -> _PreciseFloat:
+        value = super().__new__(cls, _as_float(exact))
+        value.exact = exact
+        return value
+
+    def __reduce__(self) -> tuple:
+        return type(self), (self.exact,)
+
+
 def _exact(value: _Amount) -> _Amount:
     """Use the decimal spelling of finite floats, with no fixed precision cutoff."""
+    if isinstance(value, _PreciseFloat):
+        return Fraction(value.exact)
     if isinstance(value, int):
         return Fraction(value)
     if isinstance(value, float) and math.isfinite(value):
@@ -118,12 +136,20 @@ def _exact(value: _Amount) -> _Amount:
     return value
 
 
-def _as_float(value: _Amount) -> float:
+def _as_float(value: _Amount | Decimal) -> float:
     """Keep the public float range even when the exact total exceeds it."""
     try:
         return float(value)
     except OverflowError:
         return math.inf if value > 0 else -math.inf
+
+
+def _stored_float(value: _Amount | Decimal) -> float:
+    """Use a plain float whenever its decimal spelling retains the entire amount."""
+    rounded = _as_float(value)
+    if isinstance(value, (Decimal, Fraction)) and _exact(rounded) != value:
+        return _PreciseFloat(value)
+    return rounded
 
 
 def _amounts(left: _Amount, right: _Amount) -> tuple[_Amount, _Amount]:
@@ -161,13 +187,10 @@ class BudgetTracker:
         self.input_cost_per_million = inp
         self.output_cost_per_million = out
 
-    def _token_cost(self, input_tokens: int, output_tokens: int) -> _Amount:
+    def tokens_to_dollars(self, input_tokens: int, output_tokens: int) -> float:
         input_cost = _exact(input_tokens) * _exact(self.input_cost_per_million)
         output_cost = _exact(output_tokens) * _exact(self.output_cost_per_million)
-        return _add(input_cost, output_cost) / 1_000_000
-
-    def tokens_to_dollars(self, input_tokens: int, output_tokens: int) -> float:
-        return _as_float(self._token_cost(input_tokens, output_tokens))
+        return _stored_float(_add(input_cost, output_cost) / 1_000_000)
 
     def _maybe_reset_day(self) -> None:
         if time.monotonic() - self._day_start >= 86400:
@@ -185,7 +208,7 @@ class BudgetTracker:
         """Record token usage. Returns False if budget exceeded."""
         with _spend_lock:
             self._maybe_reset_day()
-            cost = self._token_cost(input_tokens, output_tokens)
+            cost = _exact(self.tokens_to_dollars(input_tokens, output_tokens))
             project_spend = _add(self._project_spend, cost)
             daily_spend = _add(self._daily_spend, cost)
             self._project_spend = project_spend
@@ -304,9 +327,14 @@ class BudgetTracker:
         return self.summary()
 
 
+def _validate_spend(value: object, handler: ValidatorFunctionWrapHandler) -> float:
+    """Keep exact totals when Pydantic validates a copied spend dictionary."""
+    return value if isinstance(value, _PreciseFloat) else handler(value)
+
+
 class PhaseBudget(BaseModel):
     """Budget tracking broken down by pipeline phase."""
-    phase_spend: dict[str, float] = Field(
+    phase_spend: dict[str, Annotated[float, WrapValidator(_validate_spend)]] = Field(
         default_factory=dict,
         description="Spend per phase: {'interview': 0.50, 'decompose': 1.20, ...}",
     )
@@ -315,34 +343,11 @@ class PhaseBudget(BaseModel):
         description="Max spend per phase as fraction of total: {'shaping': 0.15}",
     )
 
-    # Keep precision beyond the public float only while that entry is unchanged.
-    _unrounded: dict[str, tuple[float, Fraction]] = PrivateAttr(default_factory=dict)
-    _spend_view: dict[str, float] = PrivateAttr()
-
-    def model_post_init(self, __context: object) -> None:
-        self._spend_view = self.phase_spend
-
-    def _phase_total(self, phase: str) -> _Amount:
-        spent = self.phase_spend.get(phase, 0.0)
-        saved = self._unrounded.get(phase)
-        if saved is not None and saved[0] is spent:
-            return saved[1]
-        return _exact(spent)
-
     def record_spend(self, phase: str, amount: float) -> None:
         """Record spending for a specific phase."""
         with _spend_lock:
-            # A shallow model copy may replace the public dict but share private state.
-            if self.phase_spend is not self._spend_view:
-                self._spend_view = self.phase_spend
-                self._unrounded = self._unrounded.copy()
-            total = _add(self._phase_total(phase), amount)
-            spent = _as_float(total)
-            self.phase_spend[phase] = spent
-            if isinstance(total, Fraction) and _exact(spent) != total:
-                self._unrounded[phase] = (spent, total)
-            else:
-                self._unrounded.pop(phase, None)
+            total = _add(self.phase_spend.get(phase, 0.0), amount)
+            self.phase_spend[phase] = _stored_float(total)
 
     def check_phase_budget(self, phase: str, total_budget: float) -> bool:
         """Check if phase has budget remaining under its cap.
@@ -356,7 +361,8 @@ class PhaseBudget(BaseModel):
             return True  # Uncapped phase
         fraction, budget = _amounts(self.phase_caps[phase], total_budget)
         with _spend_lock:
-            return self._phase_total(phase) < fraction * budget
+            spent = _exact(self.phase_spend.get(phase, 0.0))
+            return spent < fraction * budget
 
     def phase_summary(self) -> dict[str, dict[str, float]]:
         """Return {phase: {spent, cap_fraction, remaining_fraction}} for tracked phases."""
@@ -389,17 +395,30 @@ class PhaseBudget(BaseModel):
 DEFAULT_PRICING_PATH = Path("~/.config/pact/model_pricing.json").expanduser()
 
 
+def _read_rate(value: str | int | float) -> float:
+    """Use the original digits for both JSON numbers and numeric strings."""
+    rate = float(value)
+    return _stored_float(Decimal(value)) if math.isfinite(rate) else rate
+
+
+def _write_rate(rate: float) -> str:
+    # json.dumps would serialize a float subclass using only its rounded value.
+    if isinstance(rate, _PreciseFloat) and isinstance(rate.exact, Decimal):
+        return str(rate.exact)
+    return json.dumps(rate)
+
+
 def load_pricing_file(path: Path = DEFAULT_PRICING_PATH) -> dict[str, tuple[float, float]]:
     """Load model pricing from a JSON file.
 
     File format: {"model_id": [input_cost, output_cost], ...}
     Returns dict suitable for set_model_pricing_table().
     """
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(), parse_float=str)
     result: dict[str, tuple[float, float]] = {}
     for model_id, costs in data.items():
         if isinstance(costs, list) and len(costs) == 2:
-            result[model_id] = (float(costs[0]), float(costs[1]))
+            result[model_id] = (_read_rate(costs[0]), _read_rate(costs[1]))
     return result
 
 
@@ -414,6 +433,10 @@ def save_pricing_file(
     if pricing is None:
         pricing = get_model_pricing_table()
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = {model: list(costs) for model, costs in sorted(pricing.items())}
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    entries = []
+    for model, costs in sorted(pricing.items()):
+        rates = ",\n    ".join(_write_rate(rate) for rate in costs)
+        entries.append(f"  {json.dumps(model)}: [\n    {rates}\n  ]")
+    data = "{\n" + ",\n".join(entries) + "\n}" if entries else "{}"
+    path.write_text(data + "\n")
     return path
