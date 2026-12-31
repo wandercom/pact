@@ -134,79 +134,118 @@ def generate_python_workflow(project_dir: Path, test_dirs: list[str]) -> dict:
 
 
 def _python_test_step(test_dirs: list[str]) -> str:
-    """Keep pytest discovery but give each test directory a fresh import cache."""
+    """Run each component and its nested suites in one isolated pytest session."""
     # Keep directory names literal even in GitHub Actions expressions.
     roots = repr(test_dirs or ["tests/"]).replace("$", r"\x24")
     return f"""python - <<'PY'
-import os
+import json
 import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 runner = '''
+import json
 import sys
 from pathlib import Path
 
 import pytest
 
-root, folder, anchor, report = map(Path, sys.argv[1:])
+root, component, report, *selected = map(Path, sys.argv[1:])
 tests = Path("tests").absolute()
 src = Path("src").absolute()
 sys.path.insert(0, str(src))
-if tests in folder.parents:
-    # Nested suites such as goodhart/ use the enclosing component's implementation.
-    component = folder
-    while component.parent != tests and not (component / "contract_test.py").is_file():
-        component = component.parent
+if tests in component.parents:
     sys.path.insert(0, str(src / component.relative_to(tests)))
+
+folders = set(map(Path, json.load(sys.stdin)))
+branches = folders.union(parent for folder in folders for parent in folder.parents)
+explicit = set(selected).union(parent for path in selected for parent in path.parents)
 
 
 class Selection:
-    failed = False
+    loop_finished = False
     collected = None
 
     def pytest_cmdline_main(self, config):
         config.args = [str(root)]
-        # A nested conftest.py can itself raise a collection error.
-        if root.is_dir() and (folder == root or not (folder / "conftest.py").is_file()):
-            patterns = config.getini("python_files")
-            if not any(
-                "/" in pattern or path.match(pattern)
-                for path in folder.glob("*.py") for pattern in patterns
-            ):
-                return 0
+        if root.is_file():
+            return
+        # Skip metadata and helpers, but keep pytest's Python and doctest collectors.
+        patterns = list(config.getini("python_files"))
+        patterns += config.getoption("doctestglob", default=None) or ["test*.txt"]
+        if config.getoption("doctestmodules", default=False):
+            patterns.append("*.py")
+        files = [
+            path for folder in folders for path in folder.iterdir()
+            if path.is_file() and any("/" in p or path.match(p) for p in patterns)
+        ]
+        # Importing a nested conftest can itself fail collection.
+        if not files and not any(
+            folder != tests and (folder / "conftest.py").is_file() for folder in folders
+        ):
+            self.collected = 0
+            return 0
+
+        # Nested suites may share a basename as well as session fixtures.
+        modules = [path.name for path in files if path.suffix == ".py"]
+        if len(modules) != len(set(modules)):
+            config.option.importmode = "importlib"
+            # importlib leaves test-local helpers off sys.path.
+            sys.path.extend(sorted({{str(path.parent) for path in files}}))
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_ignore_collect(self, collection_path):
-        # Let pytest apply its own exclusions on the way to this directory.
-        if collection_path == folder or collection_path in folder.parents:
-            return None
-        if collection_path.parent != folder or collection_path.is_dir():
+        # Let pytest apply its own exclusions within this component's tree.
+        if collection_path.is_dir():
+            if collection_path not in branches:
+                return True
+            # Explicit nested selections also bypass pytest's norecursedirs.
+            if collection_path in explicit:
+                return False
+        elif collection_path.parent not in folders:
             return True
 
-    def pytest_keyboard_interrupt(self):
-        self.failed = True
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_runtestloop(self):
+        result = yield
+        self.loop_finished = True
+        return result
 
-    def pytest_sessionfinish(self, session):
-        self.failed = self.failed or bool(session.testsfailed)
-        self.collected = session.testscollected
+    def pytest_keyboard_interrupt(self):
+        self.loop_finished = False
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_sessionfinish(self, session, exitstatus):
+        # Only normalize an empty run after the test loop and finish hooks return.
+        # pytest.exit can request 5 during collection, execution or shutdown.
+        result = yield
+        if self.loop_finished and not session.testsfailed:
+            self.collected = session.testscollected
+            if (
+                not self.collected
+                and exitstatus == session.exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED
+            ):
+                session.exitstatus = pytest.ExitCode.OK
+        return result
 
 
 selection = Selection()
+# A directory argument preloads test*/conftest.py before pytest_ignore_collect.
+anchor = root
+if root.is_dir() and any(root.glob("test*/conftest.py")):
+    anchor = next((path for path in component.iterdir() if path.is_file()), component)
 args = [str(anchor), "-v", "--tb=short", "--continue-on-collection-errors"]
 code = pytest.main(args, plugins=[selection])
-# pytest.exit can request 5 even during collection or after a failure.
-if selection.failed:
+if selection.collected is None:
     code = code or 1
-elif code == pytest.ExitCode.NO_TESTS_COLLECTED and selection.collected == 0:
-    code = 0
 if code:
     # A large exit code must not wrap to zero in the shell.
     sys.exit(code if 0 < code < 256 else 1)
 report.write_text("ran" if selection.collected else "empty")
 '''
 
+tests = Path("tests").absolute()
 roots = {{Path(p).absolute() for p in {roots}}}
 status = 0
 ran = False
@@ -215,29 +254,33 @@ with TemporaryDirectory() as temp:
     for root in sorted(roots):
         if roots.intersection(root.parents):
             continue
-        groups = set() if root.is_dir() else {{root.parent}}
+        groups = {{}} if root.is_dir() else {{root.parent: [root.parent]}}
+        components = set()
         for folder, children, names in root.walk(follow_symlinks=True):
             if folder.is_symlink() and any(folder.samefile(p) for p in folder.parents):
                 children.clear()
                 continue
-            if any(name.endswith(".py") and (folder / name).is_file() for name in names):
-                groups.add(folder)
-        if not groups:
-            continue
-        # Avoid preloading test*/conftest.py from unrelated sibling components.
-        anchor = Path(os.path.commonpath(groups)) if root.is_dir() else root
-        preload = any(anchor.glob("test*/conftest.py"))
-        for folder in sorted(groups):
-            initial = anchor
-            if preload:
-                initial = next((p for p in folder.glob("*.py") if p.is_file()), folder)
+            if "contract_test.py" in names or "contract_test_suite.json" in names:
+                components.add(folder)
+            if not names or names == ["contract_test_suite.json"]:
+                continue
+            # Nested suites (including goodhart/) share the component's fixtures.
+            component = folder
+            while component != root and component.parent != tests and component not in components:
+                component = component.parent
+            groups.setdefault(component, []).append(folder)
+
+        for component, folders in sorted(groups.items()):
+            # Explicit paths such as tests/build bypass pytest's norecursedirs.
+            target = component if component in roots or component in components else root
+            selected = [path for path in roots if component in path.parents]
             report.unlink(missing_ok=True)
-            cmd = [sys.executable, "-c", runner, root, folder, initial, report]
-            result = subprocess.run(cmd)
+            cmd = [sys.executable, "-c", runner, target, component, report, *selected]
+            result = subprocess.run(cmd, input=json.dumps(folders, default=str), text=True)
             if result.returncode:
                 status = status or result.returncode
             elif not report.is_file():
-                print("pytest exited before completing", folder, file=sys.stderr)
+                print("pytest exited before completing", component, file=sys.stderr)
                 status = status or 1
             elif report.read_text() == "ran":
                 ran = True
@@ -356,18 +399,16 @@ def generate_ci_workflow(
     project_dir = Path(project_dir).resolve()
 
     language = detect_language(project_dir)
-    # Python partitions the checkout at run time, including new *_test.py files.
-    test_dirs = (
-        _find_test_dirs(project_dir)
-        if language in ("rust", "typescript", "javascript")
-        else ["tests/"]
-    )
+    test_dirs = _find_test_dirs(project_dir)
 
     if language == "rust":
         workflow = generate_rust_workflow(project_dir, test_dirs)
     elif language in ("typescript", "javascript"):
         workflow = generate_typescript_workflow(project_dir, test_dirs)
     else:
+        # Keep explicit selections and discover additional tests in the checkout.
+        if "tests/" not in test_dirs:
+            test_dirs.append("tests/")
         workflow = generate_python_workflow(project_dir, test_dirs)
 
     if output_path:

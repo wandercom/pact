@@ -228,3 +228,56 @@ def test_empty_tests_directory_fails_verification(tmp_path):
 
     result = _run_step(tmp_path)
     assert result.returncode != 0, result.stdout
+
+
+def test_explicit_component_runs_despite_pytest_directory_exclusions(tmp_path):
+    _write(tmp_path, "tests/build/contract_test.py", _case("test_size", "build", "assert 4 == 5"))
+    _write(tmp_path, "tests/wren/contract_test.py", _case("test_size", "wren"))
+
+    result = _run_step(tmp_path, "build", "wren")
+    assert result.returncode != 0, result.stdout
+    assert "assert 4 == 5" in result.stdout
+
+
+def test_doctest_only_directory_is_collected_once(tmp_path):
+    _write(
+        tmp_path, "tests/notes/test_repl.txt",
+        ">>> with open('repl.ran', 'a') as log:\n"
+        "...     print('repl', file=log)\n"
+        ">>> 2 + 3\n6\n",
+    )
+    _write(tmp_path, "tests/wren/contract_test.py", _case("test_size", "wren"))
+
+    result = _run_step(tmp_path, "repl", "wren")
+    assert result.returncode != 0, result.stdout
+    assert "test_repl.txt" in result.stdout
+
+
+def test_exit_five_late_in_empty_session_is_still_an_abort(tmp_path):
+    _write(tmp_path, "tests/rook/contract_test.py", "size = 4\n")
+    _write(
+        tmp_path, "tests/rook/conftest.py",
+        "import pytest\n\n"
+        "@pytest.hookimpl(trylast=True)\n"
+        "def pytest_sessionfinish(session, exitstatus):\n"
+        f"    {ABORT}\n",
+    )
+    _write(tmp_path, "tests/wren/contract_test.py", _case("test_size", "wren"))
+
+    result = _run_step(tmp_path, "wren")
+    assert result.returncode != 0, result.stdout
+    assert "sample unavailable" in result.stdout
+
+
+def test_nested_tests_share_the_component_session_fixture(tmp_path):
+    _write(
+        tmp_path, "tests/wren/conftest.py",
+        "import pytest\n\n"
+        "@pytest.fixture(scope='session', autouse=True)\n"
+        + _case("setup_wren", "setup"),
+    )
+    _write(tmp_path, "tests/wren/contract_test.py", _case("test_size", "wren"))
+    _write(tmp_path, "tests/wren/goodhart/goodhart_test.py", _case("test_song", "song"))
+
+    result = _run_step(tmp_path, "setup", "wren", "song")
+    assert result.returncode == 0, result.stdout
