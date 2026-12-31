@@ -10,7 +10,7 @@ from pact.schemas import TestResults
 
 RunOutcome = TestResults | Exception | None
 _Reason = Literal[
-    "empty_plan", "missing_run", "runner_error", "zero_tests",
+    "empty_plan", "empty_component_id", "missing_run", "runner_error", "zero_tests",
     "invalid_counts", "incomplete_counts", "failed", "repairs_exhausted",
 ]
 
@@ -65,14 +65,15 @@ def evaluate_polish_results(
 ) -> PolishDecision:
     """Check both suites for each planned component in plan order.
 
-    A single string names one component. An empty plan blocks completion.
+    A single string names one component. An empty plan or a blank component
+    ID blocks both completion and repair.
     Results outside the plan are ignored. A missing key or None means the
     suite did not run. Supply a caught exception for a runner failure.
 
     Only fully accounted hidden failures qualify for repair. The allowance
     counts remaining rounds across the plan. Any other problem blocks repair.
     """
-    if isinstance(planned_component_ids, str) and planned_component_ids:
+    if isinstance(planned_component_ids, str):
         planned_component_ids = (planned_component_ids,)
     plan = dict.fromkeys(planned_component_ids)
     if not plan:
@@ -80,6 +81,10 @@ def evaluate_polish_results(
 
     reasons: list[PolishReason] = []
     for cid in plan:
+        if not cid.strip():
+            reasons.append(PolishReason(cid, "plan", "empty_component_id"))
+            continue
+
         visible = _suite_problem(visible_results.get(cid))
         if visible:
             reasons.append(PolishReason(cid, "visible", visible))
