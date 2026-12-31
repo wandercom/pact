@@ -6,16 +6,20 @@ Handles HUMAN_GATE responses and soak requirements.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 from contextlib import closing
-from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
+
+_MAX_ERROR_BODY_BYTES = 1024 * 1024
+_ERROR_BODY_TIMEOUT = 5.0
 
 
 class ArbiterResponse(BaseModel):
@@ -32,14 +36,21 @@ def resolve_arbiter_endpoint(config_endpoint: str = "") -> str:
     return config_endpoint or os.environ.get("ARBITER_ENDPOINT", "")
 
 
-def _read_error_body(error: URLError) -> dict:
+def _post(req: Request) -> dict:
+    with urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode())
+
+
+def _read_error_body(error: HTTPError) -> dict:
     """Keep a readable HTTP error body even if closing the stream fails."""
-    if not isinstance(error, HTTPError):
-        return {}
     data = None
     try:
         with closing(error):
-            data = json.loads(error.read())
+            body = error.read(_MAX_ERROR_BODY_BYTES + 1)
+            if len(body) > _MAX_ERROR_BODY_BYTES:
+                logger.debug("Arbiter error response exceeds %d bytes", _MAX_ERROR_BODY_BYTES)
+                return {}
+            data = json.loads(body)
     except Exception as e:
         logger.debug("Could not read or close Arbiter error response: %s", e)
     return data if isinstance(data, dict) else {}
@@ -59,18 +70,23 @@ async def register_with_arbiter(
 
     failure = None
     try:
-        with urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode())
+        data = await asyncio.to_thread(_post, req)
     except URLError as e:
-        logger.error("Arbiter registration failed: %s", e)
         failure = str(e)
-        data = _read_error_body(e)
+        data = {}
+        if isinstance(e, HTTPError):
+            try:
+                async with asyncio.timeout(_ERROR_BODY_TIMEOUT):
+                    data = await asyncio.to_thread(_read_error_body, e)
+            except TimeoutError:
+                logger.debug("Timed out reading Arbiter error response")
     except Exception as e:
         logger.error("Arbiter registration error: %s", e)
         return ArbiterResponse(raw={"error": str(e)})
 
     required = data.get("HUMAN_GATE") == "required"
     if failure is not None and not required:
+        logger.error("Arbiter registration failed: %s", failure)
         return ArbiterResponse(raw={"error": failure})
 
     def summary(name: str) -> dict:
