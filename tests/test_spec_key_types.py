@@ -5,10 +5,13 @@ from __future__ import annotations
 import argparse
 from collections import OrderedDict, deque
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from enum import IntEnum
 import json
 from pathlib import Path
 import re
+from zoneinfo import ZoneInfo
 
 import pytest
 import yaml
@@ -19,6 +22,7 @@ from pact.config import GlobalConfig, load_project_config, resolve_environment
 from pact.readiness import (
     BuildSpec,
     BuildSpecError,
+    ReadinessLevel,
     apply_build_spec,
     dump_build_spec,
     load_build_spec,
@@ -186,6 +190,81 @@ def test_dump_normalizes_values_and_preserves_keys(project):
     apply_build_spec(project, spec)
     assert yaml.safe_load((project / "build_spec.yaml").read_bytes()) == dumped
     assert yaml.safe_load((project / "pact.yaml").read_bytes())["custom"] == dumped["config"]["custom"]
+
+
+@pytest.mark.parametrize("key", [ReadinessLevel.BASIC, "basic"], ids=["enum", "text"])
+def test_apply_metadata_label_twice(project, key):
+    spec = BuildSpec(metadata={"labels": {key: "sample"}})
+    expected = {"labels": {"basic": "sample"}}
+    assert json.loads(spec.model_dump_json())["metadata"] == expected
+    tracked = project / "build_spec.yaml"
+    apply_build_spec(project, spec)
+    original = tracked.read_bytes()
+    assert load_build_spec(tracked).metadata == expected
+    apply_build_spec(project, spec)
+    assert tracked.read_bytes() == original
+    assert yaml.safe_load((project / "pact.yaml").read_bytes())["budget"] == 10
+
+
+@pytest.mark.parametrize("key,spelling", [
+    (Path("sample"), "sample"),
+    (Decimal("1.20"), "1.20"),
+    (("item", 2), "item,2"),
+    ((), ""),
+    (float("inf"), "inf"),
+    (float("-inf"), "-inf"),
+    (float("nan"), "nan"),
+])
+def test_metadata_key_uses_inspected_spelling(project, key, spelling):
+    spec = BuildSpec(metadata={"labels": {key: "sample"}})
+    expected = {"labels": {spelling: "sample"}}
+    assert json.loads(spec.model_dump_json())["metadata"] == expected
+    apply_build_spec(project, spec)
+    assert load_build_spec(project / "build_spec.yaml").metadata == expected
+
+
+def test_existing_project_keeps_native_infinity_key(project):
+    config = project / "pact.yaml"
+    config.write_text('custom: {.inf: number, "inf": text}\n')
+    apply_build_spec(project, BuildSpec())
+    assert yaml.safe_load(config.read_bytes())["custom"] == {float("inf"): "number", "inf": "text"}
+
+
+def test_timestamp_key_with_offset_seconds_reloads(project):
+    key = datetime(2022, 1, 1, tzinfo=timezone(timedelta(seconds=75)))
+    apply_build_spec(project, BuildSpec(metadata={"labels": {key: "sample"}}))
+    labels = load_build_spec(project / "build_spec.yaml").metadata["labels"]
+    assert labels == {"2022-01-01T00:00:00+00:01:15": "sample"}
+
+
+def test_clock_change_keys_remain_distinct(project):
+    local = datetime(2022, 11, 6, 1, 30, tzinfo=ZoneInfo("America/Chicago"))
+    utc = local.astimezone(timezone.utc)
+    labels = {local: "local", utc: "utc"}
+    assert len(labels) == 2
+    apply_build_spec(project, BuildSpec(metadata={"labels": labels}))
+    saved = load_build_spec(project / "build_spec.yaml").metadata["labels"]
+    assert saved == {local.isoformat(): "local", utc: "utc"}
+
+
+def test_numeric_enum_and_text_keys_stay_distinct(project):
+    class Count(IntEnum):
+        ZERO = 0
+
+    spec = BuildSpec(config={"custom": {Count.ZERO: "numeric", "0": "text"}})
+    apply_build_spec(project, spec)
+    _assert_keys(load_build_spec(project / "build_spec.yaml").config["custom"], 0, "0")
+    _assert_keys(yaml.safe_load((project / "pact.yaml").read_bytes())["custom"], 0, "0")
+
+
+def test_normalized_key_conflict_leaves_project_unchanged(project):
+    labels = {Path("sample"): "first", "sample": "second"}
+    with pytest.raises(BuildSpecError) as error:
+        apply_build_spec(project, BuildSpec(metadata={"labels": labels}))
+    assert repr(Path("sample")) in str(error.value)
+    assert str(error.value).count("sample") >= 2
+    assert (project / "pact.yaml").read_bytes() == b"budget: 10\n"
+    assert not (project / "build_spec.yaml").exists()
 
 
 @pytest.mark.parametrize("mapping", [dict, OrderedDict])

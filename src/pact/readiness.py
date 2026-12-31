@@ -22,6 +22,7 @@ import tempfile
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, is_dataclass
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -260,6 +261,11 @@ def _spec_value(value: Any) -> Any:
     return value
 
 
+def _json_key(key: Any) -> str:
+    """Use Pydantic's mapping-key spelling without combining distinct entries."""
+    return next(iter(to_jsonable_python({key: None})))
+
+
 def _json_spec_keys(value: Any) -> Any:
     """Keep text keys verbatim and qualify other keys only on JSON name conflicts."""
     value = _spec_value(value)
@@ -269,7 +275,7 @@ def _json_spec_keys(value: Any) -> Any:
         for key, item in value.items():
             name = key
             if not isinstance(key, str):
-                name = next(iter(to_jsonable_python({key: None})))
+                name = _json_key(key)
                 if name in reserved:
                     name = f"{type(key).__name__}:{name}"
                     while name in reserved:
@@ -563,11 +569,34 @@ def load_build_spec(path: str | Path) -> BuildSpec:
 class _SpecDumper(yaml.SafeDumper):
     """Keep native YAML containers and normalize unsupported values individually."""
 
+    def _mapping_key(self, key):
+        if isinstance(key, datetime) and key.tzinfo is not None:
+            # YAML timestamps only support whole-minute offsets and lose the
+            # zone's fold information, which can make two keys compare equal.
+            offset = key.utcoffset()
+            if offset is not None and (
+                offset % timedelta(minutes=1) or offset != key.replace(fold=1 - key.fold).utcoffset()
+            ):
+                return key.isoformat()
+        if type(key) in self.yaml_representers and not isinstance(key, tuple):
+            return key
+        # Numeric subclasses still need numeric tags. Tuples would load as
+        # unhashable lists, so use their JSON key spelling like other fallbacks.
+        try:
+            return to_jsonable_python(key) if isinstance(key, (int, float)) else _json_key(key)
+        except (TypeError, ValueError) as exc:
+            raise yaml.representer.RepresenterError("cannot represent mapping key", key) from exc
+
     def represent_mapping(self, tag, mapping, flow_style=None):
-        for key in mapping:
-            if type(key) not in self.yaml_representers:
-                raise yaml.representer.RepresenterError("cannot represent mapping key", key)
-        node = super().represent_mapping(tag, mapping, flow_style)
+        items = []
+        originals = {}
+        for key, value in mapping.items():
+            normalized = self._mapping_key(key)
+            if normalized in originals:
+                raise BuildSpecError(f"Conflicting mapping keys {originals[normalized]!r} and {key!r}")
+            originals[normalized] = key
+            items.append((normalized, value))
+        node = super().represent_mapping(tag, items, flow_style)
         # Distinct Python keys (for example two NaNs) can emit the same YAML scalar.
         seen = set()
         for key_node, _ in node.value:
@@ -595,12 +624,21 @@ class _SpecDumper(yaml.SafeDumper):
 _SpecDumper.add_representer(None, _SpecDumper.represent_other)
 
 
+class _TrackedSpecDumper(_SpecDumper):
+    def _mapping_key(self, key):
+        # Only the build spec loader rejects non-finite numbers. Leave native
+        # keys in an existing pact.yaml alone.
+        if isinstance(key, float) and not math.isfinite(key):
+            return _json_key(key)
+        return super()._mapping_key(key)
+
+
 def dump_build_spec(spec: BuildSpec) -> str:
     """Render a build spec as YAML."""
 
     data = spec.model_dump(mode="json", exclude={"config", "metadata"})
     data.update(config=spec.config, metadata=spec.metadata)
-    return yaml.dump(data, Dumper=_SpecDumper, sort_keys=False)
+    return yaml.dump(data, Dumper=_TrackedSpecDumper, sort_keys=False)
 
 
 def _atomic_write_text(path: Path, content: str | bytes) -> None:
