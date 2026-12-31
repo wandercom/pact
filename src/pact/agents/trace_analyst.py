@@ -30,6 +30,22 @@ Diagnosis categories: implementation_bug, contract_bug, glue_bug, design_bug.
 Be precise — identify the specific component and function where divergence occurs."""
 
 
+def _format_traces(io_traces: list[IOTrace]) -> str:
+    """Show calls in recorded order, with descendants beneath each caller."""
+    lines = []
+    pending = [(trace, 1) for trace in reversed(io_traces)]
+    while pending:
+        trace, depth = pending.pop()
+        indent = "  " * depth
+        lines.append(
+            f"{indent}- {trace.component_id}.{trace.function}: "
+            f"inputs={trace.inputs} -> output={trace.output}"
+            + (f" ERROR: {trace.error}" if trace.error else "")
+        )
+        pending.extend((child, depth + 1) for child in reversed(trace.sub_traces))
+    return "\n".join(lines) or "  No observed trace is available."
+
+
 async def analyze_trace(
     agent: AgentBase,
     parent_contract: ComponentContract,
@@ -44,12 +60,7 @@ async def analyze_trace(
     Returns:
         Tuple of (diagnosis, research, plan).
     """
-    trace_summary = "\n".join(
-        f"  - {t.component_id}.{t.function}: "
-        f"inputs={t.inputs} -> output={t.output}"
-        + (f" ERROR: {t.error}" if t.error else "")
-        for t in io_traces
-    )
+    trace_summary = _format_traces(io_traces)
 
     child_summary = "\n".join(
         f"  - {cid}: {c.name} ({len(c.functions)} functions)"

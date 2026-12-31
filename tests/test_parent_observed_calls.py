@@ -1,0 +1,324 @@
+"""Parent diagnosis must use only the failing test's observed calls."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import inspect
+import re
+import string
+from copy import deepcopy
+from email.message import Message
+from types import MappingProxyType
+from unittest.mock import patch
+
+import pytest
+
+from pact.agents.trace_analyst import analyze_trace
+from pact.diagnoser import determine_recovery_action, diagnose_failure
+from pact.schemas import (
+    FieldSpec,
+    FunctionContract,
+    IOTrace,
+    PlanEvaluation,
+    ResearchReport,
+    TestFailure,
+    TestResults,
+    TraceDiagnosis,
+)
+from pact.test_harness import parse_vitest_output
+from tests.test_agent_fence_order import recording_agent as recording_agent
+from tests.test_project import tmp_project as tmp_project
+from tests.test_standards import _make_contract
+from tests.test_wavefront import _make_tree
+
+
+@pytest.fixture
+def bag(tmp_project):
+    tree = _make_tree([
+        ("bag", "", ["scale", "label"]),
+        ("scale", "bag", []),
+        ("label", "bag", []),
+    ])
+    tree.nodes["scale"].implementation_status = "failed"
+    tree.nodes["label"].implementation_status = "tested"
+    tmp_project.save_tree(tree)
+    tmp_project.save_contract(_make_contract("bag", dependencies=["scale", "label"]))
+    for cid, functions in [
+        ("scale", [("weigh", "count", "Weigh a bag")]),
+        ("label", [("format", "unit", "Format a label"), ("print", "text", "Print a label")]),
+    ]:
+        tmp_project.save_contract(_make_contract(cid, functions=[
+            FunctionContract(
+                name=name, description=description,
+                inputs=[FieldSpec(name=arg, type_ref="str")], output_type="str",
+            ) for name, arg, description in functions
+        ]))
+    return tmp_project
+
+
+def _failures(*ids):
+    details = [
+        TestFailure(test_id=name, test_description=f"Check {name}", error_message="Wrong total")
+        for name in ids
+    ]
+    return TestResults(total=len(ids), failed=len(ids), failure_details=details)
+
+
+def _weigh(output, count="3"):
+    return IOTrace(component_id="scale", function="weigh", inputs={"count": count}, output=output)
+
+
+@pytest.fixture
+def diagnose(bag, recording_agent):
+    agent, assess = recording_agent
+    contracts = bag.load_all_contracts()
+    children = {cid: contracts[cid] for cid in ("scale", "label")}
+
+    def run(expected, *, results=None, test_id="bag_total", revise=False, **kwargs):
+        if results is None:
+            results = _failures("bag_total")
+        diagnosis = TraceDiagnosis(
+            failing_test=test_id, root_cause="glue_bug", component_id="bag",
+            explanation="Wrong count", suggested_fix="Forward the count",
+        )
+        replies: list[ResearchReport | PlanEvaluation | TraceDiagnosis] = [
+            ResearchReport(task_summary="Bag total", recommended_approach="Compare counts"),
+        ]
+        if revise:
+            replies.append(PlanEvaluation(
+                plan_summary="Inspect calls", decision="revise", revision_notes="Check order",
+            ))
+        replies.extend([PlanEvaluation(plan_summary="Inspect calls"), diagnosis])
+        assess.side_effect = [(reply, 100, 20) for reply in replies]
+
+        # Observe the handoff while still exercising the real analyst and planner.
+        before = deepcopy(expected)
+        with patch("pact.diagnoser.analyze_trace", wraps=analyze_trace) as analyst:
+            result = asyncio.run(diagnose_failure(agent, bag, "bag", results, **kwargs))
+        analyst.assert_awaited_once()
+        call = analyst.await_args
+        args = inspect.signature(analyze_trace).bind(*call.args, **call.kwargs).arguments
+        assert args["failing_test"].test_id == test_id
+        assert args["child_contracts"] == children
+        assert args["io_traces"] == before
+        assert result == diagnosis
+        assert determine_recovery_action(result) == "reglue"
+        record, = bag.load_design_doc().failure_history
+        assert (record.component_id, record.failure_type) == ("bag", "glue_bug")
+        assert record.description == diagnosis.explanation
+        assert record.resolution == diagnosis.suggested_fix
+
+        calls = assess.await_args_list
+        assert [c.args[0] for c in calls] == [type(reply) for reply in replies]
+        prompts = [c.args[1] for c in calls]
+        assert f"  ID: {test_id}\n" in prompts[-1]
+        if revise:
+            assert "Check order" in prompts[2]
+        return prompts
+
+    return run
+
+
+def _traces(prompt):
+    _, body = re.split(r"\nI/O [Tt]races:", prompt)
+    return body.removeprefix("\n").partition("\n\n")[0]
+
+
+def _assert_weights(prompts, *pairs):
+    expected = [
+        f"  - scale.weigh: inputs={{'count': '{count}'}} -> output={weight}"
+        for count, weight in pairs
+    ]
+    for prompt in prompts:
+        assert _traces(prompt).splitlines() == expected
+        assert prompt.count("inputs=") == len(expected)
+
+
+def _assert_missing(prompts):
+    for prompt in prompts:
+        body = _traces(prompt).lower()
+        assert re.search(r"\b(no|none|missing|unavailable|absent|not|without|zero|0)\b", body)
+        assert re.search(r"\b(observ\w*|traces?|calls?|record\w*|captur\w*|none)\b", body)
+        assert "scale." not in body and "label." not in body
+        assert "inputs=" not in prompt
+        assert "(all)" not in prompt
+        assert "ERROR:" not in prompt
+        assert "failed" not in body
+    for prompt in prompts[:-1]:
+        assert "  - scale: Scale (1 functions)" in prompt
+        assert "  - label: Label (2 functions)" in prompt
+    assert "Test contract for scale" in prompts[-1]
+    assert "Test contract for label" in prompts[-1]
+
+
+def test_first_failure_wins_over_mapping_order(bag, diagnose):
+    total = [_weigh("12")]
+    prompts = diagnose(
+        total, results=_failures("bag_total", "bag_empty"),
+        traces_by_test_id={"bag_empty": [_weigh("0", "0")], "bag_total": total},
+    )
+    _assert_weights(prompts, ("3", "12"))
+    assert list(inspect.signature(diagnose_failure).parameters)[-1] == "traces_by_test_id"
+    learning, = bag.load_learnings()
+    assert (learning["category"], learning["component_id"]) == ("failure_mode", "bag")
+    audit, = bag.load_audit()
+    assert audit["action"] == "diagnosis"
+    assert "bag: glue_bug" in audit["detail"]
+
+
+@pytest.mark.parametrize("upper", [[_weigh("12")], [], None], ids=["present", "empty", "absent"])
+def test_vitest_uses_the_exact_pair_even_when_lookup_ignores_case(diagnose, upper):
+    results = parse_vitest_output("× BAG_TOTAL\n× bag_total", "")
+    assert [f.test_id for f in results.failure_details] == ["BAG_TOTAL", "bag_total"]
+    message = Message()
+    message["bag_total"] = [_weigh("0", "0")]
+    if upper is not None:
+        message["BAG_TOTAL"] = upper
+    # Message.items() retains both pairs, but indexing returns the first one.
+    prompts = diagnose(
+        upper or [], results=results, test_id="BAG_TOTAL", revise=True,
+        traces_by_test_id=MappingProxyType(message),
+    )
+    if upper:
+        _assert_weights(prompts, ("3", "12"))
+    else:
+        _assert_missing(prompts)
+
+
+def test_aggregate_only_when_failure_details_are_absent(diagnose):
+    aggregate = [_weigh("24")]
+    prompts = diagnose(
+        aggregate, results=TestResults(total=1, failed=1), test_id="aggregate",
+        traces_by_test_id={"bag_total": [_weigh("9")], "aggregate": aggregate},
+    )
+    _assert_weights(prompts, ("3", "24"))
+
+
+@pytest.mark.parametrize("last_count", ["3", "4"], ids=["identical-call", "distinct-input"])
+def test_revised_plan_keeps_repeated_calls_in_order(diagnose, last_count):
+    calls = [_weigh("12"), _weigh("17"), _weigh("12", last_count)]
+    prompts = diagnose(calls, traces_by_test_id={"bag_total": calls}, revise=True)
+    _assert_weights(prompts, ("3", "12"), ("3", "17"), (last_count, "12"))
+
+
+def test_descendants_follow_their_caller_with_only_the_recorded_error(diagnose):
+    calls = [
+        IOTrace(component_id="pack", function="prepare", output="ready", sub_traces=[
+            IOTrace(
+                component_id="label", function="format", inputs={"unit": ""}, error="missing unit",
+            ),
+            IOTrace(component_id="label", function="print", output="printed", sub_traces=[
+                IOTrace(
+                    component_id="ink", function="check", inputs={"color": "red"}, output="full",
+                ),
+            ]),
+        ]),
+        IOTrace(component_id="pack", function="close", output="closed"),
+    ]
+    for prompt in diagnose(calls, traces_by_test_id={"bag_total": calls}, revise=True):
+        lines = _traces(prompt).splitlines()
+        assert [line.lstrip() for line in lines] == [
+            "- pack.prepare: inputs={} -> output=ready",
+            "- label.format: inputs={'unit': ''} -> output= ERROR: missing unit",
+            "- label.print: inputs={} -> output=printed",
+            "- ink.check: inputs={'color': 'red'} -> output=full",
+            "- pack.close: inputs={} -> output=closed",
+        ]
+        prepare, fmt, printing, ink, close = [len(line) - len(line.lstrip()) for line in lines]
+        assert prepare == close < fmt == printing < ink
+        assert prompt.count("missing unit") == 1
+
+
+@pytest.mark.parametrize("mapping", [
+    pytest.param(None, id="omitted"),
+    pytest.param({}, id="empty-mapping"),
+    pytest.param({"bag_empty": [_weigh("0", "0")], "aggregate": [_weigh("24")]}, id="no-match"),
+    pytest.param({"bag_total ": [_weigh("9")]}, id="trailing-space"),
+    pytest.param({"bag_total": [], "bag_empty": [_weigh("0", "0")]}, id="empty-list"),
+])
+def test_no_observations_do_not_turn_child_statuses_into_calls(diagnose, mapping):
+    options = {} if mapping is None else {"traces_by_test_id": mapping}
+    _assert_missing(diagnose([], **options))
+
+
+def test_surrogate_pair_and_single_character_remain_distinct_inputs(diagnose):
+    inputs = {"\ud83d\udce6": "3", "\U0001f4e6": "4"}
+    calls = [IOTrace(component_id="scale", function="weigh", inputs=inputs, output="12")]
+    for prompt in diagnose(calls, traces_by_test_id={"bag_total": calls}):
+        line = _traces(prompt)
+        assert line == f"  - scale.weigh: inputs={inputs} -> output=12"
+        encoded = line.split("inputs=", 1)[1].split(" -> output=", 1)[0]
+        assert ast.literal_eval(encoded) == inputs
+
+
+def test_leaf_diagnosis_stays_local_with_observations(bag, recording_agent):
+    agent, assess = recording_agent
+    result = asyncio.run(diagnose_failure(
+        agent, bag, "scale", _failures("scale_count"), parent_id="bag",
+        traces_by_test_id={"scale_count": [_weigh("12")]},
+    ))
+    assess.assert_not_awaited()
+    assert result.failing_test == "scale_count"
+    assert result.root_cause == "implementation_bug"
+    assert determine_recovery_action(result) == "reimplement"
+    record, = bag.load_design_doc().failure_history
+    assert (record.component_id, record.failure_type) == ("scale", "implementation_bug")
+
+
+def _original_prompts(contracts, output):
+    """The original flat prompts, including the recording backend's plan prefix."""
+    line = "  - scale.weigh: inputs={'count': '3'} -> output=" + output
+    task = (
+        "Diagnose integration failure in 'Bag'.\nFailing test: Check bag_total\n"
+        "Error: Wrong total\nChildren:\n  - scale: Scale (1 functions)\n"
+        "  - label: Label (2 functions)\nI/O traces:\n" + line
+    )
+    research = (
+        f"You are about to: {task}\n\n"
+        "Role-specific focus: Focus on debugging methodologies, common integration failure "
+        "patterns, tracing strategies, contract composition issues.\n\n"
+        "Before beginning, research best practices:\n"
+        "1. What are established patterns for this kind of work?\n"
+        "2. What are common pitfalls?\n"
+        "3. What standards, conventions, or idioms should be followed?\n"
+        "4. Are there existing implementations or libraries that should be referenced?\n"
+        "5. What edge cases are frequently missed?\n\nProduce a concise research report."
+    )
+    plan = (
+        "Research findings:\n\n\nRecommended approach from research: Compare counts\n\n"
+        f"Task: {task}\n\nCurrent plan (attempt 1):\nDiagnosis plan:\n"
+        "- Check each child's I/O against its contract\n"
+        "- Find first divergence point\n"
+        "- Classify as implementation_bug, contract_bug, glue_bug, or design_bug\n"
+        "- Approach: Compare counts\n\nEvaluate this plan:\n"
+        "1. Is this the most efficient approach? (efficiency)\n"
+        "2. Does it comply with the best practices identified? (compliance)\n"
+        "3. What risks remain? (risk)\n4. Decision: proceed, revise, or escalate?\n\n"
+        "If revising, explain what to change in revision_notes."
+    )
+    parent = contracts["bag"].model_dump_json(indent=2)
+    children = {cid: contracts[cid].model_dump_json(indent=2) for cid in ("scale", "label")}
+    diagnosis = (
+        f"Diagnose this integration failure.\n\nParent contract:\n{parent}\n\n"
+        f"Child contracts:\n{children}\n\nFailing test:\n"
+        "  ID: bag_total\n  Description: Check bag_total\n  Error: Wrong total\n\n"
+        f"I/O Traces:\n{line}\n\nResearch findings: Compare counts\n\n"
+        "Determine:\n1. The root_cause category\n2. Which component_id is responsible\n"
+        "3. A clear explanation of what went wrong\n4. A suggested fix"
+    )
+    return research, plan, diagnosis
+
+
+def test_large_flat_output_preserves_every_prompt_byte(bag, diagnose):
+    output = (
+        string.punctuation
+        + 7 * "".join(chr(i) for i in range(0x80, 0x800) if chr(i).isprintable())
+        + 6 * "".join(chr(i) for i in range(0x800, 0x10000) if chr(i).isprintable())
+        + "x" * 55_176
+    )
+    expected = _original_prompts(bag.load_all_contracts(), output)
+    calls = [_weigh(output)]
+    prompts = diagnose(calls, traces_by_test_id={"bag_total": calls})
+    for actual, original in zip(prompts, expected, strict=True):
+        assert actual.encode("utf-8") == original.encode("utf-8")
