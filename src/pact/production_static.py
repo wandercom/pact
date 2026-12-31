@@ -51,7 +51,19 @@ _OPENAPI_NAMES = {
     "swagger.yaml",
     "swagger.yml",
 }
-_OPENAPI_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
+_OPENAPI_METHODS = {
+    "get",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "head",
+    "options",
+    "trace",
+    "query",
+}
+# Names in OpenAPI 3.2 additionalOperations are HTTP method tokens.
+_HTTP_METHOD_RE = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
 _MANIFEST_NAMES = {
     "pyproject.toml",
     "package.json",
@@ -149,6 +161,14 @@ def _operations(spec: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         for method, operation in path_item.items():
             if not isinstance(method, str) or method.lower() not in _OPENAPI_METHODS:
+                continue
+            if isinstance(operation, dict):
+                operations.append(operation)
+        additional = path_item.get("additionalOperations")
+        if not isinstance(additional, dict):
+            continue
+        for method, operation in additional.items():
+            if not isinstance(method, str) or not _HTTP_METHOD_RE.fullmatch(method):
                 continue
             if isinstance(operation, dict):
                 operations.append(operation)

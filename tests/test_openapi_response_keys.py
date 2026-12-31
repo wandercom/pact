@@ -16,6 +16,10 @@ _WITH_RETRY_AFTER = {
     "description": "rate limited",
     "headers": {"Retry-After": {"schema": {"type": "integer"}}},
 }
+_WITH_LOWERCASE_RETRY_AFTER = {
+    "description": "wait",
+    "headers": {"retry-after": {"schema": {"type": "integer"}}},
+}
 _WITHOUT_RETRY_AFTER = {"description": "rate limited"}
 
 
@@ -23,9 +27,11 @@ def _rate_limit_result(
     root: Path,
     paths: dict,
     filename: str = "openapi.yaml",
+    *,
+    version: str = "3.0.3",
 ) -> StaticCheckResult:
     spec = {
-        "openapi": "3.0.3",
+        "openapi": version,
         "info": {"title": "API", "version": "1"},
         "paths": paths,
     }
@@ -220,3 +226,97 @@ def test_trace_route_and_paths_extension_are_distinct(
     result = _rate_limit_result(tmp_path, paths)
 
     assert result.status == expected
+
+
+@pytest.mark.parametrize("method", ["query", "QuErY", "post"])
+def test_openapi_32_missing_retry_after_on_same_path(
+    tmp_path: Path,
+    method: str,
+) -> None:
+    (tmp_path / "openapi.yaml").write_text(
+        "{openapi: 3.2.0, info: {title: Garden, version: '1'}, security: [{}], "
+        "paths: {/seeds: {get: {responses: {'429': {description: wait, headers: "
+        "{retry-after: {schema: {type: integer}}}}}}, "
+        f"{method}: "
+        "{responses: {'429': {description: wait}}}}}}"
+    )
+
+    results = run_static_checks(tmp_path)
+
+    assert _result(results, "static.openapi_error_responses").status == "pass"
+    result = _result(results, "static.openapi_rate_limit_shape")
+    assert isinstance(result, StaticCheckResult)
+    assert result.evidence == ["openapi.yaml"]
+    _assert_missing_retry_after(result)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [_WITH_RETRY_AFTER, _WITH_LOWERCASE_RETRY_AFTER],
+    ids=["canonical", "lowercase"],
+)
+def test_openapi_32_documented_query_ignores_extension(
+    tmp_path: Path,
+    response: dict,
+) -> None:
+    methods = {
+        "get": {"responses": {"429": response}},
+        "query": {"responses": {429: _WITH_RETRY_AFTER}},
+        "x-query": {"responses": {"429": _WITHOUT_RETRY_AFTER}},
+    }
+
+    result = _rate_limit_result(tmp_path, {"/seeds": methods}, version="3.2.0")
+
+    assert result.status == "pass"
+    assert result.severity == "info"
+    assert result.evidence == ["openapi.yaml"]
+
+
+@pytest.mark.parametrize(
+    ("method", "code"),
+    [("PROPFIND", "429"), ("PROPFIND", 429), ("M-SEARCH", 429)],
+    ids=["quoted", "numeric", "hyphenated"],
+)
+def test_openapi_32_checks_each_additional_operation(
+    tmp_path: Path,
+    method: str,
+    code: str | int,
+) -> None:
+    methods = {
+        "get": {"responses": {"429": _WITH_LOWERCASE_RETRY_AFTER}},
+        "additionalOperations": {
+            "COPY": {"responses": {"429": _WITH_RETRY_AFTER}},
+            method: {"responses": {code: _WITHOUT_RETRY_AFTER}},
+        },
+    }
+
+    result = _rate_limit_result(tmp_path, {"/seeds": methods}, version="3.2.0")
+
+    assert result.evidence == ["openapi.yaml"]
+    _assert_missing_retry_after(result)
+
+
+def test_openapi_32_documented_additional_operation_only(tmp_path: Path) -> None:
+    additional = {
+        "PROPFIND": {"responses": {429: _WITH_RETRY_AFTER}},
+        "MOVE": None,
+        None: {"responses": {429: _WITHOUT_RETRY_AFTER}},
+        "": {"responses": {429: _WITHOUT_RETRY_AFTER}},
+    }
+    methods = {"additionalOperations": additional}
+
+    result = _rate_limit_result(tmp_path, {"/seeds": methods}, version="3.2.0")
+
+    assert result.status == "pass"
+
+
+@pytest.mark.parametrize("name", ["GET /seeds", "COPY ", "plant/id"])
+def test_openapi_32_ignores_invalid_method_name(tmp_path: Path, name: str) -> None:
+    methods = {
+        "get": {"responses": {"429": _WITH_RETRY_AFTER}},
+        "additionalOperations": {name: {"responses": {"429": _WITHOUT_RETRY_AFTER}}},
+    }
+
+    result = _rate_limit_result(tmp_path, {"/seeds": methods}, version="3.2.0")
+
+    assert result.status == "pass"
