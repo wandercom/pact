@@ -204,15 +204,22 @@ def _document_schemas(spec: dict[str, Any]) -> Iterator[Any]:
                 yield from value.values()
             elif key in {"schema", "itemSchema"}:
                 yield value
-            elif isinstance(value, dict) and (node is components or key in {"headers", "content"}):
-                # A component or header name can itself be "example" or "schema".
+            elif isinstance(value, dict) and (
+                node is components or key in {
+                    "headers", "content", "encoding", "webhooks", "callbacks",
+                    "additionalOperations",
+                }
+            ):
+                # Map entries can be named "example" or "schema" without being keywords.
                 pending.extend(value.values())
             else:
                 pending.append(value)
 
 
-def _schema_anchors(root: dict[str, Any]) -> dict[str, Any]:
+def _schema_anchors(root: dict[str, Any], cache: dict[int, dict[str, Any]]) -> dict[str, Any]:
     """Index one resource without applying unused definitions or entering nested resources."""
+    if id(root) in cache:
+        return cache[id(root)]
     pending = [root] if "$id" in root else list(_document_schemas(root))
     seen: set[int] = set()
     anchors: dict[str, Any] = {}
@@ -229,11 +236,13 @@ def _schema_anchors(root: dict[str, Any]) -> dict[str, Any]:
                 # A duplicate name in the same resource is ambiguous.
                 anchors[name] = node if name not in anchors else None
         pending.extend(_schema_children(node, include_defs=True))
+    cache[id(root)] = anchors
     return anchors
 
 
 def _local_ref(
     root: dict[str, Any], ref: object, *, anchors: dict[int, dict[str, Any]] | None = None,
+    dynamic_scope: tuple[dict[str, Any], ...] = (),
 ) -> tuple[Any, dict[str, Any]]:
     """Return the target and its fragment base without loading another document."""
     if not isinstance(ref, str) or not ref.startswith("#"):
@@ -244,9 +253,14 @@ def _local_ref(
     try:
         pointer = unquote(ref[1:], errors="strict")
         if anchors is not None and re.fullmatch(r"[A-Za-z_][A-Za-z0-9._-]*", pointer):
-            if id(root) not in anchors:
-                anchors[id(root)] = _schema_anchors(root)
-            return anchors[id(root)].get(pointer), root
+            target = _schema_anchors(root, anchors).get(pointer)
+            # Only a matching local dynamic anchor can be rebound by an outer resource.
+            if target is not None and target.get("$dynamicAnchor") == pointer:
+                for resource in dynamic_scope:
+                    outer = _schema_anchors(resource, anchors).get(pointer)
+                    if outer is not None and outer.get("$dynamicAnchor") == pointer:
+                        return outer, resource
+            return target, root
         if not pointer.startswith("/") or re.search(r"~(?![01])", pointer):
             return None, root
         for part in pointer[1:].split("/"):
@@ -255,10 +269,11 @@ def _local_ref(
                 node = node[key]
             elif isinstance(node, list) and re.fullmatch(r"0|[1-9][0-9]*", key):
                 node = node[int(key)]
-            elif isinstance(node, dict) and key.isdecimal():
-                # YAML can also have unquoted keys. An integer lookup would match floats.
+            elif isinstance(node, dict) and re.match(r"-?[0-9]", key):
+                # Compare numeric YAML keys as text so 429 and 429.0 stay distinct.
                 node = next(
-                    (v for k, v in node.items() if isinstance(k, int) and str(k) == key), None
+                    (v for k, v in node.items() if type(k) in (int, float) and str(k) == key),
+                    None,
                 )
             else:
                 return None, root
@@ -274,15 +289,16 @@ def _valid_schema_refs(spec: dict[str, Any], schema: Any, active: set[int]) -> b
     """Follow applied schemas and their refs, ignoring literals and unused definitions."""
     version = spec.get("openapi")
     json_schema = isinstance(version, str) and version.startswith(("3.1.", "3.2."))
+    ref_keys = ("$ref", "$dynamicRef") if json_schema else ("$ref",)
     anchors: dict[int, dict[str, Any]] | None = {} if json_schema else None
-    pending = [(schema, spec, False)]
-    checked: set[tuple[int, int]] = set()
+    scope: tuple[dict[str, Any], ...] = ()
+    pending = [(schema, spec, scope, False)]
+    checked: set[tuple[int, ...]] = set()
     while pending:
-        node, root, leaving = pending.pop()
+        node, root, scope, leaving = pending.pop()
         identity = id(node)
         if leaving:
             active.remove(identity)
-            checked.add((identity, id(root)))
             continue
         if json_schema and isinstance(node, bool):
             continue
@@ -292,18 +308,32 @@ def _valid_schema_refs(spec: dict[str, Any], schema: Any, active: set[int]) -> b
             if not isinstance(node["$id"], str):
                 return False
             root = node
-        if (identity, id(root)) in checked:
+        if not scope or scope[-1] is not root:
+            scope = (*scope, root)
+        # A shared schema can resolve a dynamic anchor differently on another path.
+        context = (identity, *map(id, scope))
+        if context in checked:
             continue
+        checked.add(context)
         # Only a return to the current path is a cycle. Siblings may share a target.
         active.add(identity)
-        pending.append((node, root, True))
-        if "$ref" in node:
-            target, base = _local_ref(root, node["$ref"], anchors=anchors)
-            pending.append((target, base, False))
-            # In 3.0 this is a Reference Object, whose siblings are ignored.
-            if isinstance(version, str) and version.startswith("3.0."):
+        pending.append((node, root, scope, True))
+        for key in ref_keys:
+            if key not in node:
                 continue
-        pending.extend((child, root, False) for child in _schema_children(node))
+            ref = node[key]
+            if root is not spec and ref in ("", "#"):
+                # An empty reference or fragment selects the identified schema resource.
+                target, base = root, root
+            else:
+                target, base = _local_ref(
+                    root, ref, anchors=anchors, dynamic_scope=scope if key == "$dynamicRef" else (),
+                )
+            pending.append((target, base, scope, False))
+        # In 3.0 this is a Reference Object, whose siblings are ignored.
+        if "$ref" in node and isinstance(version, str) and version.startswith("3.0."):
+            continue
+        pending.extend((child, root, scope, False) for child in _schema_children(node))
     return True
 
 

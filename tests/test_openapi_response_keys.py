@@ -242,6 +242,41 @@ def test_validate_command_exits_one_for_missing_nested_schema(rushes_pack: Path,
     assert errors == [RATE_LIMIT]
 
 
+@pytest.mark.parametrize("components, passed", [
+    pytest.param({"schemas": {"Delay": {"type": "integer"}}}, True, id="valid"),
+    pytest.param({}, False, id="missing"),
+    pytest.param({"schemas": {"Delay": {"$dynamicRef": DELAY}}}, False, id="cycle"),
+    pytest.param({"schemas": {"Delay": {"$dynamicRef": EXTERNAL + DELAY}}}, False, id="external"),
+])
+def test_nested_dynamic_ref_controls_production_validation(
+    tmp_path: Path, capsys, no_external_lookup, components: dict, passed: bool,
+) -> None:
+    initialize_production_pack(tmp_path)
+    schema = {"allOf": [{"type": "integer"}, {"allOf": [{"$dynamicRef": DELAY}]}]}
+    wait = {"description": "wait", "headers": {"Retry-After": {"schema": schema}}}
+    spec = {
+        "openapi": "3.1.2",
+        "info": {"title": "Pond", "version": "1"},
+        "paths": {"/rushes": _get({"429": {"$ref": WAIT}})},
+        "components": {
+            "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
+            "responses": {"Wait": wait},
+            **components,
+        },
+    }
+    (tmp_path / "openapi.json").write_text(json.dumps(spec))
+    _make_ready_pack(tmp_path)
+
+    results = run_static_checks(tmp_path)
+    if passed:
+        _assert_rate_limit(results, "pass", "info", "openapi.json")
+    else:
+        _assert_rate_limit(results, "fail", "warning", "openapi.json")
+    report = _validate(tmp_path, capsys, passed=passed)
+    errors = [f["item_id"] for f in report["findings"] if f["severity"] == "error"]
+    assert errors == ([] if passed else [RATE_LIMIT])
+
+
 @pytest.mark.parametrize("headers", [
     pytest.param({}, id="missing-header-target"),
     pytest.param({"Delay": None}, id="null-header-target"),
@@ -347,6 +382,127 @@ def test_schema_fragments_use_the_enclosing_resource(
     _assert_rate_limit(run_static_checks(tmp_path), "pass", "info")
 
 
+@pytest.mark.parametrize("keyword", ["$ref", "$dynamicRef"])
+@pytest.mark.parametrize("ref", ["#", "", "#/$defs/Seconds"])
+def test_fragment_in_definition_can_select_resource_root(
+    tmp_path: Path, keyword: str, ref: str,
+) -> None:
+    delay = {
+        "$id": "urn:pond:delay",
+        "type": "integer",
+        "$defs": {"Wait": {keyword: ref}, "Seconds": {"type": "integer"}},
+    }
+    schema = {"$ref": f"{DELAY}/$defs/Wait"}
+    paths = {"/ponds": _get({"429": _response(schema)})}
+    _write_spec(tmp_path, paths, components={"schemas": {"Delay": delay}}, version="3.1.2")
+
+    _assert_rate_limit(run_static_checks(tmp_path), "pass", "info")
+
+
+@pytest.mark.parametrize("schema", [
+    {"$ref": "#"},
+    {"$dynamicRef": "#"},
+    {"$id": "urn:pond:wait", "$dynamicRef": "#"},
+    {"$id": "urn:pond:wait", "$ref": ""},
+])
+def test_empty_reference_cannot_select_document_or_form_cycle(tmp_path: Path, schema: dict) -> None:
+    paths = {"/ponds": _get({"429": _response(schema)})}
+    _write_spec(tmp_path, paths, version="3.1.2")
+
+    _assert_rate_limit(run_static_checks(tmp_path), "fail", "warning")
+
+
+@pytest.mark.parametrize("keyword, ref, broken, status, severity", [
+    ("$dynamicRef", "#seconds", "outer", "fail", "warning"),
+    ("$dynamicRef", "#seconds", "inner", "pass", "info"),
+    ("$dynamicRef", "#/$defs/Seconds", "outer", "pass", "info"),
+    ("$ref", "#seconds", "outer", "pass", "info"),
+])
+def test_only_named_dynamic_references_use_the_outer_dynamic_anchor(
+    tmp_path: Path, keyword: str, ref: str, broken: str, status: str, severity: str,
+) -> None:
+    def seconds(scope: str) -> dict:
+        target = {"$ref": "#missing"} if scope == broken else {"type": "integer"}
+        return {"$dynamicAnchor": "seconds", **target}
+
+    delay = {
+        "$id": "urn:pond:delay",
+        "$defs": {"Seconds": seconds("inner")},
+        keyword: ref,
+    }
+    schema = {
+        "$id": "urn:pond:wait",
+        "$defs": {"Delay": delay, "Seconds": seconds("outer")},
+        "$ref": "#/$defs/Delay",
+    }
+    _write_spec(tmp_path, {"/ponds": _get({"429": _response(schema)})}, version="3.1.2")
+
+    _assert_rate_limit(run_static_checks(tmp_path), status, severity)
+
+
+@pytest.mark.parametrize("broken, status, severity", [
+    (None, "pass", "info"),
+    ("east", "fail", "warning"),
+    ("west", "fail", "warning"),
+])
+def test_shared_yaml_schema_resolves_dynamic_anchor_in_each_branch(
+    tmp_path: Path, no_external_lookup, broken: str | None, status: str, severity: str,
+) -> None:
+    shared = {
+        "$id": "delay",
+        "$defs": {"Seconds": {"$dynamicAnchor": "seconds", "type": "integer"}},
+        "$dynamicRef": "#seconds",
+    }
+
+    def branch(side: str) -> dict:
+        target = {"$ref": "#missing"} if side == broken else {"type": "integer"}
+        return {
+            "$id": f"https://ponds.invalid/{side}/",
+            "$defs": {"Delay": shared, "Seconds": {"$dynamicAnchor": "seconds", **target}},
+            "$ref": "#/$defs/Delay",
+        }
+
+    schema = {"allOf": [branch("east"), branch("west")]}
+    _write_spec(tmp_path, {"/ponds": _get({"429": _response(schema)})}, version="3.1.2")
+
+    _assert_rate_limit(run_static_checks(tmp_path), status, severity)
+
+
+@pytest.mark.parametrize("version, status, severity", [
+    ("3.0.3", "pass", "info"),
+    ("3.1.2", "fail", "warning"),
+    ("3.2.0", "fail", "warning"),
+])
+def test_dynamic_ref_beside_valid_ref_follows_openapi_version(
+    tmp_path: Path, version: str, status: str, severity: str,
+) -> None:
+    schema = {"$ref": DELAY, "$dynamicRef": "#missing"}
+    components = {"schemas": {"Delay": {"type": "integer"}}}
+    paths = {"/ponds": _get({429: _response(schema)})}
+    _write_spec(tmp_path, paths, components=components, version=version)
+
+    _assert_rate_limit(run_static_checks(tmp_path), status, severity)
+
+
+@pytest.mark.parametrize("schemas, token, status, severity", [
+    ({-1: {"type": "integer"}}, "-1", "pass", "info"),
+    ({0: {"type": "integer"}}, "0", "pass", "info"),
+    ({-1.5: {"type": "integer"}}, "-1.5", "pass", "info"),
+    ({429.0: {"type": "integer"}}, "429", "fail", "warning"),
+    ({429: {"type": "integer"}}, "429.0", "fail", "warning"),
+    ({-1: {"$ref": "#missing"}, "-1": {"type": "integer"}}, "-1", "pass", "info"),
+    ({"Delay": {"allOf": [{"type": "integer"}]}}, "Delay/allOf/-1", "fail", "warning"),
+])
+def test_dynamic_pointer_matches_yaml_number_keys_exactly(
+    tmp_path: Path, schemas: dict, token: str, status: str, severity: str,
+) -> None:
+    schema = {"$dynamicRef": f"#/components/schemas/{token}"}
+    paths = {"/ponds": _get({"429": _response(schema)})}
+    _write_spec(tmp_path, paths, components={"schemas": schemas}, version="3.1.2")
+
+    _assert_rate_limit(run_static_checks(tmp_path), status, severity)
+
+
 @pytest.mark.parametrize("ref", [DELAY, "#seconds"])
 def test_fragment_cannot_escape_a_nested_schema_resource(tmp_path: Path, ref: str) -> None:
     schema = {
@@ -369,6 +525,50 @@ def test_document_anchor_resolves_only_schema_positions(tmp_path: Path, componen
     schema = {"$ref": "#seconds", "examples": [{"$anchor": "seconds", "$ref": "#bad"}]}
     paths = {"/ponds": _get({429: _response(schema)})}
     _write_spec(tmp_path, paths, components=components, version="3.1.2")
+
+    _assert_rate_limit(run_static_checks(tmp_path), "pass", "info")
+
+
+@pytest.mark.parametrize("name", [
+    "event", "example", "examples", "schema", "itemSchema", "x-event",
+])
+def test_webhook_name_does_not_hide_schema_anchor(tmp_path: Path, name: str) -> None:
+    media = {
+        "schema": {"$anchor": "seconds", "type": "integer"},
+        "example": {"schema": {"$anchor": "seconds", "$ref": "#missing"}},
+    }
+    operation = {
+        "requestBody": {"content": {"application/json": media}},
+        "responses": {"204": {"description": "ok"}},
+    }
+    spec = {
+        "openapi": "3.1.2",
+        "info": {"title": "Pond", "version": "1"},
+        "paths": {"/ponds": _get({"429": _response({"$ref": "#seconds"})})},
+        "webhooks": {name: {"post": operation}},
+    }
+    _write_yaml(tmp_path / "openapi.yaml", spec)
+
+    _assert_rate_limit(run_static_checks(tmp_path), "pass", "info")
+
+
+@pytest.mark.parametrize("location", ["callbacks", "encoding", "additionalOperations"])
+def test_operation_map_names_do_not_hide_schema_anchors(tmp_path: Path, location: str) -> None:
+    header = {"schema": {"$anchor": "seconds", "type": "integer"}}
+    event = {"responses": {"200": {"description": "ok", "headers": {"Delay": header}}}}
+    paths = {"/ponds": _get({"429": _response({"$ref": "#seconds"})})}
+    if location == "callbacks":
+        callback = {"{$request.body#/url}": {"post": event}}
+        paths["/ponds"]["get"]["callbacks"] = {"example": callback}
+    elif location == "encoding":
+        media = {"encoding": {"example": {"headers": {"Delay": header}}}}
+        paths["/ponds"]["post"] = {
+            "requestBody": {"content": {"multipart/form-data": media}},
+            "responses": {"400": {"description": "invalid request"}},
+        }
+    else:
+        paths["/ponds"]["additionalOperations"] = {"example": event}
+    _write_spec(tmp_path, paths, version="3.2.0")
 
     _assert_rate_limit(run_static_checks(tmp_path), "pass", "info")
 
