@@ -158,24 +158,28 @@ def test_http_error_read_is_bounded_and_off_the_event_loop(extra):
         assert response.raw == payload
 
 
-def test_stalled_error_body_falls_back_to_original_http_error(monkeypatch):
-    release = threading.Event()
-
-    class StalledBody(BytesIO):
-        def read(self, size=-1):
-            release.wait(timeout=5)
-            return super().read(size)
+@pytest.mark.parametrize("stalled", [False, True], ids=["readable", "stalled"])
+def test_stalled_error_body_falls_back_to_original_http_error(stalled):
+    configured_timeout = arbiter._ERROR_BODY_TIMEOUT
+    assert 0 < configured_timeout < float("inf")
+    error = _http_error(409, BytesIO(b'{"HUMAN_GATE":"required"}'))
 
     async def register():
-        try:
-            return await register_with_arbiter(ENDPOINT, {})
-        finally:
-            release.set()
+        # Zero cancels at the next event loop turn. None lets the same read finish.
+        deadline = asyncio.timeout(0 if stalled else None)
+        with patch("pact.arbiter.asyncio.timeout", return_value=deadline) as timeout:
+            response = await register_with_arbiter(ENDPOINT, {})
+        timeout.assert_called_once_with(configured_timeout)
+        assert deadline.expired() is stalled
+        return response
 
-    monkeypatch.setattr(arbiter, "_ERROR_BODY_TIMEOUT", 0.01)
-    error = _http_error(409, StalledBody(b'{"HUMAN_GATE":"required"}'))
     with patch("pact.arbiter.urlopen", side_effect=error):
         response = asyncio.run(register())
+
+    if not stalled:
+        assert response.human_gate_required
+        assert response.raw == {"HUMAN_GATE": "required"}
+        return
 
     assert not response.human_gate_required
     assert response.raw == {"error": str(error)}
