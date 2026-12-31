@@ -16,7 +16,7 @@ import yaml
 
 import pact.readiness as readiness
 from pact.cli import cmd_init, cmd_spec
-from pact.config import load_project_config
+from pact.config import GlobalConfig, load_project_config, resolve_environment
 from pact.ledger import load_all_ledger_assertions
 from pact.production_templates import production_dir
 from pact.readiness import BuildSpecError, apply_build_spec, load_build_spec
@@ -102,6 +102,21 @@ def test_ledger_directory_and_rate(project, tmp_path, monkeypatch, capsys, direc
     assert config.ledger_dir == "154e003"
     assert load_all_ledger_assertions(config.ledger_dir) == {"shapes": [{"requires_method": "sort"}]}
     _check_rate(project, shown)
+
+
+@pytest.mark.parametrize("directory", ["154e003", '"154e003"'])
+def test_environment_path_directory(project, capsys, directory):
+    tracked = project / "build_spec.yaml"
+    raw = ('{"config":{"environment":{"inherit_path":false,"extra_path_dirs":[%s]}}}' % directory).encode()
+    tracked.write_bytes(raw)
+    for _ in range(2):
+        shown = _show(project, capsys)
+        assert shown["config"]["environment"]["extra_path_dirs"] == ["154e003"]
+        _apply(project, tracked, capsys)
+        assert tracked.read_bytes() == raw
+        environment = resolve_environment(load_project_config(project), GlobalConfig())
+        assert environment.extra_path_dirs == ["154e003"]
+        assert environment.build_env("")["PATH"] == "154e003"
 
 
 @pytest.mark.parametrize("task,directory", [

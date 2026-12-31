@@ -311,7 +311,7 @@ _SpecLoader.add_constructor("!exponent", lambda loader, node: _Exponent(node.val
 
 def _resolve_exponents(data: Any, *, is_json: bool) -> Any:
     """Resolve ambiguous scalars by field while retaining YAML aliases."""
-    from pact.config import ProjectConfig
+    from pact.config import EnvironmentSpec, ProjectConfig
 
     memo: dict[tuple[int, Any], Any] = {}
 
@@ -348,6 +348,8 @@ def _resolve_exponents(data: Any, *, is_json: bool) -> Any:
             fields: dict[str, Any] = {}
             if annotation is BuildSpec:
                 fields = {**get_type_hints(BuildSpec), "config": ProjectConfig}
+            elif annotation is ProjectConfig:
+                fields = {**get_type_hints(ProjectConfig), "environment": EnvironmentSpec}
             elif is_dataclass(annotation) or (isinstance(annotation, type) and issubclass(annotation, BaseModel)):
                 fields = get_type_hints(annotation)
             key_type, item_type = args if get_origin(annotation) is dict else (Any, Any)
