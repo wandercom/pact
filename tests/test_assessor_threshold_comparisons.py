@@ -1,0 +1,242 @@
+"""Threshold changes must preserve module metrics and runtime import targets."""
+
+import json
+import random
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import NamedTuple
+
+import pytest
+
+from pact.assessor import DEFAULT_THRESHOLDS, assess_codebase, render_assessment_markdown
+from pact.schemas_assess import AssessmentCategory
+from pact.schemas_tasks import FindingSeverity
+
+
+ORIGINAL_DEFAULTS = DEFAULT_THRESHOLDS.copy()
+
+
+class Readers(NamedTuple):
+    initializer: str
+    targets: tuple[str, ...] = ("core.py",)
+    reader: str = "from sample import core\n"
+    core: str = "def item():\n    return 1\n"
+
+
+TYPE_IMPORT = "from typing import TYPE_CHECKING\n"
+FALLBACK = (
+    "try:\n"
+    "    import tomllib as {}\n"
+    "except ImportError:\n"
+    "    import json as {}\n"
+)
+LOADS = "def loads(data):\n    return data\n"
+READ_LOADS = "from sample import core\nparse = core.loads\n"
+CASES = {
+    "empty": Readers(""),
+    "runtime": Readers(
+        TYPE_IMPORT + "if not TYPE_CHECKING:\n    core = 'runtime'\n",
+        ("__init__.py",),
+        "from sample import core\ncore.upper()\n",
+    ),
+    "typing_only": Readers(
+        TYPE_IMPORT + "if TYPE_CHECKING:\n    core = 'runtime'\n",
+        reader="from sample import core\ncore.item()\n",
+    ),
+    "platform": Readers(
+        "import sys\n"
+        "if sys.platform == 'win32':\n"
+        "    core = 'windows'\n"
+        "else:\n"
+        "    core = 'unix'\n",
+        ("__init__.py", "leaf.py"),
+        "from sample import core, leaf\n",
+    ),
+    "fallback_core": Readers(
+        FALLBACK.format("core", "core"), ("__init__.py",), READ_LOADS, LOADS,
+    ),
+    "fallback_parser": Readers(
+        FALLBACK.format("parser", "parser"), ("core.py",), READ_LOADS, LOADS,
+    ),
+    "annotation": Readers("core: str\n"),
+    "comprehension": Readers("values = [core for core in range(3)]\n"),
+    "reexport": Readers("from . import core as core\n"),
+    "duplicate": Readers("", reader="from . import core as local\nfrom sample import core\n"),
+    "relative_only": Readers("", reader="from . import core as local\n"),
+}
+
+
+def _project(parent: Path, case: Readers | None) -> Path:
+    root = parent / "sample"
+    root.mkdir(parents=True)
+    (root / "__init__.py").write_text(case.initializer if case else "")
+    if case is None:
+        (root / "core.py").write_text("".join(
+            f"def calculate{i}():\n    x = 1\n    y = 2\n    return x + y\n"
+            for i in range(4)
+        ))
+        (parent / "tests").mkdir()
+        (parent / "tests/test_core.py").write_text("def test_core():\n    assert True\n")
+    else:
+        (root / "core.py").write_text(case.core)
+        if "leaf.py" in case.targets:
+            (root / "leaf.py").write_text("value = 1\n")
+        for i in range(6):
+            (root / f"read{i}.py").write_text(case.reader)
+    return root
+
+
+def _rows(report):
+    markdown = render_assessment_markdown(report)
+    assert markdown.count("## Top Modules by Fan-In") == 1
+    return markdown.split("## Top Modules by Fan-In")[1].strip().splitlines()[2:]
+
+
+def _check_depth(report, threshold):
+    (core,) = report.module_metrics
+    assert (core.path, core.loc, core.public_functions, core.interface_size) == ("core.py", 16, 4, 4)
+    assert (core.depth_ratio, core.fan_in, core.fan_out, core.imports) == (4.0, 0, 0, [])
+    if threshold == 5:
+        (finding,) = report.findings
+        assert finding.category == AssessmentCategory.shallow_module
+        assert finding.severity == FindingSeverity.warning
+        assert (finding.module_path, finding.metric_value) == ("core.py", 4.0)
+    else:
+        assert report.findings == []
+        assert "No architectural findings." in render_assessment_markdown(report)
+    assert _rows(report) == ["| core.py | 16 | 4 | 4.0 | 0 | 0 |"]
+
+
+def test_removing_only_warning_keeps_metrics(tmp_path):
+    root = _project(tmp_path, None)
+    before = assess_codebase(root, thresholds={"shallow_depth_ratio": 5})
+    after = assess_codebase(root, thresholds={"shallow_depth_ratio": 4})
+    assert json.loads(before.model_dump_json())["module_metrics"] == json.loads(
+        after.model_dump_json()
+    )["module_metrics"]
+    _check_depth(before, 5)
+    _check_depth(after, 4)
+
+
+def _check_readers(report, case, threshold):
+    modules = {m.path: m for m in report.module_metrics}
+    rows = _rows(report)
+    expected = []
+    for i in range(6):
+        reader = modules[f"read{i}.py"]
+        assert reader.imports == list(case.targets)
+        assert (reader.fan_in, reader.fan_out) == (0, len(case.targets))
+        lines = len(case.reader.splitlines())
+        expected.append(f"| read{i}.py | {lines} | 0 | {lines:.1f} | 0 | {len(case.targets)} |")
+
+    def check_target(path, lines, public):
+        count = 6 if path in case.targets else 0
+        module = modules[path]
+        assert (module.fan_in, module.fan_out, module.imports) == (count, 0, [])
+        expected.append(f"| {path} | {lines} | {public} | {lines:.1f} | {count} | 0 |")
+
+    check_target("core.py", 2, 1)
+    if len(case.initializer) >= 50:
+        check_target("__init__.py", len(case.initializer.splitlines()), 0)
+    if "leaf.py" in case.targets:
+        check_target("leaf.py", 1, 0)
+    assert sorted(rows) == sorted(expected)
+    hubs = sorted(
+        (f.module_path, f.metric_value, f.severity)
+        for f in report.findings if f.category == AssessmentCategory.hub_dependency
+    )
+    assert hubs == [
+        (path, 6, FindingSeverity.warning) for path in case.targets if threshold == 5
+    ]
+
+
+@pytest.mark.parametrize("case", CASES.values(), ids=CASES.keys())
+@pytest.mark.parametrize("threshold", [8, 5])
+def test_reader_dependencies(tmp_path, case, threshold):
+    root = _project(tmp_path, case)
+    report = assess_codebase(root, thresholds={"hub_fan_in_warning": threshold})
+    _check_readers(report, case, threshold)
+
+
+def test_small_initializer_supplies_value_without_execution(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root = _project(tmp_path, Readers("core = 'runtime'\nopen('marker', 'w').close()\n"))
+    report = assess_codebase(root)
+    assert not (tmp_path / "marker").exists()
+    modules = {m.path: m for m in report.module_metrics}
+    assert modules["core.py"].fan_in == 0
+    for i in range(6):
+        assert modules[f"read{i}.py"].imports == ["__init__.py"]
+
+
+def test_child_importing_itself_has_no_edge(tmp_path):
+    root = _project(tmp_path, Readers("", core="from sample import core\n"))
+    modules = {m.path: m for m in assess_codebase(root).module_metrics}
+    assert modules["core.py"].imports == []
+    assert modules["core.py"].fan_out == 0
+    assert modules["core.py"].fan_in == 6
+
+
+def test_clean_table_keeps_twenty_highest_fan_in_modules(tmp_path):
+    root = tmp_path / "sample"
+    root.mkdir()
+    for i in range(21):
+        source = "import test_part20\n" if i == 0 else "value = 1\n"
+        (root / f"test_part{i:02}.py").write_text(source)
+    report = assess_codebase(root)
+    assert report.findings == []
+    rows = _rows(report)
+    assert len(rows) == 20
+    assert rows[0] == "| test_part20.py | 1 | 0 | 1.0 | 1 | 0 |"
+
+
+def test_seeded_threshold_actions(tmp_path):
+    projects = {"depth": None, **CASES}
+    roots = {name: _project(tmp_path / name, case) for name, case in projects.items()}
+    assert DEFAULT_THRESHOLDS == ORIGINAL_DEFAULTS
+    saved = []
+    completed = 0
+
+    def run(name, settings):
+        original = settings.copy() if settings is not None else None
+        report = assess_codebase(roots[name], thresholds=settings)
+        assert settings == original
+        assert DEFAULT_THRESHOLDS == ORIGINAL_DEFAULTS
+        return name, settings, original, report, report.model_dump_json()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for seed in range(10):
+            rng = random.Random(seed)
+            names = list(projects) * 4 + rng.choices(list(projects), k=2)
+            rng.shuffle(names)
+            current: dict[str, dict[str, float] | None] = dict.fromkeys(projects)
+            actions = ["change", "reset", "repeat", "concurrent", "change"] * 10
+            rng.shuffle(actions)
+            for name, action in zip(names, actions, strict=True):
+                key, high, low = (
+                    ("shallow_depth_ratio", 5, 4) if name == "depth"
+                    else ("hub_fan_in_warning", 8, 5)
+                )
+                if action == "concurrent":
+                    first = pool.submit(run, name, None)
+                    second = pool.submit(run, name, {key: low})
+                    saved.extend([first.result(), second.result()])
+                else:
+                    if action == "change":
+                        current[name] = {key: high if current[name] == {key: low} else low}
+                    elif action == "reset":
+                        current[name] = None
+                    saved.append(run(name, current[name]))
+                completed += 1
+
+    assert completed == 500
+    assert len(saved) == 600
+    assert DEFAULT_THRESHOLDS == ORIGINAL_DEFAULTS
+    for name, settings, original, report, snapshot in saved:
+        assert settings == original
+        assert report.model_dump_json() == snapshot
+        case = projects[name]
+        if case is None:
+            _check_depth(report, (settings or {}).get("shallow_depth_ratio", 5))
+        else:
+            _check_readers(report, case, (settings or {}).get("hub_fan_in_warning", 8))
