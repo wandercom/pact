@@ -7,13 +7,17 @@ import csv
 import inspect
 import json
 import re
+import sys
 from io import StringIO
 from itertools import takewhile
+from string import printable, punctuation
 from unittest.mock import patch
 
 import pytest
 
+from pact.agents.base import AgentBase
 from pact.agents.trace_analyst import analyze_trace
+from pact.budget import BudgetTracker
 from pact.diagnoser import diagnose_failure
 from pact.schemas import (
     IOTrace,
@@ -38,16 +42,20 @@ def _weigh(count: str, output: str) -> IOTrace:
     )
 
 
-def _analyst(recording_agent, test_id):
-    agent, assess = recording_agent
-    assess.side_effect = [
-        (ResearchReport(task_summary="Check the bag"), 100, 20),
-        (PlanEvaluation(plan_summary="Check the calls"), 100, 20),
-        (TraceDiagnosis(
+def _replies(test_id, approach=""):
+    return [
+        ResearchReport(task_summary="Check the bag", recommended_approach=approach),
+        PlanEvaluation(plan_summary="Check the calls"),
+        TraceDiagnosis(
             failing_test=test_id, root_cause="glue_bug",
             component_id="bag", explanation="Wrong total",
-        ), 100, 20),
+        ),
     ]
+
+
+def _analyst(recording_agent, test_id, approach=""):
+    agent, assess = recording_agent
+    assess.side_effect = [(reply, 100, 20) for reply in _replies(test_id, approach)]
     return agent, assess
 
 
@@ -136,6 +144,322 @@ def test_weigh_calls_fit_in_each_cli_prompt(recording_agent, call_count):
         assert len(matches) == call_count
 
 
+def _cli_prompts(assess):
+    assert [call.args[0] for call in assess.await_args_list] == [
+        ResearchReport, PlanEvaluation, TraceDiagnosis,
+    ]
+    prompts = [call.args[1] for call in assess.await_args_list]
+    for prompt in prompts:
+        assert len(prompt.encode("utf-8")) < _CLI_ARG_LIMIT
+    return prompts
+
+
+def _analyze(recording_agent, traces, *, failure=None, sops="", approach=""):
+    failure = failure or TestFailure(test_id="bag_total")
+    agent, assess = _analyst(recording_agent, failure.test_id, approach)
+    asyncio.run(analyze_trace(
+        agent, _make_contract("bag", ["scale"]), {"scale": _make_contract("scale", [])},
+        failure, traces, sops=sops,
+    ))
+    return _cli_prompts(assess)
+
+
+@pytest.mark.parametrize("observed", [False, True], ids=["missing", "observed"])
+def test_long_pytest_id_fits_once_in_each_cli_prompt(diagnose, recording_agent, observed):
+    # pytest -v with @pytest.mark.parametrize("bag", ["x" * 530000], ids=str)
+    test_id = f"test_calls.py::test_bag_total[{'x' * 530_000}]"
+    assert len(test_id) == 530_031
+    traces = {test_id: [_weigh("3", "12")]} if observed else None
+    calls, _ = diagnose(traces, failures=(test_id,))
+
+    _, assess = recording_agent
+    for prompt in _cli_prompts(assess):
+        assert prompt.count(test_id) == 1
+        if observed:
+            assert prompt.count("scale.weigh") == 1
+        else:
+            assert not calls
+            assert "No trace available" in prompt
+            _assert_no_child_calls(prompt)
+
+
+@pytest.mark.parametrize("sops", ["", None])
+def test_missing_trace_keeps_description_and_long_unicode_id(recording_agent, sops):
+    failure = TestFailure(test_id="📦" * 140_000, test_description="Weigh the bag")
+    research, plan, diagnosis = _analyze(recording_agent, [], failure=failure, sops=sops)
+
+    for prompt in (research, plan, diagnosis):
+        assert failure.test_description in prompt
+        assert "No trace available" in prompt
+    # Leave room for research findings and revisions beside the description.
+    assert failure.test_id not in research
+    assert failure.test_id not in plan
+    assert diagnosis.count(failure.test_id) == 1
+
+
+def test_description_identical_to_long_id_is_only_shown_once(recording_agent):
+    test_id = "bag_total[" + "x" * 530_000 + "]"
+    failure = TestFailure(test_id=test_id, test_description=test_id)
+
+    for prompt in _analyze(recording_agent, [], failure=failure):
+        assert prompt.count(test_id) == 1
+        assert "No trace available" in prompt
+
+
+@pytest.mark.parametrize(("length", "sops_length"), [
+    (530_031, 530_000), (1_000_000, 55_000),
+])
+def test_described_failure_leaves_room_for_operating_procedures(
+    recording_agent, length, sops_length,
+):
+    failure = TestFailure(test_id="x" * length, test_description="Weigh the bag")
+    sops = "s" * sops_length
+    research, plan, diagnosis = _analyze(recording_agent, [], failure=failure, sops=sops)
+
+    for prompt in (research, plan):
+        assert sops in prompt
+        assert failure.test_description in prompt
+        assert "No trace available" in prompt
+    assert failure.test_id in diagnosis
+    assert failure.test_description in diagnosis
+
+
+def test_shorter_trace_encoding_accounts_for_other_prompt_content(recording_agent):
+    sops = "s" * 998_000
+    output = "\\" * 30_000
+    research, plan, diagnosis = _analyze(recording_agent, [_weigh("3", output)], sops=sops)
+
+    assert sops in research
+    assert sops in plan
+    for prompt in (research, plan, diagnosis):
+        assert prompt.count("scale.weigh") == 1
+        assert output in prompt
+
+
+@pytest.mark.parametrize("contract", ["parent", "child"])
+def test_short_escaped_output_fits_alongside_large_contract(recording_agent, contract):
+    agent, assess = _analyst(recording_agent, "bag_total")
+    parent = _make_contract("bag", ["scale"])
+    child = _make_contract("scale", [])
+    selected = parent if contract == "parent" else child
+    selected.description = "d" * 998_000
+    output = "\\" * 30_000
+    asyncio.run(analyze_trace(
+        agent, parent, {"scale": child},
+        TestFailure(test_id="bag_total"), [_weigh("3", output)],
+    ))
+
+    _, _, diagnosis = _cli_prompts(assess)
+    assert selected.description in diagnosis
+    assert output in diagnosis
+
+
+def test_plan_does_not_duplicate_large_research_approach(recording_agent):
+    approach = "Check the scale. " * 29_412
+    _, plan, diagnosis = _analyze(
+        recording_agent, [_weigh("3", "\\" * 30_000)], approach=approach,
+    )
+
+    assert plan.count(approach) == 1
+    assert approach in diagnosis
+
+
+@pytest.mark.parametrize("observed", [False, True], ids=["described", "escaped"])
+def test_plan_revision_leaves_room_for_notes(recording_agent, observed):
+    test_id = "bag_total" if observed else "📦" * 140_000
+    failure = TestFailure(test_id=test_id, test_description="Weigh the bag")
+    traces = [_weigh("3", "\\" * 30_000)] if observed else []
+    notes = "x" * (998_000 if observed else 500_000)
+    agent, assess = recording_agent
+    research, plan, diagnosis = _replies(test_id)
+    revise = PlanEvaluation(
+        plan_summary="Try again", decision="revise", revision_notes=notes,
+    )
+    assess.side_effect = [(reply, 100, 20) for reply in (research, revise, plan, diagnosis)]
+    asyncio.run(analyze_trace(
+        agent, _make_contract("bag", ["scale"]), {"scale": _make_contract("scale", [])},
+        failure, traces,
+    ))
+
+    assert assess.await_count == 4
+    retry = assess.await_args_list[2].args[1]
+    assert len(retry.encode("utf-8")) < _CLI_ARG_LIMIT
+    assert notes in retry
+    assert failure.test_description in retry
+    if observed:
+        assert "scale.weigh" in retry
+        assert traces[0].output in retry
+    else:
+        assert "No trace available" in retry
+    assert test_id in _prompts(assess)[1]
+
+
+@pytest.mark.parametrize(("alphabet", "repeats"), [
+    (punctuation.replace('"', ""), 32_000),
+    (punctuation, 32_000),
+    (printable, 10_400),
+    (punctuation + "¡¢£", 27_000),
+], ids=["free-quote", "all-punctuation", "all-printable-ascii", "unicode-punctuation"])
+def test_punctuation_output_fits_intact_in_each_cli_prompt(
+    recording_agent, alphabet, repeats,
+):
+    output = alphabet * repeats
+
+    for prompt in _analyze(recording_agent, [_weigh("3", output)]):
+        assert prompt.count("scale.weigh") == 1
+        assert output in prompt
+
+
+def test_many_short_punctuation_fields_still_fit_and_round_trip(recording_agent):
+    # Wide quotes on every field would cost more than the original field labels.
+    traces = [_weigh("3", punctuation)] * 14_000
+
+    for prompt in _analyze(recording_agent, traces):
+        _, rows = _compact_records(prompt)
+        assert rows == [["scale.weigh", "{'count': '3'}", punctuation, ""]] * len(traces)
+
+
+def _wrapped_prompts(traces):
+    # Measure the actual -p argument, including the backend's schema and system text.
+    agent = AgentBase(BudgetTracker(), backend="claude_code")
+    with (
+        patch("pact.backends.claude_code.AgentRuntimeSpec.env", return_value={}),
+        patch("asyncio.create_subprocess_exec") as launch,
+    ):
+        proc = launch.return_value
+        proc.returncode = 0
+        proc.communicate.side_effect = [
+            (json.dumps({"result": reply.model_dump(), "input_tokens": 100}).encode(), b"")
+            for reply in _replies("bag_total")
+        ]
+        diagnosis, _, _ = asyncio.run(analyze_trace(
+            agent, _make_contract("bag", ["scale"]),
+            {"scale": _make_contract("scale", [])},
+            TestFailure(test_id="bag_total"), traces,
+        ))
+
+    assert diagnosis.root_cause == "glue_bug"
+    assert launch.await_count == 3
+    return [call.args[call.args.index("-p") + 1] for call in launch.await_args_list]
+
+
+@pytest.mark.parametrize(("chunk", "repeats"), [
+    (punctuation, 32_668),
+    ("\n", 1_045_380),
+], ids=["punctuation", "newlines"])
+def test_trace_fits_with_cli_schema_and_instructions(chunk, repeats):
+    output = chunk * repeats
+    for prompt in _wrapped_prompts([_weigh("3", output)]):
+        assert len(prompt.encode("utf-8")) < _CLI_ARG_LIMIT
+        assert output in prompt
+
+
+def _printable_chars(start, stop, letters=False):
+    return "".join(
+        c for c in map(chr, range(start, stop))
+        if c.isprintable() and (letters or not c.isalnum())
+    )
+
+
+def _fill_with_punctuation(prefix, size):
+    repeats, padding = divmod(size - len(prefix.encode("utf-8")), len(punctuation))
+    return prefix + punctuation * repeats + "x" * padding
+
+
+@pytest.mark.parametrize(("component", "short"), [
+    ("pack.v1", ""), ("pack.v1", " 12"), ("pack.v1", "a\rb"), (" pack.v1", ""),
+], ids=["empty", "leading-space", "carriage-return", "indented-name"])
+def test_wide_quote_does_not_expand_surrounding_short_rows(component, short):
+    # All printable one- and two-byte symbols occur in one output.
+    symbols = _printable_chars(33, 2048)
+    size = 1_042_900 - 60 * (len(component) - len("pack.v1")) - 54 * len(short)
+    repeats, padding = divmod(size, len(symbols.encode("utf-8")))
+    output = symbols * repeats + "x" * padding
+    outputs = ["", output, " 12", "a\rb", "12,17", "a\nb"] + [short] * 54
+    traces = [
+        IOTrace(component_id=component, function="weigh", output=value)
+        for value in outputs
+    ]
+
+    for prompt in _wrapped_prompts(traces):
+        assert len(prompt.encode("utf-8")) < _CLI_ARG_LIMIT
+        assert prompt.count(output) == 1
+        # Keep the CSV reader below its field limit without changing global state.
+        _, rows = _compact_records(prompt.replace(output, "symbols"))
+        assert rows == [
+            [component, "weigh", "{}", "symbols" if v == output else v, ""]
+            for v in outputs
+        ]
+
+
+@pytest.mark.parametrize("short_count", [1, 500])
+def test_mixed_quote_frequencies_keep_short_rows_compact(short_count):
+    # Ten large rows with many ASCII quotes and fewer two-byte symbols.
+    # Keep each below the CSV reader's field limit and the total near ARG_MAX.
+    size = 104_490 - 4 * short_count
+    output = _fill_with_punctuation(_printable_chars(128, 2048) * 75, size)
+    outputs = [output] * 10 + [""] * short_count
+    traces = [
+        IOTrace(component_id="pack.v1", function="weigh", output=value)
+        for value in outputs
+    ]
+
+    for prompt in _wrapped_prompts(traces):
+        assert len(prompt.encode("utf-8")) < _CLI_ARG_LIMIT
+        _, rows = _compact_records(prompt)
+        assert rows == [["pack.v1", "weigh", "{}", value, ""] for value in outputs]
+
+
+@pytest.mark.parametrize(("letters", "count", "repeats"), [
+    (False, 100, 800), (True, 50, 250),
+])
+def test_wide_quotes_with_commas_and_leading_spaces(letters, count, repeats):
+    # Each row needs boundaries for both names, the input dict and the output.
+    prefix = _printable_chars(128, 2048, letters) * repeats
+    # Each original row costs 61 bytes before adding the large output.
+    output = _fill_with_punctuation(prefix, 1_045_400 - 61 * count)
+    inputs = {"x": "3", "y": "4"}
+    traces = [
+        IOTrace(component_id=" pack.v1", function=" weigh", inputs=inputs, output=value)
+        for value in ["," + output] + [","] * (count - 1)
+    ]
+
+    for prompt in _wrapped_prompts(traces):
+        assert len(prompt.encode("utf-8")) < _CLI_ARG_LIMIT
+        assert prompt.count(" pack.v1") == count
+        assert prompt.count(" weigh") == count
+        assert prompt.count(repr(inputs)) == count
+        assert output in prompt
+        header, rows = _compact_records(prompt.replace(output, "symbols"), delimiter="\t")
+        assert "TSV" in header
+        assert rows == [
+            [" pack.v1", " weigh", repr(inputs), value, ""]
+            for value in [",symbols"] + [","] * (count - 1)
+        ]
+
+
+@pytest.mark.parametrize("letters", [False, True], ids=["symbols", "all-printable"])
+def test_saturated_quote_choices_preserve_all_characters(letters):
+    prefix = _printable_chars(33, sys.maxunicode + 1, letters)
+    repeats = (1_040_000 - len(prefix.encode("utf-8"))) // len(punctuation)
+    value = prefix + punctuation * repeats
+    # Keep individual fields below the CSV reader's default size limit.
+    outputs = [value[i:i + 100_000] for i in range(0, len(value), 100_000)]
+    for prompt in _wrapped_prompts([_weigh("3", output) for output in outputs]):
+        assert len(prompt.encode("utf-8")) < _CLI_ARG_LIMIT
+        _, rows = _compact_records(prompt)
+        assert [row[-2] for row in rows] == outputs
+
+
+def test_many_literal_repr_prefixes_fit_without_extra_escaping(recording_agent):
+    trace = IOTrace(component_id="repr:scale.v1", function="weigh", output="repr:12")
+    traces = [trace] * 19_650
+
+    for prompt in _analyze(recording_agent, traces):
+        _, rows = _compact_records(prompt)
+        assert rows == [["repr:scale.v1", "weigh", "{}", "repr:12", ""]] * len(traces)
+
+
 @pytest.mark.parametrize(("field", "value", "repeats"), [
     ("component_id", "x", 530_000),
     ("function", "turn.", 110_000),
@@ -210,13 +534,14 @@ def test_large_trace_keeps_indentation_separate_from_component_names(diagnose):
         assert "  scale.weigh" in root.lstrip()
 
 
-def _compact_records(prompt):
+def _compact_records(prompt, delimiter=","):
     section = re.split(r"I/O [Tt]races:\n", prompt, maxsplit=1)[1]
     header, rows = section.split("\n", 1)
     quote = rows.lstrip()[0]
     assert repr(quote) in header
     reader = csv.reader(
-        StringIO(rows, newline=""), quotechar=quote, skipinitialspace=True, strict=True,
+        StringIO(rows, newline=""), delimiter=delimiter, quotechar=quote,
+        skipinitialspace=True, strict=True,
     )
     # Stop at a blank record, not an embedded newline in a recorded output.
     return header, list(takewhile(bool, reader))
