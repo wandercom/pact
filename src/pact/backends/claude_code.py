@@ -160,8 +160,8 @@ class ClaudeCodeBackend:
 
         if not self._budget.record_tokens_validated(
             in_tok, out_tok,
-            prompt_text=full_prompt if in_tok == 0 else "",
-            response_text=raw if out_tok == 0 else "",
+            prompt_text=full_prompt,
+            response_text=raw,
         ):
             raise BudgetExceeded(f"Budget exceeded after {in_tok}+{out_tok} tokens")
 
@@ -273,8 +273,8 @@ class ClaudeCodeBackend:
 
         if not self._budget.record_tokens_validated(
             in_tok, out_tok,
-            prompt_text=prompt if in_tok == 0 else "",
-            response_text=raw if out_tok == 0 else "",
+            prompt_text=prompt,
+            response_text=raw,
         ):
             raise BudgetExceeded(
                 f"Budget exceeded after {in_tok}+{out_tok} tokens"
