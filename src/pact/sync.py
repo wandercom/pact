@@ -1,7 +1,8 @@
 """Test sync — one-way copy of visible tests from audit repo to code repo.
 
-Goodhart tests are NEVER synced. Only contract tests and their JSON metadata
-are copied. The synced copy is read-only for the coding agent.
+Goodhart tests are NEVER synced. Only contract tests, their JSON metadata
+and emission compliance tests are copied. The synced copy is read-only for
+the coding agent.
 """
 
 from __future__ import annotations
@@ -13,14 +14,14 @@ import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from pact.project import ProjectManager
 
 logger = logging.getLogger(__name__)
 
-# ProjectManager, test-gen and the standard test selector use these paths.
+# Paths used by ProjectManager, test-gen and select_test_files.
 _VISIBLE_TEST_FILES = (
     "contract_test.py",
     "contract_test.test.ts",
@@ -28,6 +29,9 @@ _VISIBLE_TEST_FILES = (
     "contract_test.rs",
     "contract_test_suite.json",
     "test_suite.json",
+    "emission_test.py",
+    "emission_test.test.ts",
+    "emission_test.rs",
 )
 _GOODHART_TEST_FILES = (
     "goodhart_test.py",
@@ -38,7 +42,10 @@ _GOODHART_TEST_FILES = (
 
 
 def _regular_files(
-    dir_fd: int, names: tuple[str, ...],
+    dir_fd: int,
+    names: tuple[str, ...],
+    *,
+    onerror: Callable[[OSError], None] | None = None,
 ) -> Iterator[tuple[str, os.stat_result]]:
     # Resolve canonical names relative to the directory. This respects the
     # filesystem's case rules even when a longer absolute path wouldn't fit.
@@ -47,21 +54,46 @@ def _regular_files(
             info = os.lstat(name, dir_fd=dir_fd)
         except FileNotFoundError:
             continue
+        except OSError as error:
+            if onerror is None:
+                raise
+            onerror(error)
+            continue
         if stat.S_ISREG(info.st_mode):
             yield name, info
 
 
-def _goodhart_file_ids(audit_tests: Path) -> set[tuple[int, int]]:
-    """Find hidden hard-link targets, including moved and archived suites."""
-    def fail_on_error(error: OSError) -> None:
-        # A partial scan could mistake a hidden alias for a visible file.
-        raise error
+def _verified_hard_links(audit_tests: Path) -> set[tuple[int, int]]:
+    """Exclude hidden aliases, including moved and archived Goodhart files."""
+    hidden: set[tuple[int, int]] = set()
+    remaining: dict[tuple[int, int], int] = {}
+    complete = True
 
+    def scan_error(error: OSError) -> None:
+        nonlocal complete
+        if complete:
+            logger.warning("Could not verify all audit test links: %s", error)
+        complete = False
+
+    names = _VISIBLE_TEST_FILES + _GOODHART_TEST_FILES
+    try:
+        for _, _, _, fd in os.fwalk(audit_tests, onerror=scan_error):
+            for name, info in _regular_files(fd, names, onerror=scan_error):
+                if info.st_nlink <= 1:
+                    continue
+                key = (info.st_dev, info.st_ino)
+                if name in _GOODHART_TEST_FILES:
+                    hidden.add(key)
+                else:
+                    remaining[key] = remaining.get(key, info.st_nlink) - 1
+    except OSError as error:
+        scan_error(error)
+
+    # If a directory was unreadable, only trust inodes whose links were all
+    # accounted for by visible paths, including archived copies.
     return {
-        (info.st_dev, info.st_ino)
-        for _, _, _, fd in os.fwalk(audit_tests, onerror=fail_on_error)
-        for _, info in _regular_files(fd, _GOODHART_TEST_FILES)
-        if info.st_nlink > 1
+        key for key, count in remaining.items()
+        if key not in hidden and (complete or count == 0)
     }
 
 
@@ -82,7 +114,8 @@ def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
     """Copy visible tests from audit repo to code repo.
 
     Returns dict of {cid: status} where status is "synced" or "skipped".
-    Only direct contract files are visible, regardless of the component name.
+    Only direct contract and emission files are visible, regardless of
+    the component name.
     """
     if not project.has_audit_repo:
         return {}
@@ -94,7 +127,7 @@ def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
         return {}
 
     results: dict[str, str] = {}
-    hidden_files: set[tuple[int, int]] | None = None
+    verified_links: set[tuple[int, int]] | None = None
     blocked = synced_tests.is_symlink() or (
         synced_tests.exists() and synced_tests.samefile(audit_tests)
     )
@@ -115,10 +148,9 @@ def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
             os.close(fd)
         for name, info in sources:
             if info.st_nlink > 1:
-                # Archived visible copies may legitimately share this inode.
-                if hidden_files is None:
-                    hidden_files = _goodhart_file_ids(audit_tests)
-                if (info.st_dev, info.st_ino) in hidden_files:
+                if verified_links is None:
+                    verified_links = _verified_hard_links(audit_tests)
+                if (info.st_dev, info.st_ino) not in verified_links:
                     continue
             _copy_test(cid_dir / name, dest / name)
             results[cid] = "synced"

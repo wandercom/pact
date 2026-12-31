@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from pact import cli
+from pact.agents.test_author import generate_emission_compliance_test
 from pact.project import ProjectManager
 from pact.schemas import ComponentContract, ContractTestSuite, TestCase
 from pact.schemas_testgen import ToolIndex
@@ -89,6 +90,7 @@ def _check_isolation(project, before):
         assert not path.is_symlink(), path
         assert path.name.casefold() not in {
             "goodhart_test.py", "goodhart_test.test.ts", "goodhart_test_suite.json",
+            "goodhart_test.rs",
         }
         if path.is_file():
             data = path.read_bytes()
@@ -164,7 +166,9 @@ def _rename_case(project, monkeypatch, path, spelling):
     # lookups of this pair of spellings share the existing file.
     root = project.audit_root.parent
     aliases = {path.name: spelling, spelling: path.name}
+    parent = path.parent.stat()
     fspath = Path.__fspath__
+    lstat = os.lstat
 
     def lookup(path):
         original = fspath(path)
@@ -174,7 +178,19 @@ def _rename_case(project, monkeypatch, path, spelling):
                 return other
         return original
 
+    def lookup_relative(name, *, dir_fd=None):
+        try:
+            return lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            # Identify the directory by inode so the alias survives a rename.
+            if dir_fd is None or name not in aliases:
+                raise
+            if not os.path.samestat(os.fstat(dir_fd), parent):
+                raise
+            return lstat(aliases[name], dir_fd=dir_fd)
+
     monkeypatch.setattr(Path, "__fspath__", lookup)
+    monkeypatch.setattr(os, "lstat", lookup_relative)
     assert path.samefile(renamed)
     return renamed
 
@@ -240,6 +256,39 @@ def test_archived_hard_link_keeps_current_visible_source(project):
         _sync(project, {"one": PYTHON_FILES, "two": ()})
         _check_version(project, "one", 2)
         assert not (project.project_dir / "tests" / "two" / "archive").exists()
+
+
+@pytest.mark.parametrize("operation", ["open", "lstat"])
+def test_unreadable_archive_only_blocks_unverified_links(project, operation):
+    tests = project.audit_root / "tests"
+    project.save_test_suite(_suite("one"))
+    archive = _save_hidden(project, "one").rename(tests / "one" / "archive")
+    source = project.test_code_path("one")
+    source.unlink()
+    source.hardlink_to(archive / "goodhart_test.py")
+    project.save_test_suite(_suite("two"))
+    backup = tests / "two" / "backup"
+    backup.mkdir()
+    (backup / SOURCE).hardlink_to(project.test_code_path("two"))
+    project.save_test_suite(_suite("three")).unlink()
+    (archive / SOURCE).hardlink_to(project.test_code_path("three"))
+    archive_info = archive.stat()
+    original = getattr(os, operation)
+
+    def deny_archive(path, *args, **kwargs):
+        fd = kwargs.get("dir_fd")
+        if fd is not None and (
+            path == "archive" or os.path.samestat(os.fstat(fd), archive_info)
+        ):
+            raise PermissionError("unreadable archive")
+        return original(path, *args, **kwargs)
+
+    expected = {"one": (METADATA,), "two": PYTHON_FILES, "three": ()}
+    with patch.object(os, operation, deny_archive):
+        _sync(project, expected)
+    assert not project.dev_test_code_path("one").exists()
+    assert not project.dev_test_code_path("three").exists()
+    _sync(project, {**expected, "three": (SOURCE,)})
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -308,6 +357,22 @@ def test_typescript_sync_command(project, monkeypatch, capsys, source, metadata)
         ]
 
 
+@pytest.mark.parametrize("language", ["python", "typescript"])
+def test_exhaustive_selector_keeps_visible_emission_test(project, language):
+    project.config_path.write_text(f"language: {language}\n")
+    contract = ComponentContract(component_id="one", name="One", description="Sample")
+    code = generate_emission_compliance_test(contract, language=language)
+    emission = project.save_emission_test("one", code)
+    _save_hidden(project, "one").rename(project.audit_root / "tests" / "parked")
+    for _ in range(2):
+        _sync(project, {"one": (emission.name,), "parked": ()})
+        selected = select_test_files(
+            "one", project.project_dir, EvalTier.EXHAUSTIVE, language=language,
+        )
+        assert selected == [project.project_dir / "tests" / "one" / emission.name]
+        assert selected[0].read_bytes() == emission.read_bytes()
+
+
 def test_rename_remove_restore_and_remove_component(project):
     tests = project.audit_root / "tests"
     project.save_test_suite(_suite("one"))
@@ -361,6 +426,8 @@ def test_unrelated_audit_file_cannot_overwrite_local_test(project):
     ("typescript", "contract_test.ts"), ("typescript", "test_suite.json"),
     ("typescript", "contract_test.test.ts"), ("typescript", METADATA),
     ("rust", "contract_test.rs"),
+    ("python", "emission_test.py"), ("typescript", "emission_test.test.ts"),
+    ("rust", "emission_test.rs"),
 ])
 @pytest.mark.parametrize("uppercase", [False, True])
 def test_single_visible_file_without_companion(project, monkeypatch, language, name, uppercase):
@@ -489,10 +556,30 @@ def test_missing_audit_tests_after_sync(project):
 
 
 def _interrupt(project, expected, filename):
-    # An unfinished copy and a local file occupying the component path.
-    # Exercise a real failed attempt without relying on a particular copy API.
+    source = project.audit_root / "tests" / "stable" / filename
     target = project.project_dir / "tests" / "stable"
-    data = (project.audit_root / "tests" / "stable" / filename).read_bytes()
+    data = source.read_bytes()
+    previous = (target / filename).read_bytes()
+    entries = set(target.iterdir())
+    before = _snapshot(project.audit_root)
+    copy2 = shutil.copy2
+
+    def copy_half(src, dst, *, follow_symlinks=True):
+        if Path(src) != source:
+            return copy2(src, dst, follow_symlinks=follow_symlinks)
+        Path(dst).write_bytes(data[:len(data) // 2])
+        raise OSError("interrupted during copy")
+
+    with patch.object(shutil, "copy2", copy_half):
+        with pytest.raises(OSError, match="interrupted during copy"):
+            sync_visible_tests(project)
+    _check_isolation(project, before)
+    _check_copies(project, {**expected, "stable": ()})
+    assert (target / filename).read_bytes() == previous
+    assert set(target.iterdir()) == entries
+    _sync(project, expected)
+
+    # Also retry a pre-existing partial copy with a local file in the way.
     (target / filename).write_bytes(data[:len(data) // 2])
     partial = target.rename(target.with_name("partial"))
     pending = _snapshot(partial)
@@ -576,6 +663,7 @@ def test_sync_across_audit_edits(project, seed):
         elif action == "discard":
             (project.project_dir / "tests" / "stable" / rng.choice(PYTHON_FILES)).unlink()
         elif action == "interrupt":
+            project.save_test_suite(_suite("stable", step + 1))
             _interrupt(project, expected, rng.choice(PYTHON_FILES))
         elif action == "repeat":
             _sync(project, expected)
