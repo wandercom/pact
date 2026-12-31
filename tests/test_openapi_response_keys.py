@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 from pathlib import Path
 
 import pytest
@@ -23,13 +24,16 @@ HOLD = "#/components/responses/Hold"
 WAIT = "#/components/responses/Wait"
 DELAY_HEADER = "#/components/headers/Delay"
 DELAY = "#/components/schemas/Delay"
+DELAY_MEDIA = "#/components/mediaTypes/Delay"
+EXTERNAL = "https://ponds.invalid/delays.yaml"
 
 
 def _write_spec(
     root: Path, paths: dict, *, components: dict | None = None, filename: str = "openapi.yaml",
+    version: str = "3.0.3",
 ) -> None:
     spec = {
-        "openapi": "3.0.3",
+        "openapi": version,
         "info": {"title": "Ponds", "version": "1"},
         "components": {
             "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
@@ -78,7 +82,15 @@ def no_external_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
         if "delays.yaml" in str(path):
             pytest.fail(f"Unexpected external reference lookup: {path}")
 
+    def reject_network(*args, **kwargs) -> None:
+        pytest.fail("OpenAPI reference lookup must stay offline")
+
     _intercept(monkeypatch, [*_OPEN, (os, "open"), (os, "stat"), (os, "lstat")], guard)
+    monkeypatch.setattr("urllib.request.urlopen", reject_network)
+    monkeypatch.setattr(socket, "getaddrinfo", reject_network)
+    monkeypatch.setattr(socket, "create_connection", reject_network)
+    monkeypatch.setattr(socket.socket, "connect", reject_network)
+    monkeypatch.setattr(socket.socket, "connect_ex", reject_network)
 
 
 def test_numeric_429_counts_as_an_error_response(tmp_path: Path) -> None:
@@ -297,3 +309,140 @@ def test_only_exact_429_keys_declare_a_rate_limit(tmp_path: Path) -> None:
 
     assert _result(results, "static.openapi_error_responses").status == "pass"
     _assert_rate_limit(results, "not_detected", "suggestion")
+
+
+@pytest.mark.parametrize("version, status, severity", [
+    ("3.0.3", "pass", "info"),
+    ("3.1.2", "fail", "warning"),
+    ("3.2.0", "fail", "warning"),
+])
+def test_schema_ref_siblings_follow_openapi_version(
+    tmp_path: Path, version: str, status: str, severity: str,
+) -> None:
+    schema = {"allOf": [{"$ref": "#/components/schemas/Missing"}], "$ref": DELAY}
+    paths = {"/ponds": _get({429: _response(schema)})}
+    components = {"schemas": {"Delay": {"type": "integer"}}}
+    _write_spec(tmp_path, paths, components=components, version=version)
+
+    _assert_rate_limit(run_static_checks(tmp_path), status, severity)
+
+
+@pytest.mark.parametrize("entry", [DELAY, f"{DELAY}/$defs/Wait"])
+@pytest.mark.parametrize("ref", ["#/$defs/Seconds", "#seconds"])
+def test_schema_fragments_use_the_enclosing_resource(
+    tmp_path: Path, no_external_lookup, entry: str, ref: str,
+) -> None:
+    delay = {
+        "$id": "https://ponds.invalid/delay",
+        "$defs": {
+            "Seconds": {"$anchor": "seconds", "type": "integer"},
+            "Wait": {"allOf": [{"$ref": ref}, {"allOf": [{"$ref": ref}]}]},
+            "Unused": {"$ref": "#missing"},
+        },
+        "$ref": "#/$defs/Wait",
+    }
+    paths = {"/ponds": _get({429: _response({"$ref": entry})})}
+    _write_spec(tmp_path, paths, components={"schemas": {"Delay": delay}}, version="3.1.2")
+
+    _assert_rate_limit(run_static_checks(tmp_path), "pass", "info")
+
+
+@pytest.mark.parametrize("ref", [DELAY, "#seconds"])
+def test_fragment_cannot_escape_a_nested_schema_resource(tmp_path: Path, ref: str) -> None:
+    schema = {
+        "allOf": [{"$id": "urn:pond:wait", "$ref": ref}],
+        "examples": [{"$anchor": "seconds", "type": "integer"}],
+    }
+    paths = {"/ponds": _get({429: _response(schema)})}
+    components = {"schemas": {"Delay": {"$anchor": "seconds", "type": "integer"}}}
+    _write_spec(tmp_path, paths, components=components, version="3.1.2")
+
+    _assert_rate_limit(run_static_checks(tmp_path), "fail", "warning")
+
+
+@pytest.mark.parametrize("components", [
+    {"schemas": {"Delay": {"$anchor": "seconds", "type": "integer"}}},
+    {"headers": {"Delay": {"schema": {"$anchor": "seconds", "type": "integer"}}}},
+    {"headers": {"example": {"schema": {"$anchor": "seconds", "type": "integer"}}}},
+])
+def test_document_anchor_resolves_only_schema_positions(tmp_path: Path, components: dict) -> None:
+    schema = {"$ref": "#seconds", "examples": [{"$anchor": "seconds", "$ref": "#bad"}]}
+    paths = {"/ponds": _get({429: _response(schema)})}
+    _write_spec(tmp_path, paths, components=components, version="3.1.2")
+
+    _assert_rate_limit(run_static_checks(tmp_path), "pass", "info")
+
+
+@pytest.mark.parametrize("target", [
+    {"examples": [{"$anchor": "seconds"}]},
+    {"$id": "urn:pond:other", "$anchor": "seconds"},
+    {"$anchor": "seconds", "$ref": "#seconds"},
+    {"$anchor": "seconds", "allOf": [{"$ref": "#missing"}]},
+])
+def test_anchor_requires_a_valid_target_in_the_same_resource(tmp_path: Path, target: dict) -> None:
+    paths = {"/ponds": _get({429: _response({"$ref": "#seconds"})})}
+    components = {"schemas": {"Delay": target}}
+    _write_spec(tmp_path, paths, components=components, version="3.1.2")
+
+    _assert_rate_limit(run_static_checks(tmp_path), "fail", "warning")
+
+
+@pytest.mark.parametrize("media, targets", [
+    pytest.param({"$ref": DELAY_MEDIA}, {}, id="missing-media-type"),
+    pytest.param({"$ref": DELAY_MEDIA}, {"Delay": None}, id="null-media-type"),
+    pytest.param({"$ref": DELAY_MEDIA}, {"Delay": {"$ref": DELAY_MEDIA}}, id="cyclic-media-type"),
+    pytest.param({"$ref": DELAY_MEDIA}, {"Delay": {"schema": {"$ref": DELAY}}}, id="media-schema"),
+    pytest.param({"itemSchema": {"$ref": DELAY}}, {}, id="inline-item-schema"),
+    pytest.param(
+        {"$ref": DELAY_MEDIA}, {"Delay": {"itemSchema": {"allOf": [{"$ref": DELAY}]}}},
+        id="referenced-item-schema",
+    ),
+])
+def test_invalid_media_type_blocks_production(tmp_path: Path, media, targets) -> None:
+    initialize_production_pack(tmp_path)
+    header = {"content": {"application/jsonl": media}}
+    paths = {"/ponds": _get({429: _retry_after(header)})}
+    _write_spec(tmp_path, paths, components={"mediaTypes": targets}, version="3.2.0")
+    _make_ready_pack(tmp_path)
+
+    report = validate_production_pack(tmp_path)
+
+    _assert_rate_limit(report.static_checks, "fail", "warning")
+    assert report.passed is False
+    assert [f.item_id for f in report.findings if f.severity == "error"] == [RATE_LIMIT]
+
+
+def test_media_type_chain_with_valid_item_schema(tmp_path: Path) -> None:
+    header = {"content": {"application/jsonl": {"$ref": DELAY_MEDIA}}}
+    paths = {"/ponds": _get({429: _retry_after(header)})}
+    components = {
+        "mediaTypes": {
+            "Delay": {"$ref": "#/components/mediaTypes/Seconds"},
+            "Seconds": {"itemSchema": {"$ref": DELAY}},
+        },
+        "schemas": {"Delay": {"type": "integer"}},
+    }
+    _write_spec(tmp_path, paths, components=components, version="3.2.0")
+
+    _assert_rate_limit(run_static_checks(tmp_path), "pass", "info")
+
+
+@pytest.mark.parametrize("response", [
+    pytest.param({"$ref": EXTERNAL + HOLD}, id="response"),
+    pytest.param(_retry_after({"$ref": EXTERNAL + DELAY_HEADER}), id="header"),
+    pytest.param(_response({"$ref": EXTERNAL + DELAY}), id="schema"),
+    pytest.param(
+        _retry_after({"content": {"application/jsonl": {"$ref": EXTERNAL + DELAY_MEDIA}}}),
+        id="media-type",
+    ),
+])
+def test_https_references_fail_without_lookup(tmp_path: Path, no_external_lookup, response) -> None:
+    components = {
+        "responses": {"Hold": _response({"type": "integer"})},
+        "headers": {"Delay": {"schema": {"type": "integer"}}},
+        "schemas": {"Delay": {"type": "integer"}},
+        "mediaTypes": {"Delay": {"itemSchema": {"type": "integer"}}},
+    }
+    _write_spec(tmp_path, {"/ponds": _get({429: response})}, components=components, version="3.2.0")
+
+    _assert_rate_limit(run_static_checks(tmp_path), "fail", "warning")
