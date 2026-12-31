@@ -10,6 +10,7 @@ import json
 import os
 import random
 import stat
+from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
@@ -18,6 +19,7 @@ import pytest
 
 from pact.access_graph import generate_access_graph, save_access_graph
 from pact.certification import verify_artifact_hashes
+from pact.cli import cmd_sentinel_push_contract
 from pact.contracts import validate_all_contracts, validate_contract_incremental
 from pact.project import ProjectManager
 from pact.schemas import CertificationArtifact
@@ -521,6 +523,128 @@ def test_certification_directory_does_not_reserve_external_name(show):
     _assert_valid(reader, "rise")
     for graph in _graphs(reader):
         _assert_edges(graph, SHOW_EDGES)
+
+
+def test_unrelated_dangling_link_does_not_reserve_external_name(show):
+    link = show.project_dir / "contracts" / "theater.curtain"
+    link.symlink_to("missing", target_is_directory=True)
+    _edit(show, "rise", ["paper_moon", link.name])
+    reader = ProjectManager(show.project_dir)
+    _assert_valid(reader, "rise")
+    for graph in _graphs(reader):
+        _assert_edges(graph, SHOW_EDGES)
+
+
+@pytest.mark.parametrize("contents", ['["theater.curtain"]', '[null, 0]', '{"unfinished":'])
+def test_preexisting_file_is_not_a_contract_cache(tmp_project, contents):
+    path = tmp_project.tree_path.with_name("contract_ids.json")
+    path.write_text(contents)
+    _save_show(tmp_project, ["rise"], rise=["theater.curtain"])
+    _assert_valid(tmp_project, "rise")
+    for graph in _graphs(tmp_project):
+        _assert_edges(graph, {("show", "rise")})
+    assert path.read_text() == contents
+
+
+def test_legacy_offline_interface_link_reserves_exact_name(tmp_project):
+    _save_show(tmp_project, ["rise", "moon_paper"], rise=["paper_moon"])
+    path = tmp_project.contract_dir("paper_moon") / "interface.json"
+    path.symlink_to("missing.json")
+    reader = ProjectManager(tmp_project.project_dir)
+    for graph in _graphs(reader):
+        _assert_edges(graph, {("show", "rise"), ("show", "moon_paper")})
+    gate = _validate(reader)
+    assert not gate.passed
+    assert any("rise" in e and "paper_moon" in e and "no contract" in e for e in gate.details)
+    assert path.is_symlink()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_offline_contract_identity_without_suite(tmp_project, tmp_path, legacy):
+    _save_show(tmp_project, ["rise", "moon_paper"], rise=["PAPER_MOON"])
+    contract = _make_contract("paper_moon")
+    if legacy:
+        path = tmp_project.contract_dir("paper_moon") / "interface.json"
+        path.write_text(contract.model_dump_json())
+        assert tmp_project.load_all_contracts()["paper_moon"] == contract
+    else:
+        # No reader or test suite between publication and the outage.
+        tmp_project.save_contract(contract)
+    tmp_project.contract_dir("paper_moon").rename(tmp_path / "offline")
+    tmp_project.save_tree(_make_tree("show", "rise", "moon_paper"))
+    tmp_project.tree_path.unlink()
+    reader = ProjectManager(tmp_project.project_dir)
+    for graph in _graphs(reader):
+        _assert_edges(graph, {("show", "rise"), ("show", "moon_paper")})
+    contracts = reader.load_all_contracts()
+    errors = validate_contract_incremental(contracts["rise"], contracts)
+    assert any("rise" in e and "paper_moon" in e and "no contract" in e for e in errors)
+
+
+def test_case_variant_saves_reserve_only_distinct_directories(tmp_project):
+    tmp_project.save_contract(_make_contract("rise", ["PAPER_MOON"]))
+    for name in ("paper_moon", "Paper_Moon"):
+        tmp_project.save_contract(_make_contract(name))
+    reader = ProjectManager(tmp_project.project_dir)
+    contracts = reader.load_all_contracts()
+    errors = validate_contract_incremental(contracts["rise"], contracts)
+    if "Paper_Moon" in contracts:
+        _assert_ambiguous(errors, "PAPER_MOON")
+        expected = set()
+    else:
+        assert errors == []
+        expected = {("rise", "paper_moon")}
+    for graph in _graphs(reader):
+        _assert_edges(graph, expected)
+
+
+@pytest.mark.parametrize("cache", ["normal", "linked", "unavailable"])
+def test_sentinel_contract_outside_tree_survives_offline_directory(tmp_project, tmp_path, cache):
+    root = tmp_project.project_dir
+    children = ["rise", "moon_paper"]
+    tmp_project.save_tree(_make_tree("show", *children))
+    membership = tmp_project.tree_path.with_name("contract_ids.json")
+    if cache == "linked":
+        membership.symlink_to("shared.json")
+    elif cache == "unavailable":
+        membership.mkdir()
+    target = tmp_path / "props"
+    target.mkdir()
+    link = root / "contracts" / "paper_moon"
+    link.symlink_to(target, target_is_directory=True)
+    source = tmp_path / "contract.json"
+    for cid in ["show", *children, "paper_moon"]:
+        deps = {"show": children, "rise": ["paper_moon"]}.get(cid, [])
+        source.write_text(_make_contract(cid, deps).model_dump_json())
+        cmd_sentinel_push_contract(Namespace(
+            project_dir=root, component_id=cid, contract_file=source,
+        ))
+        tmp_project.save_test_suite(_make_suite(cid))
+
+    edges = {("show", "rise"), ("show", "moon_paper")}
+    for offline in (False, True, False):
+        if offline:
+            moved = target.rename(tmp_path / "offline")
+        reader = ProjectManager(root)
+        expected = edges if offline else edges | {("rise", "paper_moon")}
+        for graph in _graphs(reader):
+            _assert_edges(graph, expected)
+        if offline:
+            gate = _validate(reader)
+            assert not gate.passed
+            contracts = reader.load_all_contracts()
+            errors = validate_contract_incremental(contracts["rise"], contracts)
+            for messages in (gate.details, errors):
+                assert any(
+                    "rise" in e and "paper_moon" in e and "no contract" in e
+                    for e in messages
+                ), messages
+            moved.rename(target)
+        else:
+            _assert_valid(reader, "rise")
+        assert link.is_symlink()
+        if cache == "linked":
+            assert membership.is_symlink()
 
 
 def test_replacement_keeps_private_interface_mode(tmp_project, monkeypatch):

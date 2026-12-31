@@ -667,6 +667,48 @@ class ProjectManager:
             pass
         return None
 
+    def _remember_contract_ids(self, ids: set[str]) -> set[str]:
+        """Keep published contract names independent of the replaceable tree."""
+        path = self._decomp_dir / "contract_ids.json"
+
+        def read() -> set[str] | None:
+            if not path.exists():
+                return set()
+            if path.is_file():
+                data = json.loads(path.read_text())
+                if isinstance(data, dict) and data.keys() == {"pact_contract_ids"}:
+                    names = data["pact_contract_ids"]
+                    if isinstance(names, list) and all(isinstance(n, str) for n in names):
+                        return set(names)
+            return None  # An unrelated artifact must not be overwritten.
+
+        cached: set[str] = set()
+        try:
+            existing = read()
+            if existing is None:
+                return cached
+            cached = existing
+            if ids <= cached or path.is_symlink():
+                return cached
+            self._decomp_dir.mkdir(parents=True, exist_ok=True)
+            with self._tree_lock():
+                # Merge with any publisher that finished while we waited.
+                current = read()
+                if current is None:
+                    return cached
+                # Case-insensitive saves can reuse an existing spelling.
+                # Persist only names the directory scan would actually load.
+                cached = current
+                additions = (ids - cached).intersection(os.listdir(self._visible_contracts_dir))
+                if additions:
+                    cached.update(additions)
+                    text = json.dumps({"pact_contract_ids": sorted(cached)})
+                    self._atomic_write_text(path, text)
+                return cached
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not cache contract IDs for %s: %s", path, exc)
+            return cached
+
     def _tree_component_ids(self) -> list[str] | None:
         try:
             tree = self.load_tree() if self.tree_path.is_file() else None
@@ -795,6 +837,8 @@ class ProjectManager:
         d = self.contract_dir(contract.component_id)
         path = d / "interface.json"
         self._atomic_write_text(path.resolve(), contract.model_dump_json(indent=2))
+        if d.parent == self._visible_contracts_dir:
+            self._remember_contract_ids({d.name})
         from pact.interface_stub import render_stub, render_stub_ts, render_stub_js, render_stub_rust
         _stub_ext_map = {"typescript": ".ts", "javascript": ".js", "rust": ".rs"}
         _stub_fn_map = {"typescript": render_stub_ts, "javascript": render_stub_js, "rust": render_stub_rust}
@@ -822,16 +866,22 @@ class ProjectManager:
     def load_all_contracts(self) -> dict[str, ComponentContract]:
         contracts = ContractMap()
         contracts.known_ids.update(self._load_component_ids())
-        if not self._visible_contracts_dir.exists():
-            return contracts
-        for d in self._visible_contracts_dir.iterdir():
+        for d in self._visible_contracts_dir.glob("*"):
             if d.is_dir():
                 # Certification can create empty directories for unrelated names.
-                if (d / "interface.json").exists() or any((d / "history").glob("*.json")):
+                interface = d / "interface.json"
+                if interface.exists(follow_symlinks=False) or any((d / "history").glob("*.json")):
                     contracts.known_ids.add(d.name)
                 c = self.load_contract(d.name)
                 if c:
                     contracts[d.name] = c
+            elif d.is_symlink():
+                # An offline legacy link may predate the cache. A corresponding
+                # suite distinguishes it from a link unrelated to a component.
+                suite = self._visible_tests_dir / d.name / "contract_test_suite.json"
+                if suite.is_file():
+                    contracts.known_ids.add(d.name)
+        contracts.known_ids.update(self._remember_contract_ids(set(contracts)))
         return contracts
 
     # ── Test Suites ────────────────────────────────────────────────
