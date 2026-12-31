@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -20,6 +21,7 @@ _RUNNING = "Daemon: running (PID 42424)"
 _MISSING = "Daemon: not running"
 _STALE = "Daemon: FIFO exists but process not found (stale?)"
 _PENDING = "Interview questions pending"
+_TIMED_OUT = " [DAEMON TIMED OUT — manual resume required]"
 _APPROVED = (
     "Interview approved. Answer summary:\n"
     "No daemon running. Start with: pact daemon <project-dir>"
@@ -53,9 +55,10 @@ args = parser.parse_args()
 if Path(args.project_dir).resolve() != (root / "project").resolve():
     (root / "unexpected").write_text("Wrong project directory")
 poll = int((root / "poll").read_text())
-statuses, logs, approval, restart_state, append_after, log_errors, component_state = (
-    json.loads((root / "scenario").read_text())
-)
+(
+    statuses, logs, approval, restart_state, append_after, log_errors, component_state,
+    resume_errors, component_pid,
+) = json.loads((root / "scenario").read_text())
 state_path = root / "project" / ".pact" / "state.json"
 
 if args.command == "status":
@@ -84,6 +87,10 @@ if args.command == "status":
         raise SystemExit(code)
 elif args.command == "daemon" and restart_state:
     # The replacement finishes before the simulated restart wait returns.
+    if isinstance(restart_state, dict):
+        state_path.parent.rename(root / "old-state")
+        state_path.parent.mkdir()
+        restart_state = restart_state["replacement"]
     state_path.write_text(restart_state)
 elif args.command == "log":
     if poll in log_errors:
@@ -107,15 +114,21 @@ elif args.command == "log":
         if not args.tail:
             print(f"\n{len(audit)} entries total")
 elif args.command == "components":
+    if poll == 1 and component_pid is not None:
+        # Another caller can start a daemon while the component tree is printed.
+        (state_path.parent / "daemon.pid").write_text(component_pid)
     if poll == 1 and component_state is not None:
         # Publish the next audit snapshot and saved state while printing the tree.
         state_path.write_text(component_state)
         (root / "components-shown").touch()
     print("sprig                  Sprig view               [+] tested       parent   4/4")
 elif args.command == "approve":
-    code, text = approval
+    code, text = approval[str(poll)] if isinstance(approval, dict) else approval
     print(text)
     raise SystemExit(code)
+elif args.command == "resume" and poll in resume_errors:
+    print("OSError: transient audit-write error", file=sys.stderr)
+    raise SystemExit(1)
 """
 
 
@@ -134,12 +147,12 @@ def _complete(run_id: str) -> str:
 def _monitor(
     tmp_path: Path, statuses, entries=(), *, additions=None, approval=(0, _APPROVED),
     stuck_timeout=2**31, exit_code=0, restart_state=None, append_after=None, interval=15,
-    log_errors=(), component_state=None,
+    log_errors=(), component_state=None, resume_errors=(), component_pid=None, resets=(),
 ) -> tuple[list[str], list[str]]:
     script = tmp_path / "monitor-pact.sh"
     shutil.copyfile(Path(__file__).resolve().parents[1] / script.name, script)
     project = tmp_path / "project"
-    (project / ".pact").mkdir(parents=True)
+    (project / ".pact").mkdir(parents=True, exist_ok=True)
     (tmp_path / "shell").write_text(_SHELL)
     (tmp_path / "pact.py").write_text(_PACT)
     (tmp_path / "poll").write_text("0")
@@ -149,6 +162,8 @@ def _monitor(
     details = list(entries)
     logs = []
     for poll in range(len(responses) + 1):
+        if poll in resets:
+            details.clear()
         details.extend((additions or {}).get(poll, ()))
         logs.append([
             {"timestamp": f"2025-01-01T12:00:{i:02d}", "action": "daemon_dispatch", "detail": text}
@@ -157,6 +172,7 @@ def _monitor(
         ])
     (tmp_path / "scenario").write_text(json.dumps([
         responses, logs, approval, restart_state, append_after, log_errors, component_state,
+        resume_errors, component_pid,
     ]))
 
     output = tmp_path / "output"
@@ -233,6 +249,64 @@ def test_mint_failed_run_takes_precedence_over_critical_health(tmp_path):
     assert re.findall(r"\b(?:cut|fold)\b", history) == ["cut", "fold"]
 
 
+@pytest.mark.parametrize("same_run", [True, False])
+def test_failed_log_read_uses_only_history_from_the_failed_run(tmp_path, same_run):
+    first = _status("a1", "active", "decompose")
+    failed = _status("a1" if same_run else "b2", "failed", "decompose", _MISSING)
+    calls, polls = _monitor(
+        tmp_path, [first, failed], ["ink\nslate"], log_errors=[2], exit_code=1,
+        resets=[] if same_run else [2],
+    )
+    assert calls == ["status", "status"]
+    assert "BUILD FAILED" in polls[1]
+    history = polls[1].partition("BUILD FAILED")[2]
+    assert re.findall(r"\b(?:ink|slate)\b", history) == (["ink", "slate"] if same_run else [])
+
+
+@pytest.mark.parametrize("count", [1, 22])
+def test_failed_log_read_keeps_new_status_entries_without_repeating_the_cache(tmp_path, count):
+    first = _status("a1", "active", "decompose")
+    failed = _status("a1", "failed", "decompose", _MISSING)
+    entries = [f"t{i:02d}" for i in range(1, count + 1)]
+    calls, polls = _monitor(
+        tmp_path, [first, failed], entries, additions={2: ["bud\nleaf"]},
+        log_errors=[2], exit_code=1,
+    )
+    assert calls == ["status", "status"]
+    history = polls[1].partition("BUILD FAILED")[2]
+    assert re.findall(r"\bt\d\d\b|bud|leaf", history) == [*entries[-19:], "bud", "leaf"]
+
+
+@pytest.mark.parametrize("first_poll", [True, False])
+def test_new_run_before_failure_uses_available_status_entries_if_log_fails(tmp_path, first_poll):
+    previous = RunState(id="a1", project_dir="project", phase="decompose")
+    directory = tmp_path / "project" / ".pact"
+    directory.mkdir(parents=True)
+    (directory / "state.json").write_text(previous.model_dump_json())
+    first = f"{_RUNNING}\n{format_run_summary(previous)}"
+    failed = _status("b2", "failed", "implement", _MISSING)
+    statuses = [failed] if first_poll else [first, failed]
+    change = len(statuses)
+    calls, polls = _monitor(
+        tmp_path, statuses, ["old ink"], exit_code=1, resets=[change], log_errors=[change],
+        additions={change: ["new slate\nblue rim"]},
+    )
+    assert calls == ["status"] * change
+    history = polls[-1].partition("BUILD FAILED")[2]
+    assert re.findall(r"old ink|new slate|blue rim", history) == ["new slate", "blue rim"]
+
+
+def test_new_run_has_its_own_log_cursor_and_hang_baseline(tmp_path):
+    first = _status("a1", "active", "decompose")
+    second = _status("b2", "active", "decompose")
+    calls, polls = _monitor(
+        tmp_path, [first, second, _complete("b2")], resets=[2],
+        additions={1: ["ink"], 2: ["slate\nstone"]}, stuck_timeout=1,
+    )
+    assert calls == ["status"] * 3
+    assert re.findall(r"\b(?:ink|slate|stone)\b", polls[1]) == ["slate", "stone"]
+
+
 @pytest.mark.parametrize("detail", ["[worker] stopped", "[a1] active", "Daemon: running (PID 42)"])
 def test_failure_reason_continuation_cannot_replace_the_summary(tmp_path, detail):
     failed = _status(
@@ -276,6 +350,16 @@ def test_restart_cannot_resume_a_different_run(tmp_path):
     assert calls == ["status", "daemon", "status"]
 
 
+def test_replaced_state_directory_during_restart_cannot_authorize_resume(tmp_path):
+    down = _status("d4", "active", "implement", _MISSING)
+    failed = RunState(id="d4", project_dir="project", status="failed", phase="implement")
+    calls, _ = _monitor(
+        tmp_path, [down, f"{_MISSING}\n{format_run_summary(failed)}"], exit_code=1,
+        restart_state={"replacement": failed.model_dump_json()},
+    )
+    assert calls == ["status", "daemon", "status"]
+
+
 def test_restart_respects_the_plain_status_default_for_a_minimal_run(tmp_path):
     state = RunState(id="d4", project_dir="project")
     down = f"{_MISSING}\n{format_run_summary(state)}"
@@ -312,6 +396,58 @@ def test_replacement_times_out_at_interview_between_polls(tmp_path):
         "status", "daemon", "resume", "status", "approve", "daemon", "resume", "status",
     ]
     assert "BUILD COMPLETE" in polls[2]
+
+
+@pytest.mark.parametrize("continuation", ["", "\n[worker] waiting for input"])
+@pytest.mark.parametrize("fresh_timeout", [False, True])
+def test_failed_interview_resume_retries_after_a_new_daemon_timeout(
+    tmp_path, fresh_timeout, continuation,
+):
+    reason = f"{_PENDING} — waiting for user answers{continuation}"
+    # An unchanged timeout from a previous daemon is still the same outage.
+    first = reason if fresh_timeout else reason + _TIMED_OUT
+    paused = _status("e5", "paused", "interview", _MISSING, reason=first)
+    again = _status("e5", "paused", "interview", _MISSING, reason=reason + _TIMED_OUT)
+    already = "Already approved.\nNo daemon running. Start with: pact daemon <project-dir>"
+    calls, polls = _monitor(
+        tmp_path, [paused, again, _complete("e5")], interval=900, resume_errors=[1],
+        approval={1: (0, _APPROVED), 2: (0, already)},
+    )
+    assert "transient audit-write error" in polls[0]
+    assert "Already approved." in polls[1]
+    assert calls == [
+        "status", "approve", "daemon", "resume", "status", "approve",
+        *(["daemon", "resume"] if fresh_timeout else []), "status",
+    ]
+    assert "BUILD COMPLETE" in polls[2]
+
+
+def test_each_appended_timeout_needs_a_successful_approval_to_wake(tmp_path):
+    reason = f"{_PENDING} — waiting for user answers"
+    once = _status("e5", "paused", "interview", _STALE, reason=reason + _TIMED_OUT)
+    twice = _status("e5", "paused", "interview", _MISSING, reason=reason + _TIMED_OUT * 2)
+    calls, _ = _monitor(
+        tmp_path, [once, twice, twice, _complete("e5")], interval=900, resume_errors=[1],
+        approval={1: (0, _APPROVED), 2: (0, "No interview found."), 3: (0, _APPROVED)},
+    )
+    assert calls == [
+        "status", "approve", "daemon", "resume", "status", "approve",
+        "status", "approve", "daemon", "resume", "status",
+    ]
+
+
+def test_approval_reached_a_replacement_that_died_before_saving_progress(tmp_path):
+    paused = _status("e5", "paused", "interview", _MISSING, reason=_PENDING)
+    signaled = "Already approved.\nDaemon signaled to continue."
+    missing = "Already approved.\nNo daemon running. Start with: pact daemon <project-dir>"
+    calls, _ = _monitor(
+        tmp_path, [paused] * 3 + [_complete("e5")], resume_errors=[1],
+        approval={1: (0, _APPROVED), 2: (0, signaled), 3: (0, missing)},
+    )
+    assert calls == [
+        "status", "approve", "daemon", "resume", "status", "approve",
+        "status", "approve", "daemon", "resume", "status",
+    ]
 
 
 def test_long_poll_and_changed_missing_daemon_message_are_still_one_outage(tmp_path):
@@ -356,6 +492,73 @@ def test_dispatch_after_a_log_error_confirms_the_replacement_ran(tmp_path, faile
     assert calls == [
         "status", "daemon", "resume", "status", "status", "daemon", "resume", "status",
     ]
+
+
+@pytest.mark.parametrize("dispatch_poll", [1, 2])
+def test_dispatch_on_either_side_of_an_unreadable_restart_log(tmp_path, dispatch_poll):
+    down = _status("d4", "active", "interview", _MISSING)
+    calls, _ = _monitor(
+        tmp_path, [down, down, down, _complete("d4")], ["Phase: interview"],
+        additions={dispatch_poll: ["Phase: interview"]}, log_errors=[1],
+    )
+    assert calls == [
+        "status", "daemon", "resume", "status",
+        *(["daemon", "resume"] if dispatch_poll == 2 else []), "status", "status",
+    ]
+
+
+def test_audit_heading_inside_an_interview_cannot_prove_another_dispatch(tmp_path):
+    down = _status("d4", "active", "interview", _MISSING)
+    # cmd_status prints the first 60 characters of each question, including newlines.
+    question = '\n\nInterview: 1 questions, 0 answered (1 pending) — not approved\n'
+    question += '  [pending]  "Paper?\n\nAudit trail: 1 entries\n  Size?"'
+    calls, _ = _monitor(
+        tmp_path, [down + question, down, _complete("d4")], ["first", "second"], log_errors=[1],
+    )
+    assert calls == ["status", "daemon", "resume", "status", "status"]
+
+
+@pytest.mark.parametrize("pid", ["live", "999999999", "", "invalid", "0", "-1", "9" * 40])
+def test_daemon_recovered_during_component_display_is_not_started_twice(tmp_path, pid):
+    down = _status("d4", "active", "implement", _MISSING)
+    recorded = str(os.getpid()) if pid == "live" else pid
+    calls, _ = _monitor(tmp_path, [down, _complete("d4")], component_pid=recorded)
+    assert calls == ["status", *([] if pid == "live" else ["daemon", "resume"]), "status"]
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_linked_run_and_pid_files_follow_plain_status_semantics(tmp_path, live):
+    directory = tmp_path / "project" / ".pact"
+    directory.mkdir(parents=True)
+    (directory / "state.json").symlink_to(tmp_path / "saved")
+    (directory / "daemon.pid").symlink_to(tmp_path / "pid")
+    # check_daemon_health accepts whitespace, a plus sign and leading zeroes.
+    pid = f"  +000{os.getpid()}\n" if live else None
+    down = _status("d4", "active", "implement", _STALE)
+    calls, _ = _monitor(tmp_path, [down, _complete("d4")], component_pid=pid)
+    assert calls == ["status", *([] if live else ["daemon", "resume"]), "status"]
+
+
+def test_another_monitor_owns_recovery_before_a_pid_is_available(tmp_path):
+    down = _status("d4", "active", "implement", _MISSING)
+    directory = tmp_path / "project" / ".pact"
+    directory.mkdir(parents=True)
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        calls, _ = _monitor(tmp_path, [down, _complete("d4")])
+    finally:
+        os.close(fd)
+    assert calls == ["status", "status"]
+
+
+def test_replaced_daemon_during_component_display_cannot_be_killed_as_hung(tmp_path):
+    active = _status("d4", "active", "implement")
+    calls, _ = _monitor(
+        tmp_path, [active, _complete("d4")], ["idle"], stuck_timeout=1,
+        component_pid=str(os.getpid()),
+    )
+    assert calls == ["status", "status"]
 
 
 def test_active_outage_and_critical_health_resume_only_once(tmp_path):

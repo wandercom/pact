@@ -67,6 +67,7 @@ read_status() {
     local status line daemon summary
     local header='^\[(.*)\][[:space:]]+([^[:space:]]+)([[:space:]]+(\$[^[:space:]]+))?'
     local running='^running( \(PID (-?[0-9]+)\))?$'
+    local audit=$'\n\nAudit trail: ([1-9][0-9]*) entries\n'
     status=$("$PACT" status "$PROJECT") || return 1
 
     {
@@ -78,6 +79,16 @@ read_status() {
     RUN_ID=${BASH_REMATCH[1]}
     STATE=${BASH_REMATCH[2]}
     COST=${BASH_REMATCH[4]}
+    # Plain status includes the entry count even if the following log call fails.
+    STATUS_LOG_COUNT=0 STATUS_TAIL=""
+    if [[ "$status" =~ $audit ]]; then
+        STATUS_LOG_COUNT=${BASH_REMATCH[1]}
+        STATUS_TAIL=${status#*"${BASH_REMATCH[0]}"}
+        # A question or detail can contain a second, indistinguishable heading.
+        if [[ "$STATUS_TAIL" =~ $audit ]]; then
+            STATUS_LOG_COUNT="" STATUS_TAIL=""
+        fi
+    fi
     PHASE="" DPID="" HEALTH="" REASON=""
     while IFS= read -r line; do
         case "$line" in
@@ -88,6 +99,8 @@ read_status() {
                 break
                 ;;
             "Interview:"*|"Decomposition:"*|"Audit trail:"*) break ;;
+            # The daemon appends its timeout to the last line of the reason.
+            *) [[ -z "$REASON" || -z "$line" ]] || REASON+=$'\n'"$line" ;;
         esac
     done <<< "$status"
 
@@ -115,11 +128,11 @@ print_status() {
 # Keep one structured snapshot. Details may contain timestamps or whole log lines.
 read_log() {
     local log metadata
-    AUDIT_TS="" DISPATCH_COUNT=""
+    AUDIT_TS="" LAST_DISPATCH=""
     log=$("$PACT" log "$PROJECT" --json) || return 1
     # cmd_log reports an empty audit in plain text even with --json.
     if [[ "$log" == "No audit entries." ]]; then
-        LOG_COUNT=0 DISPATCH_COUNT=0 LOG="[]"
+        LOG_COUNT=0 LAST_DISPATCH=0 LOG="[]"
         return 0
     fi
     metadata=$("$PYTHON_BIN" -BIS -c '
@@ -127,28 +140,45 @@ import json
 import sys
 
 entries = json.load(sys.stdin)
-dispatches = sum(entry.get("action") == "daemon_dispatch" for entry in entries)
-print(len(entries), dispatches, entries[-1].get("timestamp", "")[:19] if entries else "")
+last_dispatch = next((i for i in range(len(entries), 0, -1)
+                      if entries[i - 1].get("action") == "daemon_dispatch"), 0)
+print(len(entries), last_dispatch, entries[-1].get("timestamp", "")[:19] if entries else "")
 ' <<< "$log") || return 1
-    read -r LOG_COUNT DISPATCH_COUNT AUDIT_TS <<< "$metadata"
+    read -r LOG_COUNT LAST_DISPATCH AUDIT_TS <<< "$metadata"
     LOG=$log
 }
 
 print_log_tail() {
-    local limit="$1" label="${2:-(last $1 entries)}"
-    (( LOG_COUNT > 0 )) || return 0
+    local limit="$1" label="${2:-(last $1 entries)}" end="${3:-$LOG_COUNT}"
+    (( LOG_COUNT > 0 && end > 0 )) || return 0
     echo "  ┌─ pact log $label ─────────────────────────"
     "$PYTHON_BIN" -BIS -c '
 import json
 import sys
 
-for entry in json.load(sys.stdin)[-int(sys.argv[1]):]:
+entries = json.load(sys.stdin)
+end = min(len(entries), int(sys.argv[2]))
+for entry in entries[max(0, end - int(sys.argv[1])):end]:
     ts = entry.get("timestamp", "")[:19]
     action = entry.get("action", "")
     detail = entry.get("detail", "")
     print(f"  │ {ts}  {action:<20s}  {detail}".replace("\n", "\n  │ "))
-' "$limit" <<< "$LOG" || return 1
+' "$limit" "$end" <<< "$LOG" || return 1
     echo "  └──────────────────────────────────────────────────────"
+}
+
+print_failure_log() {
+    if ! read_log; then
+        echo "[$(ts)] ⚠  pact log failed — using last available snapshot" >&2
+        if [[ -n "$STATUS_TAIL" ]] && (( STATUS_LOG_COUNT > LOG_COUNT )); then
+            # cmd_status includes the last five entries. Exclude their positions
+            # from the cached history even when their details span several lines.
+            print_log_tail 15 "(cached)" "$(( STATUS_LOG_COUNT - 5 ))"
+            printf '%s\n' "$STATUS_TAIL" | sed 's/^/  │ /'
+            return
+        fi
+    fi
+    print_log_tail 20
 }
 
 show_log_updates() {
@@ -191,12 +221,27 @@ iso_to_epoch() {
 # In particular, pact resume deliberately reopens failed runs.
 run_is_current() {
     if ! "$PYTHON_BIN" -BIS -c '
+import fcntl
 import json
+import os
+import stat
 import sys
 
-path, run_id, status = sys.argv[1:]
+directory, run_id, status, action, observed_pid = sys.argv[1:]
+
+def open_local(name, flags):
+    fd = os.open(name, flags | os.O_NONBLOCK, dir_fd=9)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        sys.exit(1)
+    return fd
+
 try:
-    with open(path, encoding="utf-8") as stream:
+    # The shell keeps this directory descriptor open throughout recovery.
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if not os.path.samestat(os.fstat(9), os.stat(directory)):
+        sys.exit(1)
+    with open("state.json", encoding="utf-8", opener=open_local) as stream:
         state = json.load(stream)
 except (OSError, ValueError):
     sys.exit(1)
@@ -205,8 +250,23 @@ if not isinstance(state, dict) or not isinstance(state.get("project_dir"), str):
     sys.exit(1)
 if state.get("id") != run_id or state.get("status", "active") != status:
     sys.exit(1)
-' "$PROJECT/.pact/state.json" "$RUN_ID" "$STATE"; then
-        echo "[$(ts)] ⚠  run changed or unavailable — deferring to next status" >&2
+
+# An independent caller may have started a daemon since plain status.
+if action:
+    try:
+        with open("daemon.pid", encoding="utf-8", opener=open_local) as stream:
+            pid = int(stream.read().strip())
+        if action == "hang" and str(pid) != observed_pid:
+            sys.exit(1)
+        if action == "start" and 0 < pid <= 2147483647:
+            os.kill(pid, 0)
+            sys.exit(1)
+    except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
+        pass
+    except OSError:
+        sys.exit(1)
+' "$PROJECT/.pact" "$RUN_ID" "$STATE" "${1:-}" "$DPID"; then
+        echo "[$(ts)] ⚠  run unavailable, changed or already recovering — deferring to next status" >&2
         return 1
     fi
 }
@@ -217,16 +277,17 @@ resume_run() {
 }
 
 restart_daemon() {
-    run_is_current || return
+    run_is_current start || return
     if [[ "$DAEMON" == stopped ]]; then
         echo "[$(ts)] ⚠  daemon dead — restarting..."
     fi
-    "$PACT" daemon "$PROJECT" &
+    "$PACT" daemon "$PROJECT" 9<&- &
     sleep 4
     resume_run
     RESTARTED=1
-    RESTART_RUN=$RUN_ID RESTART_STATE=$STATE RESTART_PHASE=$PHASE
-    RESTART_DISPATCHES=$DISPATCH_COUNT
+    RESTART_STATE=$STATE RESTART_PHASE=$PHASE RESTART_REASON=$REASON
+    RESTART_LOG_COUNT=$LOG_COUNT
+    [[ -n "$LAST_DISPATCH" ]] || RESTART_LOG_COUNT=$STATUS_LOG_COUNT
     LAST_AUDIT_TS=""
 }
 
@@ -247,7 +308,7 @@ check_hang() {
         # Confirm silence after component display without advancing the display cursor.
         read_log || return
         [[ "$LOG_COUNT" == "$SEEN_LOG_ENTRIES" && "$AUDIT_TS" == "$LAST_AUDIT_TS" ]] || return
-        run_is_current || return
+        run_is_current hang || return
         echo "[$(ts)] ⚠  SILENT HANG — no new entries for ${silent_secs}s — restarting"
         if [[ -n "$DPID" ]]; then
             kill "$DPID" 2>/dev/null || true
@@ -270,8 +331,11 @@ recover_run() {
             return
         fi
         printf '%s\n' "$approval" | grep -E 'Q:|Daemon|approved|No daemon running' | head -6
-        # Another caller may have started a daemon since the status poll.
-        [[ "${approval##*$'\n'}" == "Daemon signaled to continue." ]] && return
+        # A successful signal proves a daemon was listening between polls.
+        if [[ "${approval##*$'\n'}" == "Daemon signaled to continue." ]]; then
+            RESTARTED=0
+            return
+        fi
     elif [[ "$HEALTH" == CRITICAL || "$HEALTH" == DEGRADED ]]; then
         if [[ "$DAEMON" == running ]]; then
             echo "[$(ts)] → HEALTH GATE — running: pact resume"
@@ -302,6 +366,16 @@ sep
 LOG_COUNT=0
 SEEN_LOG_ENTRIES=0
 LAST_AUDIT_TS=""
+# A fresh run can replace the startup audit before the first successful poll.
+unset LAST_RUN_ID
+if [[ -f "$PROJECT/.pact/state.json" ]]; then
+    LAST_RUN_ID=$("$PYTHON_BIN" -BIS -c '
+import json
+import sys
+
+print(json.load(sys.stdin)["id"])
+' < "$PROJECT/.pact/state.json" 2>/dev/null) || unset LAST_RUN_ID
+fi
 if read_log; then
     SEEN_LOG_ENTRIES=$LOG_COUNT
     LAST_AUDIT_TS=$AUDIT_TS
@@ -312,6 +386,7 @@ fi
 POLL=0
 LAST_PHASE=""
 RESTARTED=0
+TIMEOUT_MARKER=" [DAEMON TIMED OUT — manual resume required]"
 
 while true; do
     if ! read_status; then
@@ -320,6 +395,14 @@ while true; do
         continue
     fi
     print_status
+
+    # A new run replaces the audit file. Never reuse another run's fallback,
+    # position in the log, or evidence of a hang or previous restart.
+    if [[ -n "${LAST_RUN_ID+x}" && "$RUN_ID" != "$LAST_RUN_ID" ]]; then
+        LOG_COUNT=0 LOG="[]" SEEN_LOG_ENTRIES=0
+        LAST_AUDIT_TS="" LAST_PHASE="" RESTARTED=0
+    fi
+    LAST_RUN_ID=$RUN_ID
 
     # ── terminal states take precedence over every recovery action ──
     case "$STATE" in
@@ -336,8 +419,7 @@ while true; do
             sep
             echo "[$(ts)] ❌  BUILD FAILED"
             sep
-            read_log || echo "[$(ts)] ⚠  pact log failed — using last available snapshot" >&2
-            print_log_tail 20
+            print_failure_log
             exit 1
             ;;
     esac
@@ -351,22 +433,22 @@ while true; do
         show_log_updates
     fi
 
-    # A replacement can dispatch work, advance or pause, and die between polls.
-    # Keep suppressing duplicate starts only while the same outage persists.
+    # A replacement can dispatch work or time out waiting for a signal between
+    # polls. A repeated status still carries the old timeout marker.
     if [[ "$RESTARTED" == 1 ]]; then
-        if [[ "$DAEMON" == running || "$RUN_ID" != "$RESTART_RUN" || "$STATE" != "$RESTART_STATE" ||
-              ( -n "$PHASE" && -n "$RESTART_PHASE" && "$PHASE" != "$RESTART_PHASE" ) ]]; then
+        # If both sources were ambiguous, establish a baseline on the next good read.
+        if [[ -z "$RESTART_LOG_COUNT" && -n "$LAST_DISPATCH" ]]; then
+            RESTART_LOG_COUNT=$LOG_COUNT
+        fi
+        if [[ "$DAEMON" == running || "$STATE" != "$RESTART_STATE" ||
+              ( -n "$PHASE" && -n "$RESTART_PHASE" && "$PHASE" != "$RESTART_PHASE" ) ||
+              ( "$STATE" == paused && "$REASON" == "$RESTART_REASON"*"$TIMEOUT_MARKER" ) ||
+              ( -n "$LAST_DISPATCH" && "$LAST_DISPATCH" -gt "$RESTART_LOG_COUNT" ) ]]; then
             RESTARTED=0
-        elif [[ -n "$DISPATCH_COUNT" ]]; then
-            # An unreadable log cannot establish a baseline or prove progress.
-            if [[ -n "$RESTART_DISPATCHES" ]] && (( DISPATCH_COUNT > RESTART_DISPATCHES )); then
-                RESTARTED=0
-            fi
-            RESTART_DISPATCHES=$DISPATCH_COUNT
         fi
     fi
 
     print_components
-    recover_run
+    recover_run 9<"$PROJECT/.pact"
     sleep "$INTERVAL"
 done
