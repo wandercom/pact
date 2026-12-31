@@ -8,12 +8,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import yaml
 
 from pact.planned_evidence import PlannedEvidenceGap, check_planned_evidence
 from pact.project import ProjectManager
 from pact.schemas import DecompositionTree
 from pact.sync import sync_visible_tests
 from pact.test_harness import EvalTier, select_test_files
+from pact.wizard import build_wizard_questions, generate_pact_yaml, run_wizard_interactive
 from tests.test_external_deps import _make_contract, _make_suite
 from tests.test_hierarchy import _make_tree
 from tests.test_project import tmp_project as tmp_project
@@ -116,6 +118,29 @@ def test_visible_suite_metadata_cannot_replace_executable(tmp_project: ProjectMa
     assert tmp_project.load_test_suite("reed") is not None
 
     assert _gaps(tmp_project) == [("reed", "contract_tests", "missing")]
+
+
+@pytest.mark.parametrize("language", ["python", "Python", "JAVASCRIPT", "TypeScript", "Rust"])
+def test_wizard_language_preserves_missing_visible_test(tmp_project: ProjectManager, language: str):
+    question = next(q for q in build_wizard_questions() if q.id == "language")
+    answers = iter([language])
+    config = run_wizard_interactive([question], input_fn=lambda _: next(answers))
+    tmp_project.config_path.write_text(yaml.safe_dump(generate_pact_yaml(config)))
+    assert tmp_project.language == language
+    _complete(tmp_project, "reed")
+    visible = tmp_project.audit_root / "tests/reed/contract_test.py"
+    hidden = tmp_project.audit_root / "tests/reed/goodhart/goodhart_test.py"
+    assert select_test_files(
+        "reed", tmp_project.audit_root, EvalTier.EXHAUSTIVE, language=language,
+    ) == [visible, hidden]
+    visible.unlink()
+    assert tmp_project.load_test_suite("reed") is not None
+
+    assert _report(tmp_project) == [
+        PlannedEvidenceGap("reed", "contract_tests", "missing", visible),
+    ]
+    tmp_project.save_test_suite(_make_suite("reed"))
+    assert _report(tmp_project) == []
 
 
 @pytest.mark.parametrize("linked", [False, True], ids=["regular", "internal-link"])
@@ -465,6 +490,28 @@ def test_noncanonical_id_cannot_share_evidence(tmp_project: ProjectManager, alia
     ]
 
 
+def test_case_only_component_rename_keeps_evidence(tmp_project: ProjectManager, monkeypatch):
+    _complete(tmp_project, "loom", "shuttle")
+    _complete(tmp_project, "Loom", "shuttle")
+    parents = {tmp_project.audit_root / name for name in ("contracts", "tests")}
+    iterdir = Path.iterdir
+
+    def original_spelling(path: Path):
+        # On case-sensitive disks the second save created a second directory.
+        # Show only the original spelling, as a case-insensitive disk does.
+        for entry in iterdir(path):
+            if path not in parents or entry.name != "Loom":
+                yield entry
+
+    monkeypatch.setattr(Path, "iterdir", original_spelling)
+    assert _report(tmp_project) == []
+    visible = tmp_project.test_code_path("Loom")
+    visible.unlink()
+    assert _report(tmp_project) == [
+        PlannedEvidenceGap("Loom", "contract_tests", "missing", visible),
+    ]
+
+
 def test_case_alias_cannot_share_a_component_directory(tmp_project: ProjectManager, monkeypatch):
     _complete(tmp_project, "Loom")
     tmp_project.save_tree(_make_tree([("loom", "", ["Loom"]), ("Loom", "loom", [])]))
@@ -476,6 +523,23 @@ def test_case_alias_cannot_share_a_component_directory(tmp_project: ProjectManag
     assert _report(tmp_project) == [
         PlannedEvidenceGap("Loom", "plan", "invalid", tmp_project.tree_path),
     ]
+
+    # The same directories can become available during the first evidence lookup.
+    pending_contracts = contracts.rename(contracts.with_name("pending-contracts"))
+    pending_tests = tests.rename(tests.with_name("pending-tests"))
+    lstat = Path.lstat
+
+    def publish_during_lookup(path: Path):
+        if path == contracts / "Loom" / "interface.json" and pending_contracts.exists():
+            pending_contracts.rename(contracts)
+            pending_tests.rename(tests)
+        return lstat(path)
+
+    with patch.object(Path, "lstat", publish_during_lookup):
+        assert check_planned_evidence(tmp_project) == [
+            PlannedEvidenceGap("Loom", "plan", "invalid", tmp_project.tree_path),
+        ]
+    assert (contracts / "loom" / "interface.json").is_file()
 
 
 def test_tree_key_must_identify_the_planned_node(tmp_project: ProjectManager):
@@ -518,4 +582,16 @@ def test_language_is_read_once_for_all_components(tmp_project: ProjectManager):
 
     with patch.object(tmp_project, "load_config", wraps=tmp_project.load_config) as load:
         assert _report(tmp_project) == []
+    load.assert_called_once_with()
+
+    tmp_project.config_path.write_text("language: PyThOn\n")
+    visible = tmp_project.test_code_path("axle")
+    hidden = tmp_project.goodhart_test_code_path("wheel")
+    visible.unlink()
+    hidden.unlink()
+    with patch.object(tmp_project, "load_config", wraps=tmp_project.load_config) as load:
+        assert _report(tmp_project) == [
+            PlannedEvidenceGap("axle", "contract_tests", "missing", visible),
+            PlannedEvidenceGap("wheel", "goodhart_tests", "missing", hidden),
+        ]
     load.assert_called_once_with()

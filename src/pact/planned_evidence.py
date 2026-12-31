@@ -84,9 +84,9 @@ def _file_problem(path: Path, state: FileFingerprint | GapReason) -> GapReason |
         return "unreadable"
 
 
-def _invalid_component_ids(tree: DecompositionTree, audit_root: Path) -> set[str]:
-    """Require one unambiguous directory name per planned node."""
-    invalid = {
+def _invalid_component_ids(tree: DecompositionTree) -> set[str]:
+    """Reject malformed component names before looking up any evidence paths."""
+    return {
         cid for cid, node in tree.nodes.items()
         if (
             node.component_id != cid
@@ -98,22 +98,37 @@ def _invalid_component_ids(tree: DecompositionTree, audit_root: Path) -> set[str
         )
     }
 
-    # On a case-insensitive volume, a second spelling can open the same directory.
-    # Compare actual names so distinct directories on case-sensitive volumes work.
+
+def _directory_aliases(candidates: set[str], audit_root: Path) -> set[str]:
+    """A case-only rename is valid unless two planned IDs share a directory."""
+    invalid: set[str] = set()
+    if len(candidates) < 2:
+        return invalid
     for parent in (audit_root / "contracts", audit_root / "tests"):
         try:
             if parent.is_symlink():
                 continue
-            names = {entry.name for entry in parent.iterdir()}
         except OSError:
             # Individual file checks below report missing or inaccessible paths.
             continue
-        for cid in tree.nodes.keys() - invalid - names:
+        owners: dict[tuple[int, int], str] = {}
+        aliases: set[str] = set()
+        for cid in candidates:
             try:
-                if (parent / cid).is_dir():
-                    invalid.add(cid)
+                info = (parent / cid).lstat()
             except OSError:
                 continue
+            if stat.S_ISDIR(info.st_mode):
+                owner = owners.setdefault((info.st_dev, info.st_ino), cid)
+                if owner != cid:
+                    aliases.update((owner, cid))
+        if aliases:
+            try:
+                names = {entry.name for entry in parent.iterdir()}
+            except OSError:
+                # Without the stored spelling no owner can be distinguished.
+                names = set()
+            invalid.update(aliases - names)
     return invalid
 
 
@@ -147,8 +162,12 @@ def check_planned_evidence(project: ProjectManager) -> list[PlannedEvidenceGap]:
         if isinstance(config_state, str) and config_state != "missing":
             gaps.append(PlannedEvidenceGap(None, "project_config", config_state, config))
         else:
-            # The project loader defaults to Python for absent configurations.
-            test_ext = _TEST_EXTENSIONS[project.language]
+            # The wizard accepts any case, but select_test_files uses the saved
+            # spelling and falls back to .py for mixed-case names.
+            language = project.language
+            if not isinstance(language, str) or language.lower() not in _TEST_EXTENSIONS:
+                raise ValueError("Unsupported project language")
+            test_ext = _TEST_EXTENSIONS.get(language, ".py")
     except (OSError, UnicodeError):
         gaps.append(PlannedEvidenceGap(None, "project_config", "unreadable", config))
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError, yaml.YAMLError):
@@ -156,13 +175,13 @@ def check_planned_evidence(project: ProjectManager) -> list[PlannedEvidenceGap]:
 
     # ProjectManager.contract_dir() would create a missing directory.
     contracts = project.audit_root / "contracts"
-    invalid = _invalid_component_ids(tree, project.audit_root)
+    invalid = _invalid_component_ids(tree)
+    component_ids = sorted(tree.nodes)
     # Capture every identity before opening any evidence. A file moved between
     # lookups cannot then count as both the visible and the hidden executable.
-    checks: list[tuple[str, EvidenceSource, Path, FileFingerprint | GapReason]] = []
-    for component_id in sorted(tree.nodes):
+    checks: dict[str, list[tuple[EvidenceSource, Path, FileFingerprint | GapReason]]] = {}
+    for component_id in component_ids:
         if component_id in invalid:
-            checks.append((component_id, "plan", plan, "invalid"))
             continue
 
         paths: dict[EvidenceSource, Path] = {
@@ -172,13 +191,18 @@ def check_planned_evidence(project: ProjectManager) -> list[PlannedEvidenceGap]:
             tests = project.audit_root / "tests" / component_id
             paths["contract_tests"] = tests / f"contract_test{test_ext}"
             paths["goodhart_tests"] = tests / "goodhart" / f"goodhart_test{test_ext}"
-        for kind, path in paths.items():
-            checks.append((component_id, kind, path, _file_state(path)))
+        checks[component_id] = [(kind, path, _file_state(path)) for kind, path in paths.items()]
 
-    for component_id, kind, path, state in checks:
-        problem = _file_problem(path, state)
-        if problem:
-            gaps.append(PlannedEvidenceGap(component_id, kind, problem, path))
+    # A concurrent first save can make aliases visible during the lookups above.
+    invalid.update(_directory_aliases(set(checks), project.audit_root))
+    for component_id in component_ids:
+        if component_id in invalid:
+            gaps.append(PlannedEvidenceGap(component_id, "plan", "invalid", plan))
+            continue
+        for kind, path, state in checks[component_id]:
+            problem = _file_problem(path, state)
+            if problem:
+                gaps.append(PlannedEvidenceGap(component_id, kind, problem, path))
 
     # Avoid reporting coverage against a stale set of nodes or test filenames.
     current_plan = _file_state(plan)
