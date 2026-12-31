@@ -345,9 +345,13 @@ def _make_nullable(prop: dict, root: dict) -> None:
     if prop.get("type") == "object" and _accepts_null({**prop, "type": "null"}, root):
         prop["type"] = ["object", "null"]
         return
-    if "anyOf" in prop and set(prop) <= {"anyOf", "default", "title", "description"}:
-        prop["anyOf"].append({"type": "null"})
-        return
+    # Keep pointers into standalone unions stable. For oneOf, rejection
+    # can also mean multiple matches, where adding null would still fail.
+    for key in ("anyOf", "oneOf"):
+        if key in prop and set(prop) <= {key, "default", "title", "description"}:
+            if not any(_accepts_null(branch, root) for branch in prop[key]):
+                prop[key].append({"type": "null"})
+                return
     original = prop.copy()
     original.pop("default", None)
     prop.clear()

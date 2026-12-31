@@ -485,3 +485,37 @@ def test_reference_into_union_array():
     assert _accepts(prepared, dict(data, y="b"))
     assert not _accepts(prepared, dict(data, y=2))
     assert result.y == "a"
+
+
+@pytest.mark.parametrize("required", [["y"], ["x", "y"]])
+@pytest.mark.parametrize("builder", ["openai", "codex"])
+def test_reference_into_defaulted_one_of(required, builder):
+    class Response(BaseModel):
+        x: Literal["a", "b"] = "a"
+        y: Literal["a"]
+
+    schema = {
+        "type": "object",
+        "required": required,
+        "properties": {
+            "x": {"default": "a", "oneOf": [{"const": "a"}, {"const": "b"}]},
+            "y": {"$ref": "#/properties/x/oneOf/0"},
+        },
+    }
+    if "x" in required:
+        del schema["properties"]["x"]["default"]
+    data = {"x": "b", "y": "a"}
+    with patch.object(Response, "model_json_schema", side_effect=lambda: deepcopy(schema)):
+        if builder == "codex":
+            prepared = prepare_codex_output_schema(Response)
+        else:
+            result, request = _request(Response, data)
+            assert result.model_dump() == data
+            prepared = _strict(request)
+    assert prepared is not None
+    assert _accepts(prepared, data)
+    assert not _accepts(prepared, dict(data, y="b"))
+    assert _accepts(prepared, dict(data, x=None)) == ("x" not in required)
+    again = deepcopy(prepared)
+    _prepare_strict_schema(again)
+    assert again == prepared
