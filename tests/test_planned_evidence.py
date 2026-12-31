@@ -620,3 +620,190 @@ def test_split_project_reports_language_change_during_check(project, monkeypatch
         finding, = _check(project)
     assert _reason(finding, r"\bconfig\b")
     assert _reason(finding, CHANGED)
+
+
+@pytest.mark.parametrize("entry,repeat", [("code", False), ("code", True), ("pact.yaml", False)])
+def test_split_project_cannot_default_to_python_during_rename(project, monkeypatch, entry, repeat):
+    project.config_path.write_text("language: typescript\n")
+    _plan(project, "reed")
+    project.save_contract(_contract("reed"))
+    visible = project.test_code_path("reed").with_name("contract_test.py")
+    hidden = project.goodhart_test_code_path("reed").with_name("goodhart_test.py")
+    hidden.parent.mkdir(parents=True)
+    visible.write_text(_suite("reed").generated_code)
+    target = project.project_dir if entry == "code" else project.config_path
+    renamed = created = False
+
+    @contextmanager
+    def interrupt_lookup(name, opening):
+        nonlocal renamed, created
+        if not opening and name == target.name and (repeat or not renamed):
+            renamed = True
+            parked = target.rename(target.with_name("parked"))
+            try:
+                yield
+            finally:
+                parked.rename(target)
+                if repeat:
+                    # A second lookup alone would see the same absence.
+                    os.utime(target.parent, (1, 1))
+            return
+        if name == visible.name and not created:
+            # The Python pair becomes complete only after TypeScript is back.
+            created = True
+            hidden.write_text("def test_hidden(): pass\n")
+        yield
+
+    with monkeypatch.context() as patch:
+        _intercept(patch, interrupt_lookup, lookups=True)
+        findings = _check(project)
+    assert renamed and created
+    finding, = findings
+    assert _reason(finding, r"\bconfig\b")
+    assert _reason(finding, CHANGED)
+    _expect(_check(project), *(("reed", kind, MISSING) for kind in KINDS[1:]))
+
+
+@pytest.mark.parametrize("missing_code", [False, True])
+def test_split_project_without_config_defaults_to_python(project, missing_code):
+    _plan(project, "reed")
+    _complete(project, "reed")
+    if missing_code:
+        project.project_dir.rename(project.project_dir.with_name("parked"))
+    assert project.language == "python"
+    assert _check(project) == []
+    assert project.project_dir.exists() != missing_code
+    project.goodhart_test_code_path("reed").unlink()
+    _expect(_check(project), ("reed", "goodhart_tests", MISSING))
+
+
+@pytest.mark.parametrize("alternate_code", [False, True])
+def test_swapped_code_ancestor_cannot_supply_python_default(tmp_path, monkeypatch, alternate_code):
+    workspace = tmp_path / "workspace"
+    alternate = tmp_path / "alternate"
+    alternate.mkdir()
+    if alternate_code:
+        (alternate / "code").mkdir()
+    project = ProjectManager(workspace / "code", audit_dir=tmp_path / "audit")
+    project.project_dir.mkdir(parents=True)
+    _plan(project, "reed")
+    _complete(project, "reed")
+    visible = project.test_code_path("reed")
+    hidden = project.goodhart_test_code_path("reed")
+    hidden.unlink()
+    project.config_path.write_text("language: typescript\n")
+    os.utime(tmp_path, (1, 1))
+    swaps = 0
+
+    def favor_alternate(name, opening):
+        nonlocal swaps
+        if name == workspace.name:
+            swaps += 1
+            # Make each move observable even with coarse timestamps.
+            os.utime(alternate, (swaps, swaps))
+            return True
+        if opening and name == visible.name:
+            hidden.write_text("def test_hidden(): pass\n")
+        return False
+
+    with monkeypatch.context() as patch:
+        _swap_during_access(patch, workspace, alternate, favor_alternate)
+        findings = _check(project)
+    assert swaps
+    finding, = findings
+    assert _reason(finding, r"\bconfig\b")
+    assert _reason(finding, CHANGED)
+    _expect(_check(project), *(("reed", kind, MISSING) for kind in KINDS[1:]))
+
+
+@pytest.mark.parametrize("trigger,both_levels", [
+    ("contract_test.py", False), ("contract_test.py", True), ("shared", True),
+])
+def test_unrelated_sibling_does_not_invalidate_project_roots(
+    tmp_path, monkeypatch, trigger, both_levels,
+):
+    shared = tmp_path / "shared"
+    project = ProjectManager(shared / "code", audit_dir=shared / "audit")
+    project.project_dir.mkdir(parents=True)
+    _plan(project, "reed")
+    _complete(project, "reed")
+    sibling = shared / "sibling"
+    os.utime(shared, (1, 1))
+    os.utime(tmp_path, (1, 1))
+
+    @contextmanager
+    def add_sibling(name, opening):
+        if opening and name == trigger and not sibling.exists():
+            sibling.mkdir()
+            if both_levels:
+                (tmp_path / "unrelated").mkdir()
+        yield
+
+    with monkeypatch.context() as patch:
+        _intercept(patch, add_sibling)
+        assert _check(project) == []
+    assert sibling.is_dir()
+
+
+def test_in_place_edits_cannot_supply_complementary_suites(spindle, monkeypatch):
+    visible = spindle.test_code_path("spindle")
+    hidden = spindle.goodhart_test_code_path("spindle")
+    content = hidden.read_bytes()
+    hidden.write_bytes(b"")
+    _expect(_check(spindle), ("spindle", "goodhart_tests", BLANK))
+    edited = False
+
+    @contextmanager
+    def edit_in_place(name, opening):
+        nonlocal edited
+        if not edited and not opening and name == hidden.name:
+            # Neither directory nor file identity changes.
+            edited = True
+            visible.write_bytes(b"")
+            hidden.write_bytes(content)
+        yield
+
+    with monkeypatch.context() as patch:
+        _intercept(patch, edit_in_place, lookups=True)
+        finding, = _check(spindle)
+    assert edited
+    assert _identifies(finding, "spindle", "contract_tests")
+    assert _reason(finding, CHANGED)
+    _expect(_check(spindle), ("spindle", "contract_tests", BLANK))
+
+
+@pytest.mark.parametrize("kind", KINDS[1:])
+def test_python_source_encoding_with_cr_only_lines(spindle, kind):
+    source = _evidence(spindle, kind)
+    source.write_bytes(
+        b"#!/usr/bin/python3\r# coding: latin-1\rdef test_sample(): assert 'caf\xe9'\r"
+    )
+    assert _check(spindle) == []
+    source.write_bytes(b"# no declaration\rpass\r# caf\xe9\r")
+    _expect(_check(spindle), ("spindle", kind, UNREADABLE))
+
+
+@pytest.mark.parametrize("header", [
+    b"# coding: latin-1; caf\xe9\n",
+    b"# caf\xe9\n# coding: latin-1\n",
+])
+def test_declared_python_encoding_applies_to_header_comments(spindle, header):
+    source = spindle.test_code_path("spindle")
+    source.write_bytes(header + b"def test_sample(): pass\n")
+    assert _check(spindle) == []
+    source.write_bytes(header.replace(b"latin-1", b"utf-8") + b"pass\n")
+    _expect(_check(spindle), ("spindle", "contract_tests", UNREADABLE))
+
+
+@pytest.mark.parametrize("kind", KINDS[1:])
+def test_typescript_bom_does_not_supply_evidence(tmp_project, kind):
+    tmp_project.config_path.write_text("language: typescript\n")
+    _plan(tmp_project, "spindle")
+    _complete(tmp_project, "spindle")
+    source = _evidence(tmp_project, kind)
+    source.write_text("\ufeff \t\r\n")
+    _expect(_check(tmp_project), ("spindle", kind, BLANK))
+    source.write_text("\ufeff" + TYPESCRIPT)
+    assert _check(tmp_project) == []
+    source.write_bytes(b"\xef\xbb")
+    _expect(_check(tmp_project), ("spindle", kind, UNREADABLE))

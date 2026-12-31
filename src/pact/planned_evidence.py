@@ -7,7 +7,6 @@ import stat
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from io import TextIOWrapper
 from pathlib import Path
 from tokenize import detect_encoding
 from typing import Literal
@@ -70,17 +69,29 @@ def _open_checked(
             flags |= os.O_DIRECTORY
         fd = os.open(name, flags, dir_fd=parent)
         try:
-            # Unrelated changes in a shared ancestor such as /tmp are harmless.
-            stamp = _identity if kind == "ancestor" else _version
-            expected = stamp(info)
-            if stamp(os.fstat(fd)) != expected:
+            expected = _version(info)
+            identity = _identity(info)
+            modified = info.st_mtime_ns
+
+            def verify(entry: os.stat_result) -> None:
+                current = os.fstat(fd)
+                if _version(entry) == expected == _version(current):
+                    return
+                # Changing children updates a shared ancestor's mtime, unlike
+                # renaming the directory itself. Require the same directory
+                # and a fresh match between its name and open descriptor.
+                if (
+                    kind == "ancestor"
+                    and _identity(entry) == identity == _identity(current)
+                    and current.st_mtime_ns != modified
+                    and _version(os.lstat(name, dir_fd=parent)) == _version(current)
+                ):
+                    return
                 raise _Problem("changed")
+
+            verify(info)
             yield fd
-            if (
-                stamp(os.fstat(fd)) != expected
-                or stamp(os.lstat(name, dir_fd=parent)) != expected
-            ):
-                raise _Problem("changed")
+            verify(os.lstat(name, dir_fd=parent))
         finally:
             os.close(fd)
     except FileNotFoundError as exc:
@@ -89,15 +100,39 @@ def _open_checked(
         raise _Problem("unreadable") from exc
 
 
+def _verify_missing(name: str, parent: int) -> None:
+    """Recheck the name even when directory timestamps are coarse."""
+    try:
+        os.lstat(name, dir_fd=parent)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise _Problem("unreadable") from exc
+    raise _Problem("changed")
+
+
 @contextmanager
-def _open_root(path: Path) -> Iterator[int]:
+def _open_root(path: Path) -> Iterator[int | None]:
     # O_NOFOLLOW protects only the last segment of each open.
     with ExitStack() as stack:
         parent = None
-        for name in path.parts[:-1]:
-            parent = stack.enter_context(_open_checked(name, parent, kind="ancestor"))
-        with _open_checked(path.parts[-1], parent, kind="directory") as root:
-            yield root
+        for index, name in enumerate(path.parts, 1):
+            before = _version(os.fstat(parent)) if parent is not None else None
+            try:
+                parent = stack.enter_context(_open_checked(
+                    name, parent, kind="directory" if index == len(path.parts) else "ancestor",
+                ))
+            except _Problem as exc:
+                if exc.reason != "missing" or parent is None:
+                    raise
+                # A split project's absent code tree can imply Python only
+                # while the first missing entry stays absent across both passes.
+                yield None
+                if _version(os.fstat(parent)) != before:
+                    raise _Problem("changed")
+                _verify_missing(name, parent)
+                return
+        yield parent
 
 
 class _EvidenceDirectories:
@@ -129,15 +164,21 @@ class _EvidenceDirectories:
 def _test_extension(project: ProjectManager, root: int) -> Iterator[str]:
     """Keep the code project's language selection stable through both passes."""
     with ExitStack() as stack:
+        parent = (
+            root if project.project_dir == project.audit_root
+            else stack.enter_context(_open_root(project.project_dir))
+        )
+        if parent is None:
+            yield ".py"
+            return
+        name = project.config_path.name
         try:
-            parent = root
-            if project.project_dir != project.audit_root:
-                parent = stack.enter_context(_open_root(project.project_dir))
-            fd = stack.enter_context(_open_checked(project.config_path.name, parent))
+            fd = stack.enter_context(_open_checked(name, parent))
         except _Problem as exc:
             if exc.reason != "missing":
                 raise
             yield ".py"
+            _verify_missing(name, parent)
             return
 
         try:
@@ -218,16 +259,21 @@ def _check_components(
 def _check_text(fd: int, name: str) -> None:
     """Decode the entire pinned file, including Python's optional coding declaration."""
     try:
-        with open(fd, "rb", closefd=False) as source:
-            encoding = "utf-8"
-            if name.endswith(".py"):
-                encoding, _ = detect_encoding(source.readline)
+        encoding = "utf-8"
+        if name.endswith(".py"):
+            # Read universal newlines and look for the ASCII coding declaration
+            # even if its comment uses that encoding. Decode strictly below.
+            with open(fd, encoding="utf-8", errors="replace", closefd=False) as source:
+                encoding, _ = detect_encoding(lambda: source.readline().encode("utf-8"))
                 source.seek(0)
+        with open(fd, encoding=encoding, closefd=False) as stream:
             blank = True
-            with TextIOWrapper(source, encoding=encoding) as stream:
-                while chunk := stream.read(64 * 1024):
-                    if not chunk.isspace():
-                        blank = False
+            while chunk := stream.read(64 * 1024):
+                if name.endswith(".ts"):
+                    # TypeScript treats U+FEFF as whitespace.
+                    chunk = chunk.replace("\ufeff", " ")
+                if not chunk.isspace():
+                    blank = False
     except (SyntaxError, LookupError, UnicodeError) as exc:
         raise _Problem("unreadable") from exc
     if blank:
@@ -283,16 +329,18 @@ def check_planned_evidence(project: ProjectManager) -> list[PlannedEvidenceFindi
     their contents.
     """
     try:
-        with (
-            _open_root(project.audit_root) as root,
-            _open_checked("decomposition", root, kind="directory") as decomposition,
-            _open_checked("tree.json", decomposition) as plan,
-        ):
-            with open(plan, encoding="utf-8", closefd=False) as stream:
-                tree = DecompositionTree.model_validate_json(stream.read())
-            if not tree.nodes:
-                return [PlannedEvidenceFinding(None, "plan", "empty_plan")]
-            return _check_sources(project, root, tree)
+        with _open_root(project.audit_root) as root:
+            if root is None:
+                raise _Problem("missing")
+            with (
+                _open_checked("decomposition", root, kind="directory") as decomposition,
+                _open_checked("tree.json", decomposition) as plan,
+            ):
+                with open(plan, encoding="utf-8", closefd=False) as stream:
+                    tree = DecompositionTree.model_validate_json(stream.read())
+                if not tree.nodes:
+                    return [PlannedEvidenceFinding(None, "plan", "empty_plan")]
+                return _check_sources(project, root, tree)
     except _Problem as exc:
         reason: _Reason = "missing_plan" if exc.reason == "missing" else exc.reason
     except (ValueError, RecursionError):
