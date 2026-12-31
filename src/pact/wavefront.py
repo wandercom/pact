@@ -97,6 +97,37 @@ class WavefrontScheduler:
             if component_id in self.states:
                 self.states[component_id].dependencies = deps
 
+    def _ready_snapshot(self) -> tuple[dict[str, ComponentState], int]:
+        """Read phases, dependencies and the slot limit for one ready set."""
+        while True:
+            sources: dict[int, list[str]] = {}
+            copies: dict[int, list[str]] = {}
+
+            def copy_ids(ids: list[str]) -> list[str]:
+                # One list can serve as dependencies or children on several nodes.
+                key = id(ids)
+                if key not in copies:
+                    copies[key] = list(ids)
+                    sources[key] = ids if isinstance(ids, list) else copies[key]
+                return copies[key]
+
+            with self._advance_lock:
+                max_concurrent = self.max_concurrent
+                states = {
+                    cid: replace(
+                        state,
+                        dependencies=copy_ids(state.dependencies),
+                        children=copy_ids(state.children),
+                    )
+                    for cid, state in self.states.items()
+                }
+
+                # The lock protects advance() and set_dependencies(), but a
+                # caller can still edit its lists in place. Validate the whole
+                # collection against the live lists before accepting the view.
+                if (copies, max_concurrent) == (sources, self.max_concurrent):
+                    return states, max_concurrent
+
     def compute_ready_set(self) -> list[tuple[str, str]]:
         """Return list of (component_id, phase) pairs ready to execute.
 
@@ -114,18 +145,7 @@ class WavefrontScheduler:
           - Max concurrency respects max_concurrent_agents
           - Result is sorted by dependency depth (leaves first)
         """
-        # advance() can mutate a phase in place or replace a state. Capture
-        # one view for the dependency checks and the tasks competing for slots.
-        states: dict[str, ComponentState] = {}
-        dependency_copies: dict[int, list[str]] = {}
-        with self._advance_lock:
-            max_concurrent = self.max_concurrent
-            for cid, state in self.states.items():
-                # Callers can register the same mutable list for several nodes.
-                key = id(state.dependencies)
-                if key not in dependency_copies:
-                    dependency_copies[key] = list(state.dependencies)
-                states[cid] = replace(state, dependencies=dependency_copies[key])
+        states, max_concurrent = self._ready_snapshot()
 
         ready: list[tuple[str, str]] = []
         for cid, state in states.items():

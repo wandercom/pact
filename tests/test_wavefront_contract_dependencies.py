@@ -1,10 +1,12 @@
 """Contract readiness for explicitly registered wavefront dependencies."""
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import pytest
 
 from pact.schemas import ComponentContract, DecompositionTree
 from pact.wavefront import WavefrontScheduler
+from tests.test_contracts import _make_contract
 from tests.test_wavefront import _make_tree
 
 
@@ -158,6 +160,99 @@ def test_shared_dependencies_cleared_during_ready_scan(monkeypatch, in_place):
     after = [("amber", "contract")]
     assert ws.compute_ready_set() == before
     during = _ready_during_update(monkeypatch, ws, "beech", clear_dependencies)
+    assert ws.compute_ready_set() == after
+    assert during in (before, after)
+
+
+def _blocked_leaves():
+    ws = WavefrontScheduler(_tree("root", ["amber", "beech", "clay"]), max_concurrent=1)
+    amber = _make_contract("amber", dependencies=["clay"]).dependencies
+    beech = _make_contract("beech", dependencies=["clay"]).dependencies
+    assert amber is not beech
+    ws.set_dependencies("amber", amber)
+    ws.set_dependencies("beech", beech)
+    return ws, amber, beech
+
+
+def _ready_during_snapshot(monkeypatch, ws, update):
+    """Run the caller's edit after each component's lists have been copied."""
+    def interleave(state, **changes):
+        snapshot = replace(state, **changes)
+        worker.submit(update, state.component_id).result(timeout=5)
+        return snapshot
+
+    with ThreadPoolExecutor(max_workers=1) as worker, monkeypatch.context() as patch:
+        patch.setattr("pact.wavefront.replace", interleave)
+        return ws.compute_ready_set()
+
+
+@pytest.mark.parametrize(("clear_amber", "restore_once"), [
+    (False, False), (True, False), (True, True),
+])
+def test_distinct_dependencies_cleared_during_snapshot(
+    monkeypatch, clear_amber, restore_once,
+):
+    ws, amber, beech = _blocked_leaves()
+
+    def edit(cid):
+        nonlocal restore_once
+        if cid == "amber" and beech:
+            if clear_amber:
+                amber.clear()
+            beech.clear()
+        elif cid == "beech" and restore_once:
+            # Restore in reverse order so beech still cannot win.
+            beech.append("clay")
+            amber.append("clay")
+            restore_once = False
+
+    before = [("clay", "contract")]
+    after = [("amber" if clear_amber else "beech", "contract")]
+    assert ws.compute_ready_set() == before
+    during = _ready_during_snapshot(monkeypatch, ws, edit)
+    assert beech == []
+    assert ws.compute_ready_set() == after
+    # When amber clears first, beech never outranks it, even between clears.
+    assert during in (before, after)
+
+
+def test_slot_added_before_dependency_clears_during_snapshot(monkeypatch):
+    ws, _, beech = _blocked_leaves()
+
+    def add_slot_and_clear(cid):
+        if cid == "amber":
+            ws.max_concurrent = 2
+            beech.clear()
+
+    before = [("clay", "contract")]
+    between = [("clay", "contract"), ("root", "contract")]
+    after = [("beech", "contract"), ("clay", "contract")]
+    assert ws.compute_ready_set() == before
+    during = _ready_during_snapshot(monkeypatch, ws, add_slot_and_clear)
+    assert ws.compute_ready_set() == after
+    assert during in (before, between, after)
+
+
+def test_child_list_registered_as_dependencies_during_ready_scan(monkeypatch):
+    tree = _make_tree([
+        ("root", "", ["album", "label"]),
+        ("album", "root", ["cover", "page"]),
+        ("cover", "album", []),
+        ("page", "album", []),
+        ("label", "root", []),
+    ])
+    ws = WavefrontScheduler(tree, max_concurrent=10)
+    deps = ws.states["album"].children
+    ws.set_dependencies("label", deps)
+    for phase in ("contract", "test", "implement"):
+        ws.advance("cover", phase)
+        ws.advance("album", phase)
+
+    before = [("page", "contract"), ("root", "contract")]
+    after = [("label", "contract"), *before, ("album", "integrate")]
+    assert ws.compute_ready_set() == before
+    # Removing page releases both label's contract and album's integration.
+    during = _ready_during_update(monkeypatch, ws, "album", lambda: deps.remove("page"))
     assert ws.compute_ready_set() == after
     assert during in (before, after)
 
