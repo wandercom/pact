@@ -244,7 +244,7 @@ class Daemon:
                         latest = self.project.load_state()
                         if latest.status != "active":
                             logger.warning("Cannot resume: %s", exc)
-                            return latest
+                        # The next turn waits on the same FIFO if still paused.
                 continue
 
             # Fire next phase immediately — no sleep

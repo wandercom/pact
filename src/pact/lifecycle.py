@@ -31,6 +31,8 @@ from pact.schemas import ComponentTask, DecompositionTree, RunState, TestResults
 
 logger = logging.getLogger(__name__)
 
+INITIAL_PHASES = {"interview", "shape", "decompose"}
+
 
 def create_run(project_dir: str) -> RunState:
     """Create a new RunState."""
@@ -113,6 +115,10 @@ class RunNotResumable(ValueError):
     """The run is already active or has finished."""
 
 
+class RunAlreadyActive(RunNotResumable):
+    """A plain CLI retry can safely acknowledge this state."""
+
+
 @dataclass
 class ResumeStrategy:
     """Computed strategy for resuming a failed/paused run."""
@@ -134,25 +140,30 @@ def compute_resume_strategy(
     if from_phase not in (None, "") and from_phase not in phases:
         raise ValueError(f"Unknown resume phase: {from_phase!r}")
     if state.status == "active":
-        raise RunNotResumable("Run is already active")
+        raise RunAlreadyActive("Run is already active")
     if state.status == "completed":
         raise RunNotResumable("Run already completed")
 
     phase = from_phase or ("implement" if state.phase == "diagnose" else state.phase)
-    completed = dict.fromkeys(
-        task.component_id for task in state.component_tasks if task.status == "completed"
-    )
     repaired = None
-    if project_dir:
+    verified = []
+    # A fresh run keeps the previous decomposition as planning input. Its
+    # tested nodes do not describe this interview, even after --force-new.
+    fresh = not state.component_tasks and state.phase in INITIAL_PHASES and phase in INITIAL_PHASES
+    if project_dir and not fresh:
         project = (
             project_dir if isinstance(project_dir, ProjectManager)
             else ProjectManager(project_dir).with_audit_config()
         )
-        tree = project.checkpoint_tree()
+        tree = project.checkpoint_tree(state)
         verified, changed = project.reconcile_progress(tree, state.component_tasks)
-        completed.update(dict.fromkeys(verified))
         if changed:
             repaired = tree
+
+    completed = dict.fromkeys(
+        task.component_id for task in state.component_tasks if task.status == "completed"
+    )
+    completed.update(dict.fromkeys(verified))
 
     return ResumeStrategy(
         last_checkpoint=next(reversed(completed), ""),

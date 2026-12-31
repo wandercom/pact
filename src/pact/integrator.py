@@ -187,6 +187,9 @@ The glue code should:
             project.impl_src_dir(cid) for cid in child_contracts
         ]
 
+        inputs = project.capture_test_inputs(
+            parent_id, parent_contract, parent_test_suite, comp_dir, test_file,
+        )
         test_results = await run_contract_tests(
             test_file, comp_dir, extra_paths=child_paths,
             language=language,
@@ -195,7 +198,7 @@ The glue code should:
         )
 
         # Save results to internal composition dir
-        project.save_test_results(parent_id, test_results, composition=True)
+        project.save_test_results(parent_id, test_results, composition=True, inputs=inputs)
 
         if test_results.all_passed:
             logger.info(
@@ -538,6 +541,9 @@ Do NOT use sys.path manipulation. Just import children by their module name.
     child_paths = [
         project.impl_src_dir(cid) for cid in child_contracts
     ]
+    inputs = project.capture_test_inputs(
+        parent_id, parent_contract, parent_test_suite, comp_dir, test_file,
+    )
     test_results = await run_contract_tests(
         test_file, comp_dir, extra_paths=child_paths,
         language=language,
@@ -546,7 +552,7 @@ Do NOT use sys.path manipulation. Just import children by their module name.
     )
 
     # Save results to internal composition dir
-    project.save_test_results(parent_id, test_results, composition=True)
+    project.save_test_results(parent_id, test_results, composition=True, inputs=inputs)
 
     project.append_audit(
         "test_run",

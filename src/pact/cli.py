@@ -2343,21 +2343,20 @@ def cmd_clean(args: argparse.Namespace) -> None:
 
 def cmd_resume(args: argparse.Namespace) -> None:
     """Resume a failed or paused run."""
-    from pact.lifecycle import RunNotResumable, resume_run
+    from pact.lifecycle import RunAlreadyActive, resume_run
 
     project = ProjectManager(args.project_dir)
-    if not project.has_state():
-        print("No active run found.")
-        return
-
+    from_phase = getattr(args, "from_phase", None)
     try:
-        strategy = resume_run(project, getattr(args, "from_phase", None))
-    except RunNotResumable as exc:
-        print(f"{exc}.")
-        return
+        if not project.has_state():
+            raise ValueError("No active run found.")
+        strategy = resume_run(project, from_phase)
     except (ValueError, OSError) as exc:
-        print(f"Cannot resume: {exc}")
-        return
+        if isinstance(exc, RunAlreadyActive) and not from_phase:
+            print(f"{exc}.")
+            return
+        print(f"Cannot resume: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     print(f"Resumed from {strategy.resume_phase}")
     print(f"  Original failure: {strategy.original_reason}")

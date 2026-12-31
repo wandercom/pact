@@ -51,7 +51,7 @@ from pact.implementer import (
 )
 from pact.test_harness import run_contract_tests
 from pact.integrator import integrate_all, integrate_all_iterative
-from pact.lifecycle import advance_phase, format_run_summary
+from pact.lifecycle import INITIAL_PHASES, advance_phase, format_run_summary
 from pact.project import ProjectManager
 from pact.schemas import ComponentTask, DecompositionTree, RunState, TestResults
 
@@ -59,7 +59,7 @@ logger = logging.getLogger(__name__)
 
 # ── Phase Classification ──────────────────────────────────────────
 
-PLANNING_PHASES = {"interview", "shape", "decompose", "diagnose"}
+PLANNING_PHASES = INITIAL_PHASES | {"diagnose"}
 GENERATION_PHASES = {"implement", "integrate"}
 # Phases where no artifacts are expected — health checks for output ratios
 # and budget velocity should not fire here.  Interview and shape are pure
@@ -493,7 +493,8 @@ class Scheduler:
         # Sync component_tasks status from tree node implementation_status.
         # Tree nodes are the source of truth; component_tasks mirrors them
         # for summary display.
-        self._sync_component_tasks(state)
+        if state.component_tasks or phase not in INITIAL_PHASES:
+            self._sync_component_tasks(state)
 
         # Emit phase_complete if we advanced
         if state.phase != phase and state.status == "active":
@@ -747,7 +748,7 @@ class Scheduler:
                     pass  # Health recording never blocks
 
                 # Set up component tasks (preserve existing status on resume)
-                tree = self.project.load_tree()
+                tree = self.project.start_plan(state)
                 if tree:
                     existing = {t.component_id: t for t in state.component_tasks}
                     state.component_tasks = [
@@ -1799,11 +1800,11 @@ class Scheduler:
         then implements the component against its contract.
         """
         self.last_build_result = None
-        state = self.project.load_state()
         # Snapshot tokens before build for delta measurement
         pre_in, pre_out = self.budget.project_tokens
 
-        tree = self.project.checkpoint_tree()
+        with self.project.locked_state() as state:
+            tree = self.project.checkpoint_tree(state)
         if not tree:
             state.fail("No decomposition tree found")
             self.project.save_state(state)
@@ -1837,7 +1838,7 @@ class Scheduler:
             self.project.save_state(state)
             return state
 
-        with self.project.rebuilding(node) as archive_id:
+        with self.project.rebuilding(node) as (archive_id, protected):
             if archive_id:
                 self.project.append_audit(
                     "archive",
@@ -1849,7 +1850,7 @@ class Scheduler:
             )
             # Leave the recovery marker in place on an unsuccessful attempt
             # to replace a passing component. Exiting the guard restores it.
-            if test_results.all_passed or not archive_id or node.implementation_status != "tested":
+            if test_results.all_passed or not (archive_id and protected):
                 self.project.checkpoint_component(tree, contract, test_results, rebuild=True)
         self.last_build_result = test_results
 
@@ -1860,7 +1861,7 @@ class Scheduler:
             if task_list:
                 update_task_status(
                     task_list, component_id,
-                    node.implementation_status,
+                    tree.nodes[component_id].implementation_status,
                 )
                 self.project.save_task_list(task_list)
         except Exception as e:

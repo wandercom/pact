@@ -52,6 +52,7 @@ in the project tree. Only ephemeral per-run state lives in .pact/:
 from __future__ import annotations
 
 import ast
+import asyncio
 import contextlib
 import errno
 import fcntl
@@ -64,10 +65,11 @@ import os
 import shutil
 import stat
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, NamedTuple
 from uuid import uuid4
 
 import yaml
@@ -138,6 +140,13 @@ FileFingerprint = tuple[int, int, int, int, int]
 ImplementationFiles = dict[Path, FileFingerprint]
 
 
+class _TestInputs(NamedTuple):
+    # File identity catches an edit reverted during execution. Only persist
+    # content digests, so restoring a file byte for byte still permits resume.
+    manifest: dict
+    versions: ImplementationFiles
+
+
 class ImplementationChanged(OSError):
     """The opened file no longer matches the implementation we scanned."""
 
@@ -206,9 +215,18 @@ def _regular_file(path: Path) -> os.stat_result:
     return info
 
 
-def _read_checkpoint(path: Path) -> str:
-    with open_implementation_file(path, _fingerprint(_regular_file(path)), "rb") as stream:
+def _read_checkpoint(path: Path, versions: ImplementationFiles | None = None) -> str:
+    fingerprint = _fingerprint(_regular_file(path))
+    with open_implementation_file(path, fingerprint, "rb") as stream:
+        if versions is not None:
+            versions[path] = fingerprint
         return stream.read().decode("utf-8")
+
+
+def _model_digest(model: ComponentContract | ContractTestSuite | TestResults) -> str:
+    # Compare validated fields independently of JSON formatting or key order.
+    document = json.dumps(model.model_dump(mode="json"), sort_keys=True)
+    return hashlib.sha256(document.encode()).hexdigest()
 
 
 def _copy_implementation(root: Path, destination: Path, files: ImplementationFiles) -> None:
@@ -592,7 +610,15 @@ class ProjectManager:
 
     def test_environment(self) -> EnvironmentSpec:
         """Environment for contract test runs, from project then global config."""
-        return resolve_environment(self.load_config(), load_global_config())
+        spec = resolve_environment(self.load_config(), load_global_config())
+        # An edit can preserve both file size and the second-resolution mtime
+        # used by Python's bytecode cache. Test the bytes we fingerprinted.
+        spec.env_vars = {
+            **spec.env_vars,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPYCACHEPREFIX": str(self._pact_dir / f"pycache-{uuid4().hex}"),
+        }
+        return spec
 
     # ── Cross-process file locking ─────────────────────────────────
     #
@@ -682,11 +708,12 @@ class ProjectManager:
             _regular_file(self.state_path)
             yield self.load_state()
 
+    def _active_resume(self) -> dict | None:
+        """Reentrant readers see the committed version until the journal is removed."""
+        return getattr(self._locks, "committing", {}).get(self._resume_journal)
+
     def _resume_pending(self) -> bool:
-        return (
-            self._resume_journal not in getattr(self._locks, "committing", ())
-            and os.path.lexists(self._resume_journal)
-        )
+        return self._active_resume() is None and os.path.lexists(self._resume_journal)
 
     def _recover_resume(self) -> None:
         """Undo an uncommitted activation, including an interrupted JSONL append."""
@@ -717,7 +744,7 @@ class ProjectManager:
     ) -> None:
         """Commit under locked_state. Removing the undo record commits both files."""
         with self._file_lock("audit"):
-            committing = getattr(self._locks, "committing", ())
+            committing = getattr(self._locks, "committing", {})
             if self._resume_journal in committing:
                 raise ValueError("Resume already in progress")
             audit_size = None
@@ -730,7 +757,7 @@ class ProjectManager:
             if repaired_tree is not None:
                 original["tree"] = _read_checkpoint(self.tree_path)
             self._atomic_write_text(self._resume_journal, json.dumps(original))
-            self._locks.committing = (*committing, self._resume_journal)
+            self._locks.committing = {**committing, self._resume_journal: original}
             try:
                 if audit_size:
                     # A final JSONL entry without a newline is still a valid entry.
@@ -752,10 +779,19 @@ class ProjectManager:
         return self.state_path.exists()
 
     def load_state(self) -> RunState:
-        self._recover_resume()
-        if not self.state_path.exists():
-            raise FileNotFoundError(f"No state file: {self.state_path}")
-        return RunState.model_validate_json(self.state_path.read_text())
+        original = self._active_resume()
+        if original is not None:
+            return RunState.model_validate_json(original["state"])
+        # A read-only status query on a legacy project must not create a lock.
+        lock = (
+            self._file_lock("state") if self._lock_file("state").exists()
+            else contextlib.nullcontext()
+        )
+        with lock:
+            self._recover_resume()
+            if not self.state_path.exists():
+                raise FileNotFoundError(f"No state file: {self.state_path}")
+            return RunState.model_validate_json(self.state_path.read_text())
 
     def save_state(self, state: RunState) -> None:
         """Save state with atomic write under a cross-process flock.
@@ -884,16 +920,21 @@ class ProjectManager:
             self._recover_resume()
 
     def load_audit(self) -> list[dict]:
-        self._recover_resume()
-        if not self.audit_path.exists():
+        # Keep the same lock order as activation. Checking the journal alone
+        # leaves a window to read an append that can still be rolled back.
+        if not self._pact_dir.exists():
             return []
-        entries = []
-        with open(self.audit_path) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    entries.append(json.loads(line))
-        return entries
+        with self._file_lock("state"), self._file_lock("audit"):
+            self._recover_resume()
+            if not self.audit_path.exists():
+                return []
+            original = self._active_resume()
+            if original is not None:
+                with self.audit_path.open("rb") as stream:
+                    lines = stream.read(original["audit_size"] or 0).splitlines()
+                    return [json.loads(line) for line in lines if line.strip()]
+            with open(self.audit_path) as f:
+                return [json.loads(line) for line in f if line.strip()]
 
     # ── Decomposition ──────────────────────────────────────────────
 
@@ -914,7 +955,7 @@ class ProjectManager:
                 document["nodes"][component_id]["test_results"] = recorded
         self._atomic_write_text(self.tree_path, json.dumps(document, indent=2, ensure_ascii=False))
 
-    def checkpoint_tree(self) -> DecompositionTree | None:
+    def checkpoint_tree(self, state: RunState | None = None) -> DecompositionTree | None:
         """Read only a real decomposition file from the configured checkout."""
         if not os.path.lexists(self.tree_path):
             return None
@@ -923,11 +964,34 @@ class ProjectManager:
             tree = self.load_tree()
             if tree is None:
                 return None
-            self._recover_rebuilds(tree)
+            if self._recover_rebuilds(tree) and state is not None:
+                # The caller read state before recovering the task summary.
+                state.component_tasks = self.load_state().component_tasks
             return tree
 
-    def _recover_rebuilds(self, tree: DecompositionTree) -> None:
+    def start_plan(self, state: RunState) -> DecompositionTree | None:
+        """Adopt a validated decomposition without importing a previous run's progress."""
+        with self._file_lock("state"):
+            tree = self.checkpoint_tree(state)
+            if not tree or state.component_tasks:
+                return tree
+            changed = False
+            for node in tree.nodes.values():
+                if os.path.lexists(self._result_path(node)):
+                    continue
+                if node.test_results or node.implementation_status in (
+                    "implemented", "tested", "failed",
+                ):
+                    node.implementation_status = "contracted" if node.contract else "pending"
+                    node.test_results = None
+                    changed = True
+            if changed:
+                self.save_tree(tree)
+            return tree
+
+    def _recover_rebuilds(self, tree: DecompositionTree) -> bool:
         """Recover only explicitly marked attempts, never an arbitrary old archive."""
+        recovered = False
         for cid, node in tree.nodes.items():
             self._check_component_id(cid, node)
             marker = self._impl_dir / cid / ".rebuild.json"
@@ -938,6 +1002,8 @@ class ProjectManager:
                     if restored is None or cid not in restored.nodes:
                         raise ValueError(f"Missing tree node for rebuilt component {cid}")
                     tree.nodes[cid] = restored.nodes[cid]
+                    recovered = True
+        return recovered
 
     def load_tree(self) -> DecompositionTree | None:
         if not self.tree_path.exists():
@@ -1173,19 +1239,28 @@ class ProjectManager:
                 f"current version is {contract.version}"
             )
 
+    def _result_path(self, node: DecompositionNode) -> Path:
+        cid = node.component_id
+        if node.children:
+            composition = self._comp_dir / cid / "test_results.json"
+            if os.path.lexists(composition):
+                return composition
+        return self._impl_dir / cid / "test_results.json"
+
     def _checkpoint_inputs(
-        self, cid: str, results: TestResults,
-    ) -> tuple[ComponentContract, dict]:
-        """Identify the contract, actual test program and code for a passing run."""
+        self, cid: str, *, root: Path | None = None, tree: DecompositionTree | None = None,
+    ) -> tuple[ComponentContract, _TestInputs]:
+        """Identify the inputs of a contract test independently of its outcome."""
+        versions: ImplementationFiles = {}
         contract = ComponentContract.model_validate_json(
-            _read_checkpoint(self._visible_contracts_dir / cid / "interface.json"),
+            _read_checkpoint(self._visible_contracts_dir / cid / "interface.json", versions),
         )
         suite = ContractTestSuite.model_validate_json(
-            _read_checkpoint(self._visible_tests_dir / cid / "contract_test_suite.json"),
+            _read_checkpoint(self._visible_tests_dir / cid / "contract_test_suite.json", versions),
         )
         self.check_component_inputs(cid, contract, suite)
 
-        test_code = _read_checkpoint(self.test_code_path(cid))
+        test_code = _read_checkpoint(self.test_code_path(cid), versions)
         if not test_code.strip() or (suite.generated_code and test_code != suite.generated_code):
             raise ValueError("missing or stale executable contract tests")
         language = self.language
@@ -1196,10 +1271,51 @@ class ProjectManager:
             except SyntaxError as exc:
                 raise ValueError("invalid executable contract tests") from exc
         dev = self.dev_test_code_path(cid) if self.has_audit_repo else None
-        if dev is not None and os.path.lexists(dev) and _read_checkpoint(dev) != test_code:
-            raise ValueError("synced tests differ from the audit suite")
+        if dev is not None and os.path.lexists(dev):
+            if _read_checkpoint(dev, versions) != test_code:
+                raise ValueError("synced tests differ from the audit suite")
 
-        root = self._visible_src_dir / cid
+        if tree is None:
+            tree = self.load_tree()
+        nodes = tree.nodes if tree else {}
+        node = nodes.get(cid)
+        children = {}
+        pending = list(node.children) if node else []
+        while pending:
+            child_id = pending.pop()
+            if child_id in children:
+                continue
+            child = nodes.get(child_id)
+            if not child or child_id == cid:
+                raise ValueError(f"Invalid child {child_id!r} of {cid}")
+            self._check_component_id(child_id, child)
+            path = self._result_path(child)
+            children[child_id] = {
+                "children": child.children,
+                "source": self._source_inputs(self._visible_src_dir / child_id, language, versions),
+                "result": (
+                    hashlib.sha256(_read_checkpoint(path, versions).encode()).hexdigest()
+                    if os.path.lexists(path) else None
+                ),
+            }
+            pending.extend(child.children)
+
+        manifest = {
+            "component_id": cid,
+            "contract_version": contract.version,
+            "contract": _model_digest(contract),
+            "suite": _model_digest(suite),
+            "tests": hashlib.sha256(test_code.encode()).hexdigest(),
+            "source": self._source_inputs(root or self._visible_src_dir / cid, language, versions),
+            # Search path order can change which child's module is imported.
+            "children": {"order": node.children if node else [], "revisions": children},
+        }
+        return contract, _TestInputs(manifest, versions)
+
+    def _source_inputs(
+        self, root: Path, language: str, versions: ImplementationFiles,
+    ) -> dict[str, str]:
+        """Include runtime data as well as code, excluding generated caches."""
         files = implementation_files(root, self.project_dir)
         if language in ("typescript", "javascript"):
             extensions = {".ts", ".tsx", ".cts", ".mts", ".js", ".jsx", ".cjs", ".mjs"}
@@ -1210,38 +1326,50 @@ class ProjectManager:
         source = {}
         has_code = False
         for name, fingerprint in files.items():
-            if name.suffix.lower() not in extensions or "__pycache__" in name.parts:
+            if "__pycache__" in name.parts or ".pytest_cache" in name.parts:
                 continue
             digest = hashlib.sha256()
             with open_implementation_file(root / name, fingerprint, "rb") as stream:
                 for chunk in iter(lambda: stream.read(65536), b""):
-                    has_code = has_code or bool(chunk.strip())
+                    if name.suffix.lower() in extensions and chunk.strip():
+                        has_code = True
                     digest.update(chunk)
+            versions[root / name] = fingerprint
             source[str(name)] = digest.hexdigest()
         if not has_code:
             raise ValueError("missing implementation source")
 
-        def model_digest(model: ComponentContract | ContractTestSuite | TestResults) -> str:
-            # Object key order and alternate spellings of validated integers
-            # don't change a contract. Code and test bytes must match exactly.
-            document = json.dumps(model.model_dump(mode="json"), sort_keys=True)
-            return hashlib.sha256(document.encode()).hexdigest()
+        return source
 
-        return contract, {
-            "component_id": cid,
-            "contract_version": contract.version,
-            "contract": model_digest(contract),
-            "suite": model_digest(suite),
-            "result": model_digest(results),
-            "tests": hashlib.sha256(test_code.encode()).hexdigest(),
-            "source": source,
-        }
+    def capture_test_inputs(
+        self, cid: str, contract: ComponentContract, suite: ContractTestSuite,
+        root: Path, test_file: Path,
+    ) -> _TestInputs | None:
+        """Capture the worker's inputs before yielding to the test runner."""
+        if not self.tree_path.exists() and not self.has_state():
+            # Standalone workers can run with just an in-memory contract.
+            return None
+        current, inputs = self._checkpoint_inputs(cid, root=root)
+        if current != contract or inputs.manifest["suite"] != _model_digest(suite):
+            raise ValueError(f"Contract or suite changed before testing {cid}")
+        if (
+            test_file not in inputs.versions
+            or test_file not in (self.test_code_path(cid), self.dev_test_code_path(cid))
+        ):
+            raise ValueError(f"Executable tests changed before testing {cid}")
+        return inputs
 
     def save_test_results(
         self, component_id: str, results: object, *, composition: bool = False,
+        inputs: _TestInputs | None = None, attempt_id: str = "",
     ) -> None:
-        directory = self._internal_composition_dir if composition else self.impl_dir
-        path = directory(component_id) / "test_results.json"
+        if attempt_id:
+            directory = self.attempt_dir(component_id, attempt_id)
+        elif composition:
+            directory = self._internal_composition_dir(component_id)
+        else:
+            directory = self.impl_dir(component_id)
+        path = directory / "test_results.json"
         if hasattr(results, "model_dump_json"):
             text = results.model_dump_json(indent=2)
         else:
@@ -1250,23 +1378,32 @@ class ProjectManager:
             saved = TestResults.model_validate_json(text)
             data = json.loads(text)
             if saved.all_passed and "_pact_checkpoint" not in data:
-                _, data["_pact_checkpoint"] = self._checkpoint_inputs(component_id, saved)
-                if self.has_audit_repo and self.dev_test_code_path(component_id).exists():
+                root = directory / "src" if attempt_id else None
+                _, current = self._checkpoint_inputs(component_id, root=root)
+                if inputs is not None:
+                    if inputs != current:
+                        raise ValueError(f"Inputs changed while testing {component_id}")
+                    data["_pact_tested_inputs"] = True
+                # A caller without a pre-test snapshot supplies a candidate
+                # only. It needs a successful replay before it can be reused.
+                data["_pact_checkpoint"] = {**current.manifest, "result": _model_digest(saved)}
+                if (
+                    self.has_audit_repo
+                    and self.dev_test_code_path(component_id) in current.versions
+                ):
                     data["_pact_synced_tests"] = True
                 text = json.dumps(data, indent=2, ensure_ascii=False)
         except (OSError, ValueError):
-            # Standalone tests and attempts can be saved without a full project.
-            # Such a result alone cannot establish an interrupted success.
-            pass
+            if inputs is not None:
+                raise
+            # Standalone results can still be recorded without a full project.
         self._atomic_write_text(path, text)
 
-    def _passing_result(self, node: DecompositionNode, claimed: bool) -> TestResults | None:
+    def _passing_result(
+        self, node: DecompositionNode, claimed: bool, tree: DecompositionTree | None = None,
+    ) -> TestResults | None:
         cid = node.component_id
-        path = self._impl_dir / cid / "test_results.json"
-        if node.children:
-            composition = self._comp_dir / cid / "test_results.json"
-            if os.path.lexists(composition):
-                path = composition
+        path = self._result_path(node)
         if not os.path.lexists(path):
             if claimed:
                 raise ValueError("missing saved test results")
@@ -1284,17 +1421,28 @@ class ProjectManager:
         ):
             raise ValueError("inconsistent test results")
 
-        contract, inputs = self._checkpoint_inputs(cid, saved)
+        contract, snapshot = self._checkpoint_inputs(cid, tree=tree)
+        inputs = snapshot.manifest
+        inputs["result"] = _model_digest(saved)
         if node.contract is not None and node.contract != contract:
             raise ValueError("stale tree contract")
         recorded = json.loads(raw)
         if recorded.get("_pact_synced_tests") and not self.dev_test_code_path(cid).exists():
             raise ValueError("missing synced executable tests")
+        tested_inputs = recorded.get("_pact_tested_inputs") is True
         if "_pact_checkpoint" in recorded:
-            if recorded["_pact_checkpoint"] != inputs:
-                raise ValueError("stale result for current source, contract or tests")
-        elif node.test_results is None:
-            raise ValueError("no matching tree result for legacy test results")
+            checkpoint = recorded["_pact_checkpoint"]
+            expected = inputs
+            if not tested_inputs and isinstance(checkpoint, dict) and "children" not in checkpoint:
+                # Older manifests covered code files only. Check everything
+                # they did record, then replay with resources and children.
+                expected = inputs.copy()
+                del expected["children"]
+                prior = checkpoint.get("source")
+                if isinstance(prior, dict) and prior:
+                    expected["source"] = {name: inputs["source"].get(name) for name in prior}
+            if checkpoint != expected:
+                raise ValueError("stale result for current source, children, contract or tests")
         if node.test_results is not None and node.test_results != saved:
             # A newly bound result can precede the tree update on a retry.
             if claimed or "_pact_checkpoint" not in recorded:
@@ -1322,7 +1470,43 @@ class ProjectManager:
                         # Some metadata instead records a full project-relative path.
                         relative = relative.relative_to(cid)
                     _regular_file(root / relative)
+        if "_pact_checkpoint" not in recorded or not tested_inputs:
+            self._verify_unbound_result(node, path, saved, snapshot)
         return saved
+
+    def _verify_unbound_result(
+        self, node: DecompositionNode, path: Path, saved: TestResults, snapshot: _TestInputs,
+    ) -> None:
+        """Recheck legacy summaries without rewriting the original test results."""
+        from pact.test_harness import run_contract_tests
+
+        cid = node.component_id
+        inputs = snapshot.manifest
+        proof = path.with_name("verified_inputs.json")
+        if os.path.lexists(proof) and json.loads(_read_checkpoint(proof)) == inputs:
+            return
+
+        # The synchronous resume API is also called inside the daemon's event
+        # loop. Run the existing async harness in its own loop in either case.
+        replay = run_contract_tests(
+            self.test_code_path(cid), self._visible_src_dir / cid,
+            extra_paths=[self._visible_src_dir / child for child in node.children],
+            language=self.language, project_dir=self.project_dir,
+            environment=self.test_environment(),
+        )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(asyncio.run, replay).result()
+        if (
+            not result.all_passed or result.failure_details
+            or result.total != saved.total or result.passed != saved.passed
+        ):
+            raise ValueError(f"Saved result for {cid} could not be verified by current tests")
+        _, current = self._checkpoint_inputs(cid)
+        latest = TestResults.model_validate_json(_read_checkpoint(path))
+        current.manifest["result"] = _model_digest(latest)
+        if snapshot != current:
+            raise ValueError(f"Inputs changed while verifying {cid}")
+        self._atomic_write_text(proof, json.dumps(inputs, sort_keys=True))
 
     @staticmethod
     def _check_component_id(cid: str, node: DecompositionNode) -> None:
@@ -1351,7 +1535,7 @@ class ProjectManager:
                 and bool({"total", "passed"} & node.test_results.model_fields_set)
             )
             try:
-                result = self._passing_result(node, tested or passing or cid in claimed)
+                result = self._passing_result(node, tested or passing or cid in claimed, tree)
             except (OSError, ValueError) as exc:
                 raise ValueError(f"Invalid checkpoint for {cid}: {exc}") from exc
             if result is not None:
@@ -1368,8 +1552,8 @@ class ProjectManager:
     def reusable_components(self, tree: DecompositionTree) -> set[str]:
         """Recheck disk evidence at dispatch, even when invoked without resume."""
         with self._file_lock("state"):
-            tasks = self.load_state().component_tasks if self.has_state() else []
             self._recover_rebuilds(tree)
+            tasks = self.load_state().component_tasks if self.has_state() else []
             completed, changed = self.reconcile_progress(tree, tasks)
             if changed:
                 self.save_tree(tree)
@@ -1381,7 +1565,7 @@ class ProjectManager:
     ) -> None:
         """Publish one component before the next agent or sibling can fail."""
         cid = contract.component_id
-        node = tree.nodes[cid]
+        node = tree.nodes[cid].model_copy()
         node.contract = contract
         node.implementation_status = "tested" if results.all_passed else "failed"
         node.test_results = results
@@ -1390,17 +1574,24 @@ class ProjectManager:
             # a second time to possibly changed files after returning to the batch.
             directory = self._comp_dir if node.children else self._impl_dir
             path = directory / cid / "test_results.json"
+            if rebuild and node.children and not path.exists():
+                # Explicit builds use the implementation worker even for glue.
+                worker = self._impl_dir / cid / "test_results.json"
+                if worker.exists():
+                    self._atomic_write_text(path, _read_checkpoint(worker))
             if (
                 not path.exists()
                 or TestResults.model_validate_json(_read_checkpoint(path)) != results
             ):
                 self.save_test_results(cid, results, composition=bool(node.children))
-            if rebuild and results.all_passed:
-                self._passing_result(node, claimed=True)
             current = self.load_tree() or tree
+            has_state = self.has_state()
+            if results.all_passed and (rebuild or has_state):
+                self._passing_result(node, claimed=True, tree=current)
             current.nodes[cid] = node
             self.save_tree(current)
-            if self.has_state():
+            tree.nodes[cid] = node
+            if has_state:
                 state = self.load_state()
                 tasks = [task for task in state.component_tasks if task.component_id == cid]
                 if not tasks:
@@ -1435,14 +1626,11 @@ class ProjectManager:
         path.write_text(json.dumps(metadata, indent=2, default=str))
 
     def save_attempt_test_results(
-        self, component_id: str, attempt_id: str, results: object,
+        self, component_id: str, attempt_id: str, results: object, *,
+        inputs: _TestInputs | None = None,
     ) -> None:
         """Save test results for a competitive attempt."""
-        path = self.attempt_dir(component_id, attempt_id) / "test_results.json"
-        if hasattr(results, "model_dump_json"):
-            path.write_text(results.model_dump_json(indent=2))
-        else:
-            path.write_text(json.dumps(results, indent=2, default=str))
+        self.save_test_results(component_id, results, inputs=inputs, attempt_id=attempt_id)
 
     def promote_attempt(self, component_id: str, attempt_id: str) -> None:
         """Copy winning attempt to the main src/ directory."""
@@ -1497,7 +1685,26 @@ class ProjectManager:
         with self._rebuild_lock(cid):
             with self._file_lock("state"):
                 original = json.loads(_read_checkpoint(self.tree_path))["nodes"][cid]
-                pending = {"node": original}
+                state = self.load_state()
+                tasks = [
+                    (index, task.model_dump(mode="json"))
+                    for index, task in enumerate(state.component_tasks)
+                    if task.component_id == cid
+                ]
+                pending = {"node": original, "run_id": state.id, "tasks": tasks}
+                # A worker can save its passing result before the tree or task
+                # catches up. Only discard a revision known to be unfinished.
+                previous = DecompositionNode.model_validate(original)
+                protected = previous.implementation_status == "tested" or any(
+                    task["status"] == "completed" for _, task in tasks
+                )
+                if not protected:
+                    try:
+                        protected = self._passing_result(previous, claimed=False) is not None
+                    except (OSError, ValueError):
+                        # Explicit builds can repair stale evidence. Preserve
+                        # the original files if the replacement also fails.
+                        protected = True
                 if node.children:
                     pending["composition"] = (
                         _read_checkpoint(composition) if os.path.lexists(composition) else None
@@ -1511,7 +1718,7 @@ class ProjectManager:
                     (marker.parent / "test_results.json").unlink(missing_ok=True)
                     if node.children:
                         composition.unlink(missing_ok=True)
-                yield archive_id
+                yield archive_id, protected
             finally:
                 # Only checkpoint_component commits a replacement. A killed
                 # process leaves the same undo record for checkpoint_tree.
@@ -1528,6 +1735,9 @@ class ProjectManager:
             return
         if not key.startswith("archived_") or Path(key).name != key:
             raise ValueError(f"Invalid rebuild archive for {cid}")
+        state = self.load_state()
+        if pending.get("run_id", state.id) != state.id:
+            raise ValueError(f"Run changed while rebuilding {cid}")
         directory = marker.parent
         archive = directory / "attempts" / key
         source = archive / "src"
@@ -1565,6 +1775,15 @@ class ProjectManager:
         if tree["nodes"][cid] != pending["node"]:
             tree["nodes"][cid] = pending["node"]
             self._atomic_write_text(self.tree_path, json.dumps(tree, indent=2, ensure_ascii=False))
+        if "tasks" in pending:
+            # Roll back only this component. Siblings may have finished while
+            # the builder was running, and a first build may have added a task.
+            tasks = [task for task in state.component_tasks if task.component_id != cid]
+            for index, original_task in pending["tasks"]:
+                tasks.insert(index, ComponentTask.model_validate(original_task))
+            if tasks != state.component_tasks:
+                state.component_tasks = tasks
+                self.save_state(state)
         marker.unlink()
 
     def archive_current_impl(self, component_id: str, reason: str) -> str | None:

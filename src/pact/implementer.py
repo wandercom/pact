@@ -687,13 +687,14 @@ async def implement_component(
             test_file.parent.mkdir(parents=True, exist_ok=True)
             test_file.write_text(test_suite.generated_code)
 
+        inputs = project.capture_test_inputs(component_id, contract, test_suite, src_dir, test_file)
         test_results = await run_contract_tests(
             test_file, src_dir, language=language,
             project_dir=project.project_dir,
             environment=project.test_environment(),
         )
         last_test_results = test_results
-        project.save_test_results(component_id, test_results)
+        project.save_test_results(component_id, test_results, inputs=inputs)
 
         project.append_audit(
             "test_run",
@@ -949,12 +950,13 @@ Rules:
     )
 
     # Run contract tests for official results
+    inputs = project.capture_test_inputs(component_id, contract, test_suite, src_dir, test_file)
     test_results = await run_contract_tests(
         test_file, src_dir, language=language,
         project_dir=project.project_dir,
         environment=project.test_environment(),
     )
-    project.save_test_results(component_id, test_results)
+    project.save_test_results(component_id, test_results, inputs=inputs)
 
     project.append_audit(
         "test_run",
@@ -1105,12 +1107,13 @@ Important:
     )
 
     # Run contract tests to get results
+    inputs = project.capture_test_inputs(component_id, contract, test_suite, src_dir, test_file)
     test_results = await run_contract_tests(
         test_file, src_dir, language=language,
         project_dir=project.project_dir,
         environment=project.test_environment(),
     )
-    project.save_test_results(component_id, test_results)
+    project.save_test_results(component_id, test_results, inputs=inputs)
 
     project.append_audit(
         "test_run",
@@ -1185,13 +1188,14 @@ async def _run_one_competitor(
             test_file.parent.mkdir(parents=True, exist_ok=True)
             test_file.write_text(test_suite.generated_code)
 
+        inputs = project.capture_test_inputs(component_id, contract, test_suite, src_dir, test_file)
         test_results = await run_contract_tests(
             test_file, src_dir, language=language,
             project_dir=project.project_dir,
             environment=project.test_environment(),
         )
         last_test_results = test_results
-        project.save_attempt_test_results(component_id, attempt_id, test_results)
+        project.save_attempt_test_results(component_id, attempt_id, test_results, inputs=inputs)
 
         if test_results.all_passed:
             break
@@ -1270,9 +1274,8 @@ async def implement_component_competitive(
         f"({winner.test_results.passed}/{winner.test_results.total})",
     )
 
-    # Promote winner to main src/
+    # Promotion also copies the winning attempt's original test evidence.
     project.promote_attempt(component_id, winner.attempt_id)
-    project.save_test_results(component_id, winner.test_results)
 
     return winner.test_results
 
