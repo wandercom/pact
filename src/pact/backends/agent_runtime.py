@@ -205,15 +205,14 @@ def build_tmux_agent_command(
             f'echo "__CF_AGENT_DONE__" >> {output_expr}'
         )
     else:
-        prompt_expr = f"$(cat {shlex.quote(str(prompt_file))})"
         max_turns_flag = (
             f"--max-turns {max_turns} " if max_turns > 0 else ""
         )
+        # Open the output first so a missing prompt can't leave stale results.
         cmd = (
-            f"claude -p {prompt_expr} "
-            f"--model {model_expr} {max_turns_flag}"
-            f"--output-format json "
-            f"> {output_expr} 2>&1; "
+            f"claude -p --model {model_expr} {max_turns_flag}"
+            f"--output-format json > {output_expr} 2>&1 "
+            f"< {shlex.quote(str(prompt_file))}; "
             f'echo "__CF_AGENT_DONE__" >> {output_expr}'
         )
     return cmd
