@@ -490,7 +490,7 @@ class ProjectManager:
             mode = path.stat().st_mode & 0o777
         except FileNotFoundError:
             mode = 0o666
-        tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+        tmp = path.with_name(f".{uuid4().hex}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
         try:
             with os.fdopen(fd, "w") as f:
@@ -642,6 +642,57 @@ class ProjectManager:
 
     # ── Decomposition ──────────────────────────────────────────────
 
+    @contextlib.contextmanager
+    def _tree_lock(self):
+        """Serialize membership changes in the shared decomposition directory."""
+        fd = os.open(self._decomp_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    @property
+    def _component_ids_path(self) -> Path:
+        return self._decomp_dir / "component_ids.json"
+
+    def _read_component_ids(self) -> list[str] | None:
+        path = self._component_ids_path
+        try:
+            if path.is_file():
+                ids = json.loads(path.read_text())
+                if isinstance(ids, list):
+                    return [cid for cid in ids if isinstance(cid, str)]
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def _tree_component_ids(self) -> list[str] | None:
+        try:
+            tree = self.load_tree() if self.tree_path.is_file() else None
+        except (OSError, ValueError):
+            return None
+        return list(tree.nodes) if tree is not None else None
+
+    def _load_component_ids(self) -> list[str]:
+        """Remember the latest readable tree, including pre-membership projects."""
+        if not self._decomp_dir.is_dir():
+            return []
+        try:
+            with self._tree_lock():
+                ids = self._tree_component_ids()
+                cached = self._read_component_ids()
+                if ids is None:
+                    return cached or []
+                if ids != cached:
+                    self._atomic_write_text(self._component_ids_path, json.dumps(ids))
+                return ids
+        except OSError as exc:
+            # Read-only projects can still resolve against the live tree.
+            logger.warning("Could not cache component IDs for %s: %s", self.tree_path, exc)
+            ids = self._tree_component_ids()
+            return ids if ids is not None else (self._read_component_ids() or [])
+
     def save_tree(self, tree: DecompositionTree) -> None:
         self._decomp_dir.mkdir(parents=True, exist_ok=True)
         document = tree.model_dump(mode="json")
@@ -657,9 +708,26 @@ class ProjectManager:
                 recorded = results.model_dump(mode="json", exclude=absent)
                 recorded["_pact_observation_fields_preserved"] = True
                 document["nodes"][component_id]["test_results"] = recorded
-        self._atomic_write_text(self.tree_path, json.dumps(document, indent=2, ensure_ascii=False))
-        # Keep the last saved membership available before any contracts exist.
-        self._atomic_write_text(self._decomp_dir / "component_ids.json", json.dumps(list(tree.nodes)))
+        text = json.dumps(document, indent=2, ensure_ascii=False)
+        ids = list(tree.nodes)
+        with self._tree_lock():
+            # Publish membership first so a new tree never lacks its fallback.
+            previous = self._read_component_ids()
+            try:
+                if previous != ids:
+                    self._atomic_write_text(self._component_ids_path, json.dumps(ids))
+                self._atomic_write_text(self.tree_path.resolve(), text)
+            except BaseException:
+                # Either rename may already have happened. Match whichever tree
+                # is visible, retaining the old fallback if it is unavailable.
+                current = self._tree_component_ids()
+                restore = previous if current is None else current
+                if restore != self._read_component_ids():
+                    if restore is None:
+                        self._component_ids_path.unlink(missing_ok=True)
+                    else:
+                        self._atomic_write_text(self._component_ids_path, json.dumps(restore))
+                raise
 
     def load_tree(self) -> DecompositionTree | None:
         if not self.tree_path.exists():
@@ -726,7 +794,7 @@ class ProjectManager:
     def save_contract(self, contract: ComponentContract) -> Path:
         d = self.contract_dir(contract.component_id)
         path = d / "interface.json"
-        self._atomic_write_text(path, contract.model_dump_json(indent=2))
+        self._atomic_write_text(path.resolve(), contract.model_dump_json(indent=2))
         from pact.interface_stub import render_stub, render_stub_ts, render_stub_js, render_stub_rust
         _stub_ext_map = {"typescript": ".ts", "javascript": ".js", "rust": ".rs"}
         _stub_fn_map = {"typescript": render_stub_ts, "javascript": render_stub_js, "rust": render_stub_rust}
@@ -753,19 +821,7 @@ class ProjectManager:
 
     def load_all_contracts(self) -> dict[str, ComponentContract]:
         contracts = ContractMap()
-        try:
-            tree = self.load_tree() if self.tree_path.is_file() else None
-        except (OSError, ValueError):
-            tree = None
-        if tree is not None:
-            contracts.known_ids.update(tree.nodes)
-        else:
-            try:
-                ids = json.loads((self._decomp_dir / "component_ids.json").read_text())
-            except (OSError, ValueError):
-                ids = []
-            if isinstance(ids, list):
-                contracts.known_ids.update(cid for cid in ids if isinstance(cid, str))
+        contracts.known_ids.update(self._load_component_ids())
         if not self._visible_contracts_dir.exists():
             return contracts
         for d in self._visible_contracts_dir.iterdir():

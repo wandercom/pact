@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import builtins
+import fcntl
 import hashlib
 import io
 import json
 import os
 import random
 import stat
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -346,6 +349,168 @@ def test_tree_only_target_reserved_before_first_contract_save(tmp_project, missi
     contracts = reader.load_all_contracts()
     errors = validate_contract_incremental(contracts["rise"], contracts)
     assert any("rise" in e and "paper_moon" in e and "no contract" in e for e in errors)
+
+
+@pytest.mark.parametrize("tree_only_target", [True, False])
+def test_legacy_tree_membership_survives_reload(tmp_project, tree_only_target):
+    project = tmp_project
+    ids = ["show", "rise", "moon_paper"]
+    # Base projects wrote tree.json before contracts, without a membership file.
+    tree_ids = ids + ["paper_moon"] if tree_only_target else ids
+    tree = _make_tree(*tree_ids)
+    original = tree.model_dump_json(indent=2)
+    project.tree_path.write_text(original)
+    for cid in ids:
+        project.save_contract(_make_contract(cid, ["paper_moon"] if cid == "rise" else []))
+    # Status reads just the tree and must leave the project untouched.
+    assert project.load_tree() == tree
+    assert not project.tree_path.with_name("component_ids.json").exists()
+
+    expected = set() if tree_only_target else {("rise", "moon_paper")}
+    for contents in (None, '{"nodes":', original):
+        if contents is not None:
+            project.tree_path.write_text(contents)
+        reader = ProjectManager(project.project_dir)
+        for graph in _graphs(reader):
+            _assert_edges(graph, expected)
+        contracts = reader.load_all_contracts()
+        errors = validate_contract_incremental(contracts["rise"], contracts)
+        if tree_only_target:
+            assert any("rise" in e and "paper_moon" in e and "no contract" in e for e in errors)
+        else:
+            assert errors == []
+
+
+def test_contract_load_refreshes_stale_membership(tmp_project):
+    project = tmp_project
+    _save_show(project, ["rise", "moon_paper"], rise=["paper_moon"])
+    target = project.tree_path.with_name("legacy.json")
+    project.tree_path.rename(target)
+    project.tree_path.symlink_to(target.name)
+    exact = _make_tree("show", "rise", "moon_paper", "paper_moon")
+    edges = {("show", "rise"), ("show", "moon_paper")}
+    for contents, expected in [
+        (exact.model_dump_json(), edges),
+        ('{"root_id": "show"}', edges | {("rise", "moon_paper")}),
+    ]:
+        target.write_text(contents)
+        project.load_all_contracts()
+        target.unlink()
+        for graph in _graphs(ProjectManager(project.project_dir)):
+            _assert_edges(graph, expected)
+        assert project.tree_path.is_symlink()
+
+
+@pytest.mark.parametrize("failure", ["directory", "lock"])
+def test_unwritable_membership_does_not_hide_readable_tree(tmp_project, monkeypatch, failure):
+    project = tmp_project
+    project.save_contract(_make_contract("rise", ["paper_moon"]))
+    project.save_contract(_make_contract("moon_paper"))
+    tree = _make_tree("show", "rise", "moon_paper", "paper_moon")
+    project.tree_path.write_text(tree.model_dump_json())
+    if failure == "directory":
+        project.tree_path.with_name("component_ids.json").mkdir()
+    else:
+        def unavailable(fd, operation):
+            raise OSError("lock unavailable")
+
+        monkeypatch.setattr(fcntl, "flock", unavailable)
+    for graph in _graphs(project):
+        _assert_edges(graph, set())
+
+
+@pytest.mark.parametrize("artifact", ["tree", "interface"])
+@pytest.mark.parametrize("dangling", [False, True])
+def test_atomic_save_preserves_linked_artifact(tmp_project, artifact, dangling):
+    project = tmp_project
+    if artifact == "tree":
+        path = project.tree_path
+        value = _make_tree("show", "rise")
+        save = project.save_tree
+    else:
+        path = project.contract_dir("rise") / "interface.json"
+        value = _make_contract("rise", ["paper_moon"])
+        save = project.save_contract
+    target = path.with_name("s" * 230 + ".json" if dangling else "shared.json")
+    if not dangling:
+        target.write_text("{}")
+    path.symlink_to(target.name)
+    save(value)
+    assert path.is_symlink()
+    assert json.loads(target.read_text()) == value.model_dump(mode="json")
+
+
+def test_overlapping_tree_saves_keep_last_membership(tmp_project, monkeypatch):
+    project = tmp_project
+    other = ProjectManager(project.project_dir)
+    _save_show(project, ["rise", "moon_paper"], rise=["paper_moon"])
+    first = _make_tree("show", "rise", "moon_paper", "fall")
+    last = _make_tree("show", "rise", "moon_paper", "paper_moon")
+    resume = Event()
+    pending = []
+    flock = fcntl.flock
+    publish = project._atomic_write_text
+
+    def probe(fd, operation):
+        if operation == fcntl.LOCK_EX:
+            try:
+                return flock(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                resume.set()
+        return flock(fd, operation)
+
+    def overlap(path, text):
+        publish(path, text)
+        if path == project.tree_path:
+            # Resume when the second writer either blocks or finishes its save.
+            future = worker.submit(other.save_tree, last)
+            pending.append(future)
+            future.add_done_callback(lambda _: resume.set())
+            assert resume.wait(5)
+
+    monkeypatch.setattr(fcntl, "flock", probe)
+    monkeypatch.setattr(project, "_atomic_write_text", overlap)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        project.save_tree(first)
+    assert len(pending) == 1
+    pending[0].result()
+    assert json.loads(project.tree_path.read_text()) == last.model_dump(mode="json")
+    project.tree_path.write_text('{"nodes":')
+    for graph in _graphs(ProjectManager(project.project_dir)):
+        _assert_edges(graph, {("show", "rise"), ("show", "moon_paper")})
+
+
+@pytest.mark.parametrize("failure", ["before_ids", "after_ids", "before_tree", "after_tree"])
+def test_interrupted_save_keeps_published_membership(tmp_project, monkeypatch, failure):
+    project = tmp_project
+    _save_show(project, ["rise", "moon_paper"], rise=["paper_moon"])
+    prior = _make_tree("show", "rise", "moon_paper", "paper_moon")
+    updated = _make_tree("show", "rise", "moon_paper")
+    project.save_tree(prior)
+    replace = os.replace
+
+    def interrupt(source, destination):
+        name = "tree" if destination == project.tree_path else "ids"
+        if failure == f"before_{name}":
+            raise OSError("interrupted publication")
+        replace(source, destination)
+        if failure == f"after_{name}":
+            patch.setattr(os, "replace", replace)
+            raise OSError("interrupted publication")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt)
+        with pytest.raises(OSError, match="interrupted publication"):
+            project.save_tree(updated)
+    expected = {("show", "rise"), ("show", "moon_paper")}
+    published = prior
+    if failure == "after_tree":
+        published = updated
+        expected.add(("rise", "moon_paper"))
+    assert json.loads(project.tree_path.read_text()) == published.model_dump(mode="json")
+    project.tree_path.unlink()
+    for graph in _graphs(ProjectManager(project.project_dir)):
+        _assert_edges(graph, expected)
 
 
 def test_certification_directory_does_not_reserve_external_name(show):
