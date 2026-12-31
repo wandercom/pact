@@ -117,6 +117,17 @@ read_status() {
     fi
 }
 
+verify_run() {
+    read_status && [[ "$RUN_ID" == "$TRACKED_RUN" ]]
+}
+
+is_terminal() {
+    case "$STATE" in
+        complete|completed|certified|failed) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 print_status() {
     printf '[%s]  daemon=%-8s  state=%-8s  phase=%-12s  cost=%-8s  %s\n' \
         "$(ts)" "$DAEMON" "$STATE" "$PHASE" "${COST:-\$?.??}" "$HEALTH"
@@ -142,56 +153,42 @@ import re
 import sys
 
 raw = sys.stdin.read().rstrip("\n")
-stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d"
-cache = ""
-if raw == "No audit entries.":
-    entries = []
-elif raw.lstrip().startswith("["):
-    try:
-        rows = json.loads(raw)
-    except ValueError:
-        sys.exit(1)
-    # Only the failure tail needs to survive this poll.
-    cache = json.dumps(rows[-20:])
-    entries = []
-    for row in rows:
-        if not isinstance(row, dict):
-            sys.exit(1)
-        ts = str(row.get("timestamp") or "")[:19]
-        action = str(row.get("action", ""))
-        detail = row.get("detail", "")
-        entries.append(f"{ts}  {action:<20s}  {detail}")
-else:
-    # Also accept plain log output, excluding just the trailing count.
-    footer = re.search(r"(?:^|\n\n?)(\d+) entr(?:y|ies) total$", raw)
-    body = raw[:footer.start()] if footer else raw
-    if body and not re.match(stamp, body):
-        sys.exit(1)
-    entries = re.split(r"\n(?=" + stamp + ")", body) if body else []
-    if footer and footer[1] != str(len(entries)):
-        sys.exit(1)
+try:
+    rows = [] if raw == "No audit entries." else json.loads(raw)
+except ValueError:
+    sys.exit(1)
+if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+    sys.exit(1)
 
-last = entries[-1][:19] if entries else ""
-print(len(entries), last if re.fullmatch(stamp, last) else "-", cache)
+def timestamp(row):
+    return str(row.get("timestamp") or "")[:19]
+
+# Only the failure tail needs to survive this poll.
+stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d"
+last = timestamp(rows[-1]) if rows else ""
+print(len(rows), last if re.fullmatch(stamp, last) else "-", json.dumps(rows[-20:]))
 start = int(sys.argv[1])
 if start != -1:
-    for entry in entries[start:]:
+    for row in rows[start:]:
+        action = str(row.get("action", ""))
+        detail = row.get("detail", "")
+        entry = f"{timestamp(row)}  {action:<20s}  {detail}"
         print("  │ " + entry.replace("\0", "\\0").replace("\n", "\n  │ "))
 ' "$1"
 }
 
 # The first line is metadata for the monitor. Only commit a complete read.
 save_history() {
-    local start="$SEEN" selected cache
+    local start="$SEEN" selected
     if [[ "$STATE" == failed ]]; then
         start=-20
     elif (( TAIL_DUE )); then
         start=-6
     fi
     selected=$(select_entries "$start" <<< "$1") || return 1
-    read -r COUNT AUDIT_TS cache <<< "$selected"
+    read -r COUNT AUDIT_TS HISTORY <<< "$selected"
     [[ "$AUDIT_TS" != "-" ]] || AUDIT_TS=""
-    HISTORY="${cache:-$1}"
+    LOG_BODY=""
     if [[ "$selected" == *$'\n'* ]]; then
         LOG_BODY="${selected#*$'\n'}"
     fi
@@ -207,6 +204,11 @@ print_log() {
 print_components() {
     local out
     out=$("$PACT" components "$PROJECT" 2>&1) || true
+    # Keep the terminal outcome even if a restart replaced the component tree.
+    if is_terminal && ! (verify_run); then
+        echo "  Component summary unavailable for run [$TRACKED_RUN]."
+        return
+    fi
     if [[ -n "$out" ]]; then
         echo "  ┌─ components ────────────────────────────────────────"
         printf '%s\n' "$out" | sed 's/^/  │ /'
@@ -246,8 +248,7 @@ approve_interview() {
 # or pause. Never resume a different pause or a now-failed build.
 still_current() {
     local state="$STATE" phase="$PHASE" reason="$REASON"
-    read_status && [[ "$RUN_ID" == "$TRACKED_RUN" && "$STATE" == "$state" &&
-        "$PHASE" == "$phase" && "$REASON" == "$reason" ]]
+    verify_run && [[ "$STATE" == "$state" && "$PHASE" == "$phase" && "$REASON" == "$reason" ]]
 }
 
 restart_daemon() {
@@ -323,21 +324,24 @@ poll() {
         return
     fi
     [[ "$RUN_ID" == "$TRACKED_RUN" ]] || reset_tracking
-    POLLS=$(( POLLS + 1 ))
-    (( POLLS % 5 == 0 )) && TAIL_DUE=1
 
     # A forced restart clears the audit. Bracket the read with status calls
     # and never let a replacement run change a reported terminal outcome.
     log=$("$PACT" log "$PROJECT" --json) || log=""
-    case "$STATE" in
-        complete|completed|certified|failed)
-            (read_status && [[ "$RUN_ID" == "$TRACKED_RUN" ]]) || log="" ;;
-        *)
-            if ! read_status || [[ "$RUN_ID" != "$TRACKED_RUN" ]]; then
-                echo "[$(ts)] could not verify run — retrying" >&2
-                return
-            fi ;;
-    esac
+    if is_terminal; then
+        (verify_run) || log=""
+    elif ! verify_run; then
+        echo "[$(ts)] could not verify run — retrying" >&2
+        return
+    elif [[ "$STATE" == failed ]]; then
+        # The verified snapshot may predate the failure. Keep it as a fallback
+        # while fetching the final entries under the same run ID.
+        [[ -z "$log" ]] || save_history "$log"
+        log=$("$PACT" log "$PROJECT" --json --tail 20) || log=""
+        (verify_run) || log=""
+    fi
+    POLLS=$(( POLLS + 1 ))
+    (( POLLS % 5 == 0 )) && TAIL_DUE=1
     print_status
 
     if [[ -z "$log" ]] || ! save_history "$log"; then

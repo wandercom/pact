@@ -26,7 +26,7 @@ REPLACEMENT = "d404d404d404"
 
 
 # Only the monitor's polling sleep advances the script. Extra status checks
-# see the same snapshot unless a command replaces the run mid-poll.
+# see the same snapshot unless a command changes the run mid-poll.
 _SHELL = r"""
 date() {
     if [[ "$1" == "+%s" ]]; then
@@ -68,10 +68,15 @@ with (home / "calls").open("a") as calls:
     print(number, command + (" --json" if as_json else ""), file=calls)
 
 switched = home / ("switched-" + number)
+while switched.exists():
+    poll = poll["replacement"]
+    switched = switched.with_name(switched.name + "-next")
 if command == poll["switch_on"]:
     switched.touch()
-if switched.exists():
     poll = poll["replacement"]
+elif command == "log" and poll["switch_on"] == "after_log":
+    # Return this snapshot's entries, then expose the next state to status.
+    switched.touch()
 
 if command == "status":
     if as_json:
@@ -198,6 +203,20 @@ def test_fern_retries_bad_status_before_reporting_success(tmp_path, outcome):
     assert "Petal" in output[-1].split("BUILD COMPLETE")[1]
 
 
+@pytest.mark.parametrize("outcome", ["completed", "certified"])
+@pytest.mark.parametrize("after", [
+    _poll("completed", "complete", run_id=REPLACEMENT),
+    _poll("completed", "complete", run_id=CEDAR, status_code=1),
+], ids=["replacement", "status-error"])
+def test_completion_omits_unverified_components(tmp_path, outcome, after):
+    output = _monitor(
+        tmp_path, "Fern",
+        _poll(outcome, "complete", run_id=CEDAR, switch_on="components", replacement=after),
+    )
+    assert (tmp_path / "switched-1").exists()
+    assert "Petal" not in output[-1]
+
+
 @pytest.mark.parametrize("bad", [
     _poll("failed", daemon=DOWN, status_code=1),
     _poll(plain="Daemon: not running"),
@@ -222,6 +241,34 @@ def test_reed_reports_twenty_whole_existing_entries_after_failure(tmp_path, heal
     assert len(re.findall(r"\banalysis\b", report)) == 20
     assert re.findall(r"\br\d+\b|silver stem", report) == ["r04", "silver stem", *details[4:]]
     assert re.search(r"r04[^\n]*\n[^\n]*silver stem", report)
+
+
+def test_failure_during_log_read_includes_final_whole_entries(tmp_path):
+    labels = [f"r{i:02d}" for i in range(1, 22)]
+    details = labels.copy()
+    details[1] += "\n2025-01-01T12:00:02  note                  silver stem"
+    output = _monitor(
+        tmp_path, "Reed",
+        _poll(phase="implement", details=details[:-1], switch_on="after_log",
+              replacement=_poll("failed", "implement", details=details, daemon=DOWN)),
+        failed=True,
+    )
+    report = output[-1].split("BUILD FAILED")[1]
+    assert re.findall(r"\br\d+\b|silver stem", report) == ["r02", "silver stem", *labels[2:]]
+    assert "2025-01-01T12:00:02  note                  silver stem" in report
+
+
+def test_replaced_failure_reread_keeps_the_just_verified_entries(tmp_path):
+    failed = _poll("failed", run_id=CEDAR, details=["trim", "prune", "wilt"],
+                   switch_on="log", replacement=_poll(run_id=REPLACEMENT, details=["graft"]))
+    output = _monitor(
+        tmp_path, "Cedar", _poll(run_id=CEDAR, details=["trim"]),
+        _poll(run_id=CEDAR, details=["trim", "prune"], switch_on="after_log", replacement=failed),
+        failed=True,
+    )
+    assert (tmp_path / "switched-2-next").exists()
+    report = output[-1].split("BUILD FAILED")[1]
+    assert re.findall(r"\b(?:trim|prune|wilt|graft)\b", report) == ["trim", "prune"]
 
 
 @pytest.mark.parametrize("switch_on", ["components", "log"])
@@ -452,6 +499,16 @@ def test_only_valid_polls_count_and_a_missed_fifth_tail_stays_due(tmp_path):
     )
     assert not re.search(r"\bs\d+\b", "".join(output[:6]))
     assert re.findall(r"\bs\d+\b", output[6]) == details[-6:]
+
+
+def test_failed_post_log_status_does_not_advance_the_fifth_poll_tail(tmp_path):
+    active = _poll(details=["seed"])
+    output = _monitor(
+        tmp_path, "Ash", active,
+        _poll(details=["seed"], switch_on="after_log", replacement=_poll(status_code=2)),
+        active, active, active, active, _poll("completed", "complete", details=["seed"]),
+    )
+    assert [part.count("seed") for part in output] == [0, 0, 0, 0, 0, 1, 0]
 
 
 def test_a_new_run_starts_its_own_baseline_and_poll_count(tmp_path):
