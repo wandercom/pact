@@ -11,6 +11,8 @@ import logging
 import math
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import InitVar, dataclass, field
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -120,6 +122,11 @@ _Amount = Fraction | float
 
 # Fraction arithmetic can yield between reading a total and writing it back.
 _spend_lock = RLock()
+
+# A backend call can suspend while another model uses the same tracker.
+_call_rates: ContextVar[tuple[BudgetTracker, tuple[float, float]] | None] = ContextVar(
+    "pact_call_rates", default=None,
+)
 
 
 class _PreciseFloat(float):
@@ -245,6 +252,9 @@ class BudgetTracker:
     _cache_creation_tokens: int = 0
     _cache_read_tokens: int = 0
 
+    # Keep pricing provenance out of the dataclass constructor and exported totals.
+    _auto_priced = False
+
     def __post_init__(self, max_usd: float | str | None) -> None:
         # An explicit per_project_cap takes precedence over the audit alias.
         if isinstance(self.per_project_cap, _DefaultAmount):
@@ -252,14 +262,42 @@ class BudgetTracker:
                 max_usd = _read_rate(max_usd)
             self.per_project_cap = max_usd if max_usd is not None else float(self.per_project_cap)
 
-    def ensure_model_pricing(self, model: str) -> None:
-        """Use the active model rates only if neither rate was supplied."""
+    def __setattr__(self, name: str, value: object) -> None:
+        # Callers can set prices directly, including zero, even after backend creation.
+        if name in ("input_cost_per_million", "output_cost_per_million") and self._auto_priced:
+            super().__setattr__("_auto_priced", False)
+        super().__setattr__(name, value)
+
+    def ensure_model_pricing(self, model: str) -> tuple[float, float] | None:
+        """Refresh automatic prices unless the caller has supplied either price."""
         with _spend_lock:
             if (
                 isinstance(self.input_cost_per_million, _DefaultAmount)
                 and isinstance(self.output_cost_per_million, _DefaultAmount)
             ):
-                self.set_model_pricing(model)
+                _load_pricing_overrides()
+            elif not self._auto_priced:
+                return None
+
+            rates = pricing_for_model(model) if model else (0.0, 0.0)
+            self.input_cost_per_million, self.output_cost_per_million = rates
+            self._auto_priced = True
+            return rates
+
+    @contextmanager
+    def pricing_for_call(self, model: str) -> Iterator[None]:
+        """Keep this call's prices across awaits, retries, and validated token recording."""
+        rates = self.ensure_model_pricing(model)
+        if rates is None:
+            yield
+            return
+        if not model:
+            raise ValueError("Specify a model or supply explicit input and output token prices")
+        token = _call_rates.set((self, rates))
+        try:
+            yield
+        finally:
+            _call_rates.reset(token)
 
     def set_model_pricing(self, model: str) -> None:
         inp, out = pricing_for_model(model)
@@ -268,8 +306,13 @@ class BudgetTracker:
             self.output_cost_per_million = out
 
     def tokens_to_dollars(self, input_tokens: int, output_tokens: int) -> float:
-        input_cost = _exact(input_tokens) * _exact(self.input_cost_per_million)
-        output_cost = _exact(output_tokens) * _exact(self.output_cost_per_million)
+        rates = _call_rates.get()
+        if rates is not None and rates[0] is self:
+            inp, out = rates[1]
+        else:
+            inp, out = self.input_cost_per_million, self.output_cost_per_million
+        input_cost = _exact(input_tokens) * _exact(inp)
+        output_cost = _exact(output_tokens) * _exact(out)
         return _stored_float(_add(input_cost, output_cost) / 1_000_000)
 
     def _maybe_reset_day(self) -> None:
@@ -571,6 +614,20 @@ class PhaseBudget(BaseModel):
 
 
 DEFAULT_PRICING_PATH = Path("~/.config/pact/model_pricing.json").expanduser()
+
+
+def _load_pricing_overrides() -> None:
+    """Apply the normal file and global config precedence for standalone commands."""
+    from pact import config
+
+    if (Path(config.__file__).parents[2] / "config.yaml").exists():
+        config.load_global_config()
+    elif DEFAULT_PRICING_PATH.exists():
+        # Installed packages may lack config.yaml, so load_global_config returns early.
+        try:
+            set_model_pricing_table(load_pricing_file(DEFAULT_PRICING_PATH))
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            logger.warning("Failed to load pricing file %s: %s", DEFAULT_PRICING_PATH, exc)
 
 
 def _read_rate(value: str | int | float) -> float:

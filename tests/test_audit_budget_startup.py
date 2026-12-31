@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import pickle
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,10 +16,13 @@ from pact import cli
 from pact.auditor import AUDIT_SYSTEM
 from pact.backends import create_backend
 from pact.backends.anthropic import AnthropicBackend
+from pact.backends.codex_code import CodexCodeBackend
 from pact.budget import (
+    DEFAULT_MODEL_PRICING,
     BudgetExceeded,
     BudgetTracker,
     get_model_pricing_table,
+    save_pricing_file,
     set_model_pricing_table,
 )
 from pact.project import ProjectManager
@@ -31,9 +35,11 @@ from pact.schemas import (
 
 
 @pytest.fixture
-def provider_calls(monkeypatch):
+def provider_calls(monkeypatch, tmp_path):
     """Keep the real backend's token accounting and replace only the client and stream."""
     calls = []
+    monkeypatch.setattr("pact.budget.DEFAULT_PRICING_PATH", tmp_path / "model_pricing.json")
+    monkeypatch.setattr("pact.config.__file__", str(tmp_path / "src" / "pact" / "config.py"))
 
     def init(self, budget, model):
         self._budget = budget
@@ -44,6 +50,7 @@ def provider_calls(monkeypatch):
         calls.append(SimpleNamespace(
             budget=self._budget, per_project_cap=self._budget.per_project_cap, prompt=prompt,
         ))
+        await asyncio.sleep(0)  # Let concurrent requests start before accounting for this one.
         reply = SpecAuditResult(
             requirements=[
                 RequirementCoverage(requirement="Sort leaves", status="covered"),
@@ -60,6 +67,7 @@ def provider_calls(monkeypatch):
 
     monkeypatch.setattr(AnthropicBackend, "__init__", init)
     monkeypatch.setattr(AnthropicBackend, "_stream_with_stall_detection", stream)
+    monkeypatch.setattr(AnthropicBackend, "_stream_tool_call", stream)
     original = get_model_pricing_table()
     set_model_pricing_table({
         "claude-opus-4-6": (2.00, 6.00),
@@ -137,6 +145,29 @@ class TestAuditBudget:
         assert budget.is_exceeded()
         assert capsys.readouterr().out == ""
 
+    @pytest.mark.parametrize("global_config, expected_rates", [
+        (None, (10, 40)),
+        ("{}", (10, 40)),
+        ("model_pricing:\n  claude-opus-4-6: [20, 20]", (20, 20)),
+    ])
+    def test_fresh_audit_loads_saved_rates(
+        self, tmp_path, provider_calls, capsys, global_config, expected_rates,
+    ):
+        set_model_pricing_table(DEFAULT_MODEL_PRICING)
+        save_pricing_file(tmp_path / "model_pricing.json", {"claude-opus-4-6": (10, 40)})
+        if global_config is not None:
+            (tmp_path / "config.yaml").write_text(global_config)
+
+        with pytest.raises(BudgetExceeded):
+            _audit(tmp_path, 0.02, "--json")
+
+        assert len(provider_calls) == 1
+        budget = provider_calls[0].budget
+        assert budget.per_project_cap == 0.02
+        assert budget.project_spend == 0.03
+        assert (budget.input_cost_per_million, budget.output_cost_per_million) == expected_rates
+        assert capsys.readouterr().out == ""
+
     def test_no_implementations_does_not_call_provider(self, tmp_path, provider_calls, capsys):
         _audit(tmp_path, 3.00, implemented=False)
 
@@ -165,7 +196,111 @@ class TestBackendPricing:
         assert budget.output_cost_per_million == 9.00
         assert budget.project_spend == 0.0085
 
-    @pytest.mark.parametrize("inp, out", [(7.00, 11.00), (7.00, 0.00), (0.00, 11.00)])
+    def test_concurrent_backends_charge_their_own_rates(self, provider_calls):
+        budget = BudgetTracker(per_project_cap=0.013)
+
+        async def run():
+            return await asyncio.gather(
+                _assess(budget, "claude-opus-4-6"),
+                _assess(budget, "claude-sonnet-4-6"),
+                return_exceptions=True,
+            )
+
+        results = asyncio.run(run())
+        assert len(provider_calls) == 2
+        assert results.count(None) == 1
+        assert sum(isinstance(result, BudgetExceeded) for result in results) == 1
+        assert budget.project_tokens == (2_000, 1_000)
+        assert budget.project_spend == budget.daily_spend == 0.0135
+
+    @pytest.mark.parametrize("method", ["assess", "assess_with_cache"])
+    def test_model_switch_changes_automatic_rates(self, provider_calls, method):
+        budget = BudgetTracker()
+        backend = create_backend("anthropic", budget, "claude-opus-4-6")
+        backend.set_model("claude-sonnet-4-6")
+        try:
+            assess = getattr(backend, method)
+            asyncio.run(assess(SpecAuditResult, "Sort leaves", AUDIT_SYSTEM))
+        finally:
+            asyncio.run(backend.close())
+
+        assert len(provider_calls) == 1
+        assert budget.project_spend == 0.0085
+
+    def test_explicit_pricing_supersedes_automatic_rates(self, provider_calls):
+        budget = BudgetTracker(per_project_cap=0.013, max_usd=3.00)
+        asyncio.run(_assess(budget, "claude-opus-4-6"))
+        budget.set_model_pricing("claude-sonnet-4-6")
+        with pytest.raises(BudgetExceeded):
+            asyncio.run(_assess(budget, "claude-opus-4-6"))
+
+        assert len(provider_calls) == 2
+        assert budget.per_project_cap == 0.013
+        assert budget.project_spend == 0.0135
+
+    def test_restored_tracker_keeps_automatic_pricing(self, provider_calls):
+        budget = BudgetTracker()
+        asyncio.run(_assess(budget, "claude-opus-4-6"))
+        restored = pickle.loads(pickle.dumps(budget))
+        asyncio.run(_assess(restored, "claude-sonnet-4-6"))
+
+        assert len(provider_calls) == 2
+        assert restored.project_spend == 0.0135
+
+    def test_direct_zero_prices_override_an_existing_backend(self, provider_calls):
+        budget = BudgetTracker()
+        backend = create_backend("anthropic", budget, "claude-opus-4-6")
+        budget.input_cost_per_million = 0.00
+        budget.output_cost_per_million = 0.00
+        try:
+            asyncio.run(backend.assess(SpecAuditResult, "Sort leaves", AUDIT_SYSTEM))
+        finally:
+            asyncio.run(backend.close())
+
+        assert len(provider_calls) == 1
+        assert budget.project_tokens == (1_000, 500)
+        assert budget.project_spend == 0.00
+
+    @pytest.mark.parametrize("name", ["codex_code", "codex_code_team"])
+    def test_inherited_cli_model_requires_prices_before_use(self, name, provider_calls):
+        budget = BudgetTracker()
+        backend = create_backend(name, budget, "claude-opus-4-6")
+        assert isinstance(backend, CodexCodeBackend)
+        with patch(
+            "pact.backends.codex_code.require_agent_cli", side_effect=AssertionError,
+        ) as check:
+            with pytest.raises(ValueError, match="explicit"):
+                asyncio.run(backend.assess(SpecAuditResult, "Sort leaves", AUDIT_SYSTEM))
+            with pytest.raises(ValueError, match="explicit"):
+                asyncio.run(backend.implement("Sort leaves"))
+        check.assert_not_called()
+        assert budget.input_cost_per_million == 0.00
+        assert budget.output_cost_per_million == 0.00
+        assert budget.project_tokens == (0, 0)
+
+    def test_inherited_cli_model_accepts_explicit_rates(self):
+        budget = BudgetTracker(input_cost_per_million=7.00, output_cost_per_million=11.00)
+        backend = create_backend("codex_code", budget, "claude-opus-4-6")
+        assert isinstance(backend, CodexCodeBackend)
+        process = SimpleNamespace(
+            returncode=0, communicate=AsyncMock(return_value=(b"Sorted leaves", b"")),
+        )
+        with (
+            patch("pact.backends.codex_code.require_agent_cli"),
+            patch("pact.backends.codex_code.AgentRuntimeSpec.env", return_value={}),
+            patch("asyncio.create_subprocess_exec", return_value=process) as execute,
+        ):
+            asyncio.run(backend.implement("Sort leaves"))
+
+        execute.assert_awaited_once()
+        assert "--model" not in execute.await_args.args
+        inp, out = budget.project_tokens
+        assert inp > 0 and out > 0
+        assert budget.project_spend == (7 * inp + 11 * out) / 1_000_000
+
+    @pytest.mark.parametrize("inp, out", [
+        (7.00, 11.00), (7.00, 0.00), (0.00, 11.00), (0.00, 0.00),
+    ])
     def test_preserves_explicit_prices_and_cap(self, provider_calls, inp, out):
         budget = BudgetTracker(
             per_project_cap=1.25,

@@ -6,6 +6,8 @@ can be used as an LLM backend. Factory creates backends by name.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from functools import wraps
 from typing import Protocol, TypeVar
 
 from pydantic import BaseModel
@@ -35,6 +37,31 @@ class Backend(Protocol):
     async def close(self) -> None:
         """Release resources."""
         ...
+
+
+def _bind_pricing(backend: Backend, budget: BudgetTracker, model: str) -> None:
+    """Price the resolved model at the start of each billable call."""
+
+    def selected_model() -> str:
+        # Codex can drop an incompatible model and inherit a CLI default ("").
+        return getattr(backend, "_model", model)
+
+    if budget.ensure_model_pricing(selected_model()) is None:
+        return
+
+    def priced(call: Callable[..., Awaitable[object]]) -> Callable[..., Awaitable[object]]:
+        @wraps(call)
+        async def run(*args, **kwargs) -> object:
+            with budget.pricing_for_call(selected_model()):
+                return await call(*args, **kwargs)
+
+        return run
+
+    # Preserve each concrete backend's interface, including optional entry points.
+    for method in ("assess", "assess_with_cache", "implement"):
+        call = getattr(backend, method, None)
+        if callable(call):
+            setattr(backend, method, priced(call))
 
 
 def create_backend(
@@ -74,5 +101,5 @@ def create_backend(
         )
 
     if isinstance(budget, BudgetTracker):
-        budget.ensure_model_pricing(model)
+        _bind_pricing(backend, budget, model)
     return backend
