@@ -4,8 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from functools import cache, partial, update_wrapper
+import warnings
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
+from decimal import Decimal
+from fractions import Fraction
+from functools import cache, partial, update_wrapper, wraps
+from pathlib import Path
 from types import coroutine
+from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -332,6 +340,15 @@ def test_exception_formatter_cannot_replace_the_child_error():
 @pytest.mark.parametrize("error", [
     KeyError("blue"),
     FileNotFoundError(2, "missing swatch", "blue"),
+    BlockingIOError(11, "try again", 3),
+    OSError(None, "oops"),
+    OSError(2, None),
+    OSError(0, "", "blue", None, "green"),
+    SyntaxError("invalid color", ("paint.py", 3, 1, "blue")),
+    UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid color"),
+    UnicodeEncodeError("ascii", "é", 0, 1, "invalid color"),
+    UnicodeTranslateError("é", 0, 1, "invalid color"),
+    ExceptionGroup("empty bins", [ValueError("blue"), ValueError("green")]),
 ])
 def test_builtin_error_keeps_its_formatted_message(error):
     def take(bin):
@@ -344,6 +361,73 @@ def test_builtin_error_keeps_its_formatted_message(error):
     assert exc.value is error
     trace, = recorder.traces
     _assert_trace(trace, "bins", "take", {"bin": "blue"}, "", error)
+    assert trace.error == f"{type(error).__name__}: {error}"
+
+
+@pytest.mark.parametrize("error, field, value", [
+    (SyntaxError("unexpected color"), "lineno", 8),
+    (OSError(2, "missing"), "strerror", "missing swatch"),
+    (ImportError("missing"), "msg", "missing palette"),
+    (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"), "reason", "invalid color"),
+])
+def test_builtin_error_reports_details_set_after_construction(error, field, value):
+    def take(bin):
+        setattr(error, field, value)
+        raise error
+
+    recorder = _recorder()
+    with pytest.raises(type(error)) as exc:
+        recorder.wrap("bins", take)("blue")
+
+    assert exc.value is error
+    trace, = recorder.traces
+    _assert_trace(trace, "bins", "take", {"bin": "blue"}, "", error)
+
+
+def test_group_message_does_not_run_user_string_hooks():
+    calls = []
+
+    class Message(str):
+        def __str__(self):
+            calls.append(self)
+            return "changed"
+
+    error = ExceptionGroup(Message("empty bins"), [ValueError("blue")])
+
+    def take():
+        raise error
+
+    recorder = _recorder()
+    with pytest.raises(ExceptionGroup) as exc:
+        recorder.wrap("bins", take)()
+
+    assert exc.value is error
+    assert not calls
+    trace, = recorder.traces
+    assert trace.error == "ExceptionGroup: empty bins (1 sub-exception)"
+
+
+def test_error_formatting_does_not_call_user_repr_on_a_filename():
+    calls = []
+
+    class Filename:
+        def __repr__(self):
+            calls.append("repr")
+            return "changed"
+
+    error = FileNotFoundError(2, "missing swatch", Filename())
+
+    def take():
+        raise error
+
+    recorder = _recorder()
+    with pytest.raises(FileNotFoundError) as exc:
+        recorder.wrap("bins", take)()
+
+    assert exc.value is error
+    assert not calls
+    trace, = recorder.traces
+    assert "FileNotFoundError: [Errno 2] missing swatch" in trace.error
 
 
 def test_keyword_matching_omitted_positional_only_parameter_belongs_to_kwargs():
@@ -371,3 +455,312 @@ def test_async_partial_can_fix_a_keyword_matching_a_positional_only_name():
     trace, = recorder.traces
     inputs = {"color": "amber", "options": "{'color': 'green'}"}
     _assert_trace(trace, "glaze", "mix", inputs, "amber and green")
+
+
+@pytest.mark.parametrize("second_width", [2, 4], ids=["unchanged", "changed"])
+def test_async_partial_binds_keywords_when_called(second_width):
+    async def add(width, margin):
+        return width + margin
+
+    fixed = partial(add, width=2)
+    update_wrapper(fixed, add)
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", fixed)
+    first = wrapped(margin=3)
+    fixed.keywords["width"] = second_width
+    second = wrapped(margin=3)
+
+    async def run():
+        return [await first, await second]
+
+    assert asyncio.run(run()) == [5, second_width + 3]
+    before, after = recorder.traces
+    _assert_trace(before, "tiles", "add", {"width": "2", "margin": "3"}, "5")
+    inputs = {"width": str(second_width), "margin": "3"}
+    _assert_trace(after, "tiles", "add", inputs, str(second_width + 3))
+
+
+def test_async_call_binds_defaults_and_partial_overrides_before_await():
+    async def add(width, margin=3, *, scale=1):
+        return (width + margin) * scale
+
+    fixed = partial(add, width=2)
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", fixed)
+    first = wrapped(width=0)
+    del fixed.keywords["width"]
+    fixed.keywords["scale"] = 2
+    add.__defaults__ = (5,)
+    second = wrapped(-1)
+
+    assert asyncio.run(second) == 8
+    assert asyncio.run(first) == 3
+    before, after = recorder.traces
+    _assert_trace(before, "tiles", "add", {"width": "0"}, "3")
+    _assert_trace(after, "tiles", "add", {"width": "-1", "scale": "2"}, "8")
+
+
+def test_closing_unstarted_async_child_does_not_leave_an_unawaited_coroutine():
+    async def name(shade):
+        return "indigo"
+
+    recorder = _recorder()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        call = recorder.wrap("tint", name)(7)
+        call.close()
+        assert inspect.getcoroutinestate(call) == inspect.CORO_CLOSED
+        del call
+
+    assert not any("was never awaited" in str(w.message) for w in caught)
+    trace, = recorder.traces
+    _assert_trace(trace, "tint", "name", {"shade": "7"}, "")
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_frozen_child_error_is_reraised_unchanged(asynchronous):
+    @dataclass(frozen=True)
+    class EmptyBin(Exception):
+        message: str
+
+    error = EmptyBin("empty blue")
+
+    def take(bin):
+        raise error
+
+    async def take_async(bin):
+        raise error
+
+    recorder = _recorder()
+    child = take_async if asynchronous else take
+    wrapped = recorder.wrap("bins", child)
+    with pytest.raises(EmptyBin) as exc:
+        if asynchronous:
+            asyncio.run(wrapped("blue"))
+        else:
+            wrapped("blue")
+
+    assert exc.value is error
+    trace, = recorder.traces
+    _assert_trace(trace, "bins", child.__name__, {"bin": "blue"}, "", error)
+
+
+def test_decorator_keyword_keeps_fixed_and_positional_inputs():
+    def add(width, margin):
+        return width + margin
+
+    fixed = partial(add, 2)
+    update_wrapper(fixed, add)
+
+    @wraps(fixed)
+    def decorated(*args, double=False, **kwargs):
+        return fixed(*args, **kwargs) * (2 if double else 1)
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", decorated)
+    assert wrapped(3, double=True) == 10
+    trace, = recorder.traces
+    inputs = {"width": "2", "margin": "3", "double": "True"}
+    _assert_trace(trace, "tiles", "add", inputs, "10")
+
+
+@pytest.mark.parametrize("metadata", [None, 42])
+def test_non_callable_wrapper_metadata_keeps_the_function_signature(metadata):
+    @wraps(metadata)
+    def add(width, margin):
+        return width + margin
+
+    recorder = _recorder()
+    assert recorder.wrap("tiles", add)(2, 3) == 5
+    trace, = recorder.traces
+    _assert_trace(trace, "tiles", "add", {"width": "2", "margin": "3"}, "5")
+
+
+def test_forwarded_position_keeps_child_name_through_decorators():
+    def add(width, margin):
+        return width + margin
+
+    fixed = partial(add, 2)
+    update_wrapper(fixed, add)
+
+    @wraps(fixed)
+    def forwarded(amount, *, scale=1):
+        return fixed(amount) * scale
+
+    @wraps(forwarded)
+    def decorated(*args, **kwargs):
+        bonus = kwargs.pop("bonus", 0)
+        return forwarded(*args, **kwargs) + bonus
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", cache(decorated))
+    assert wrapped(3) == 5
+    assert wrapped(3, scale=2, bonus=-1) == 9
+    first, second = recorder.traces
+    inputs = {"width": "2", "margin": "3"}
+    _assert_trace(first, "tiles", "add", inputs, "5")
+    _assert_trace(second, "tiles", "add", {**inputs, "scale": "2", "bonus": "-1"}, "9")
+
+
+def test_decorator_arguments_are_separate_from_forwarded_child_options():
+    def add(width, margin, **options):
+        assert options == {"color": "blue"}
+        return width + margin
+
+    fixed = partial(add, 2)
+    update_wrapper(fixed, add)
+
+    @wraps(fixed)
+    def decorated(double, *args, **kwargs):
+        return fixed(*args, **kwargs) * (2 if double else 1)
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", decorated)
+    assert wrapped(True, 3, color="blue") == 10
+    assert wrapped(double=True, margin=3, color="blue") == 10
+    inputs = {"width": "2", "margin": "3", "double": "True", "options": "{'color': 'blue'}"}
+    first, second = recorder.traces
+    for trace in (first, second):
+        _assert_trace(trace, "tiles", "add", inputs, "10")
+
+
+def test_decorator_flag_does_not_fill_an_omitted_child_parameter():
+    def add(width, margin):
+        return width + margin
+
+    fixed = partial(add, 2)
+    update_wrapper(fixed, add)
+
+    @wraps(fixed)
+    def decorated(double, margin=3):
+        return fixed(margin) * (2 if double else 1)
+
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", decorated)
+    assert wrapped(True) == 10
+    assert wrapped(True, margin=4) == 12
+    first, second = recorder.traces
+    inputs = {"width": "2", "double": "True"}
+    _assert_trace(first, "tiles", "add", inputs, "10")
+    _assert_trace(second, "tiles", "add", {**inputs, "margin": "4"}, "12")
+
+
+def test_rejected_partial_calls_keep_named_inputs_and_the_original_error():
+    async def add(width, margin):
+        return width + margin
+
+    fixed = partial(add, 2)
+    recorder = _recorder()
+    wrapped = recorder.wrap("tiles", fixed)
+    with pytest.raises(TypeError, match="positional arguments") as extra:
+        wrapped(3, 4).close()
+    fixed.keywords[None] = "invalid"
+    with pytest.raises(TypeError, match="keywords must be strings") as invalid:
+        wrapped(3).close()
+
+    first, second = recorder.traces
+    inputs = {"width": "2", "margin": "3"}
+    _assert_trace(first, "tiles", "add", inputs, "", extra.value)
+    _assert_trace(second, "tiles", "add", inputs, "", invalid.value)
+
+
+@pytest.mark.parametrize("value", [
+    datetime(2025, 1, 2, 3, 4, 5, 6),
+    datetime(2025, 1, 2, tzinfo=timezone.utc),
+    date(2025, 1, 2),
+    time(3, 4, tzinfo=timezone(timedelta(hours=-5))),
+    timedelta(days=-1),
+    Path("tiles") / "blue",
+    set([-3, 5]),
+    range(2, 8, 2),
+    slice(None, 4, -1),
+    [slice([1]), slice([2])],
+    Ellipsis,
+    NotImplemented,
+    memoryview(b"blue"),
+    Decimal("0.50"),
+    Fraction(7, 3),
+    UUID(int=0),
+])
+def test_standard_values_are_recorded_as_text(value):
+    def echo(value):
+        return value
+
+    recorder = _recorder()
+    assert recorder.wrap("tiles", echo)(value) is value
+    trace, = recorder.traces
+    _assert_trace(trace, "tiles", "echo", {"value": str(value)}, str(value))
+
+
+@pytest.mark.parametrize("base, value", [
+    (str, "BLUE"),
+    (int, 0),
+    (float, -1.5),
+    (complex, 2j),
+    (bytes, b"blue"),
+])
+def test_scalar_subclasses_are_read_without_running_formatting_hooks(base, value):
+    calls = []
+
+    class Scalar(base):
+        def __str__(self):
+            calls.append("str")
+            return "changed"
+
+        __repr__ = __str__
+
+    def echo(item):
+        return item
+
+    item = Scalar(value)
+    recorder = _recorder()
+    assert recorder.wrap("tiles", echo)(item) is item
+    assert not calls
+    trace, = recorder.traces
+    _assert_trace(trace, "tiles", "echo", {"item": str(value)}, str(value))
+
+
+def test_recursive_containers_are_recorded_before_and_after_mutation():
+    def paint(colors):
+        colors.append("blue")
+        return colors
+
+    colors = []
+    colors.append({"self": colors})
+    before = str(colors)
+    recorder = _recorder()
+    assert recorder.wrap("tiles", paint)(colors) is colors
+    trace, = recorder.traces
+    _assert_trace(trace, "tiles", "paint", {"colors": before}, str(colors))
+
+
+def test_datetime_snapshot_does_not_invoke_custom_timezone_hooks():
+    calls = []
+
+    class Zone(tzinfo):
+        def utcoffset(self, dt):
+            calls.append(dt)
+            return timedelta(0)
+
+        def __repr__(self):
+            calls.append(self)
+            return "zone"
+
+    class ZoneName(str):
+        def __repr__(self):
+            calls.append(self)
+            return "zone"
+
+    def echo(value):
+        return value
+
+    recorder = _recorder()
+    stamp = datetime(2025, 1, 2, tzinfo=Zone())
+    wrapped = recorder.wrap("tiles", echo)
+    assert wrapped(stamp) is stamp
+    assert "2025-01-02 00:00:00" in recorder.traces[0].inputs["value"]
+    nested = [stamp.replace(tzinfo=timezone(timedelta(0), ZoneName("blue")))]
+    assert wrapped(nested) is nested
+    keyed = [stamp.replace(tzinfo=ZoneInfo.no_cache(ZoneName("UTC")))]
+    assert wrapped(keyed) is keyed
+    assert not calls
