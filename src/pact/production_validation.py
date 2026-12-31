@@ -144,26 +144,30 @@ def _latest_review_report(project: ProjectManager) -> list[str]:
     return [str(candidates[-1])] if candidates else []
 
 
-def _has_test_code(path: Path) -> bool:
-    raw = path.read_bytes()
-    if path.suffix == ".py":
+def _decode_test_code(raw: bytes, language: str) -> str:
+    encoding = "utf-8"
+    # ProjectManager also uses .py for JavaScript and Rust. Unknown project
+    # languages can still produce Python tests via the default test author.
+    if language not in ("javascript", "typescript", "rust"):
         # detect_encoding expects UTF-8 lines even when a comment beside the
         # encoding cookie uses the declared codec. Only repair the preview.
         with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8", errors="replace") as header:
             encoding, _ = tokenize.detect_encoding(lambda: header.readline().encode("utf-8"))
-        code = raw.decode(encoding)
-    else:
-        try:
-            code = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            # Pact also saves TypeScript with Path.write_text's default encoding.
-            with io.TextIOWrapper(io.BytesIO(raw), encoding=io.text_encoding(None)) as source:
-                code = source.read()
-    # ECMAScript treats U+FEFF as whitespace anywhere, including after a newline.
-    return re.search(r"[^\s\ufeff]", code) is not None
+    try:
+        return raw.decode(encoding)
+    except UnicodeDecodeError:
+        if language in ("", "python") or encoding != "utf-8":
+            raise
+        # Pact saves generated tests with Path.write_text's default encoding.
+        with io.TextIOWrapper(
+            io.BytesIO(raw), encoding=io.text_encoding(None), newline="",
+        ) as source:
+            return source.read()
 
 
-def _component_evidence(project: ProjectManager, source: str, component_id: str) -> Path | None:
+def _component_evidence(
+    project: ProjectManager, source: str, component_id: str, language: str,
+) -> Path | None:
     if source == "contracts":
         path = project.audit_root / "contracts" / component_id / "interface.json"
     elif source == "contract_tests":
@@ -178,8 +182,29 @@ def _component_evidence(project: ProjectManager, source: str, component_id: str)
             contract = project.load_contract(component_id)
             if contract is None or contract.component_id != component_id:
                 return None
-        elif not _has_test_code(path):
-            return None
+        else:
+            raw = path.read_bytes()
+            try:
+                code = _decode_test_code(raw, language)
+            except (LookupError, SyntaxError, UnicodeError):
+                # Adoption can set only the suite language. Trust that hint
+                # only when the suite still describes this file.
+                suite = (
+                    project.load_test_suite(component_id)
+                    if source == "contract_tests"
+                    else project.load_goodhart_suite(component_id)
+                )
+                if suite is None or suite.component_id != component_id:
+                    return None
+                suite_language = suite.test_language.strip().lower()
+                if suite_language == language:
+                    return None
+                code = _decode_test_code(raw, suite_language)
+                if code != suite.generated_code:
+                    return None
+            # ECMAScript treats U+FEFF as whitespace even after a newline.
+            if re.search(r"[^\s\ufeff]", code) is None:
+                return None
     except (LookupError, OSError, RuntimeError, SyntaxError, ValueError):
         return None
     return path
@@ -255,11 +280,16 @@ def _derived_evidence(
         for source in component_sources:
             errors[source] = f"Cannot verify '{source}' without a readable decomposition tree."
     if tree:
+        language = project.language
+        test_language = language.strip().lower() if isinstance(language, str) else "python"
+        # Contract validation uses the index keys, while certification uses the node IDs.
+        node_ids = (node.component_id for node in tree.nodes.values())
+        component_ids = dict.fromkeys([*tree.nodes, *node_ids])
         for source in component_sources:
             missing = []
             paths = []
-            for component_id in tree.nodes:
-                path = _component_evidence(project, source, component_id)
+            for component_id in component_ids:
+                path = _component_evidence(project, source, component_id, test_language)
                 if path is None:
                     missing.append(_component_label(component_id))
                 else:

@@ -14,7 +14,7 @@ import yaml
 
 from pact.certification import compute_self_hash, verify_certification
 from pact.cli import cmd_production
-from pact.contracts import validate_test_suite
+from pact.contracts import validate_all_contracts, validate_test_suite
 from pact.production import (
     initialize_production_pack,
     save_production_report,
@@ -29,12 +29,16 @@ from pact.schemas import (
     DecompositionTree,
 )
 from pact.schemas_production import ProductionValidationReport
-from tests.test_contracts import _make_test_suite
+from tests.test_contracts import _make_contract, _make_test_suite
 from tests.test_production import _make_ready_pack, _write_yaml
 from tests.test_project import tmp_project as tmp_project
 
 
 PLAN_SOURCES = ("contracts", "contract_tests", "goodhart_tests")
+VITEST_SUM = (
+    "import { test, expect } from 'vitest'\n"
+    "test('sum', () => expect(1 + 1).toBe(2))"
+)
 
 
 @pytest.fixture
@@ -137,6 +141,34 @@ def test_paper_contract_identifying_ink_blocks_planned_components(plan: ProjectM
     _assert_blocked(_validate(plan, *PLAN_SOURCES), "planned_components", "paper")
 
 
+@pytest.mark.parametrize(("source", "item_id"), [
+    ("contracts", "planned_components"),
+    ("contract_tests", "contract_tests"),
+    ("goodhart_tests", "goodhart_tests"),
+])
+def test_sheet_evidence_does_not_cover_paper_indexed_as_sheet(
+    tmp_project: ProjectManager, source: str, item_id: str,
+) -> None:
+    node = DecompositionNode(component_id="paper", name="Paper", description="Drawing paper")
+    tree = DecompositionTree(root_id="sheet", nodes={"sheet": node})
+    tmp_project.save_tree(tree)
+    tmp_project.save_contract(_make_contract("sheet"))
+    tmp_project.save_test_suite(_make_test_suite("sheet"))
+    tmp_project.save_goodhart_suite(_make_test_suite("sheet"))
+    assert validate_all_contracts(
+        tree, tmp_project.load_all_contracts(), tmp_project.load_all_test_suites(),
+    ).passed
+
+    _assert_blocked(_validate(tmp_project, source), item_id, "paper")
+
+    tmp_project.save_contract(_make_contract("paper"))
+    tmp_project.save_test_suite(_make_test_suite("paper"))
+    tmp_project.save_goodhart_suite(_make_test_suite("paper"))
+    report = _validate(tmp_project, source)
+    assert report.passed is True, report.findings
+    assert len(report.derived_evidence[source]) == 2
+
+
 def test_unreadable_contract_blocks_planned_components(plan: ProjectManager) -> None:
     (plan.contract_dir("board") / "interface.json").write_text("{")
 
@@ -226,6 +258,25 @@ def test_latin1_python_test_passes(plan: ProjectManager, header: bytes) -> None:
     assert report.passed is True, report.findings
 
 
+@pytest.mark.parametrize("language", ["Python", "", None, "py", "custom"])
+def test_python_fallback_honors_encoding_declarations(
+    plan: ProjectManager, language: str | None,
+) -> None:
+    config = yaml.safe_load(plan.config_path.read_text())
+    config["language"] = language
+    _write_yaml(plan.config_path, config)
+    path = plan.goodhart_test_code_path("ink")
+    code = b"# coding: latin-1\ndef test_word():\n    assert len('caf\xe9') == 4\n"
+    compile(code, str(path), "exec")
+    path.write_bytes(code)
+
+    report = _validate(plan, *PLAN_SOURCES)
+    assert report.passed is True, report.findings
+
+    path.write_bytes(b"# coding: unknown\n")
+    _assert_blocked(_validate(plan, *PLAN_SOURCES), "goodhart_tests", "ink")
+
+
 @pytest.mark.parametrize("code", [
     b"\xef\xbb\xbf \n",
     b"\xef\xbb\xbf# coding: latin-1\n",
@@ -243,6 +294,67 @@ def latin1_plan(plan: ProjectManager, monkeypatch: pytest.MonkeyPatch) -> Projec
     # Simulate a Latin-1 default for pathlib without changing the process locale.
     monkeypatch.setattr(io, "text_encoding", lambda encoding, stacklevel=2: encoding or "latin-1")
     return plan
+
+
+@pytest.mark.parametrize("configure_language", [True, False])
+@pytest.mark.parametrize(("language", "code"), [
+    ("javascript", VITEST_SUM + " // cafe\n"),
+    ("javascript", VITEST_SUM + " // café\n"),
+    ("javascript", VITEST_SUM + " // café\r\n"),
+    ("javascript", "#!/usr/bin/node # coding: unknown\n" + VITEST_SUM + "\n"),
+    ("JavaScript", VITEST_SUM + " // café\n"),
+    ("js", VITEST_SUM + " // café\n"),
+    ("typescript", VITEST_SUM + " // café\n"),
+    ("TypeScript", VITEST_SUM + " // café\n"),
+    ("rust", "#[test]\nfn sum() { assert_eq!(1 + 1, 2); } // café\n"),
+])
+def test_non_python_suites_saved_under_latin1_pass(
+    latin1_plan: ProjectManager, language: str, code: str, configure_language: bool,
+) -> None:
+    if configure_language:
+        config = yaml.safe_load(latin1_plan.config_path.read_text())
+        config["language"] = language
+        _write_yaml(latin1_plan.config_path, config)
+    else:
+        # Adoption can set the suite language while leaving pact.yaml at its default.
+        assert latin1_plan.language == "python"
+    ink = DecompositionNode(component_id="ink", name="Ink", description="Drawing ink")
+    latin1_plan.save_tree(DecompositionTree(root_id="ink", nodes={"ink": ink}))
+    suite = _make_test_suite("ink", code)
+    suite.test_language = language
+    assert validate_test_suite(suite) == []
+    visible_metadata = latin1_plan.save_test_suite(suite)
+    hidden_metadata = latin1_plan.save_goodhart_suite(suite)
+    assert latin1_plan.load_test_suite("ink") == suite
+    assert latin1_plan.load_goodhart_suite("ink") == suite
+    assert latin1_plan.test_code_path("ink").read_bytes() == code.encode("latin-1")
+    assert latin1_plan.goodhart_test_code_path("ink").read_bytes() == code.encode("latin-1")
+
+    report = _validate(latin1_plan, *PLAN_SOURCES)
+    assert report.passed is True, report.findings
+
+    if configure_language:
+        # The visible file remains sufficient without suite metadata.
+        visible_metadata.unlink()
+        hidden_metadata.unlink()
+    latin1_plan.goodhart_test_code_path("ink").write_text(" \xa0\n")
+    _assert_blocked(_validate(latin1_plan, *PLAN_SOURCES), "goodhart_tests", "ink")
+
+
+def test_latin1_locale_does_not_override_python_encoding(latin1_plan: ProjectManager) -> None:
+    path = latin1_plan.test_code_path("ink")
+    path.write_bytes(b"# coding: utf-8\ndef test_word():\n    assert len('caf\xe9') == 4\n")
+
+    _assert_blocked(_validate(latin1_plan, *PLAN_SOURCES), "contract_tests", "ink")
+
+
+def test_stale_suite_cannot_override_python_encoding(latin1_plan: ProjectManager) -> None:
+    suite = _make_test_suite("ink", VITEST_SUM + " // café\n")
+    suite.test_language = "javascript"
+    latin1_plan.save_goodhart_suite(suite)
+    latin1_plan.goodhart_test_code_path("ink").write_bytes(b"# coding: unknown\n")
+
+    _assert_blocked(_validate(latin1_plan, *PLAN_SOURCES), "goodhart_tests", "ink")
 
 
 @pytest.mark.parametrize("source", ["goodhart_tests", "contract_tests"])
