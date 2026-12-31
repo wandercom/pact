@@ -167,6 +167,65 @@ def _check_archives(project: ProjectManager, first: str, second: str, second_fil
 
 @pytest.mark.usefixtures("same_second")
 class TestArchivePublication:
+    @pytest.mark.parametrize("hard_link", [False, True])
+    def test_archive_both_names_once(self, tmp_project: ProjectManager, hard_link):
+        src = tmp_project.impl_src_dir("unit")
+        data = b"x = 1\n"
+        _write(src, "a.py", data)
+        if hard_link:
+            os.link(src / "a.py", src / "b.py")
+        else:
+            _write(src, "b.py", data)
+
+        key = tmp_project.archive_current_impl("unit", "rebuild")
+        assert key is not None
+        assert _files(tmp_project.attempt_src_dir("unit", key)) == {
+            "a.py": data, "b.py": data,
+        }
+        remaining = list(src.iterdir())
+        retry = tmp_project.archive_current_impl("unit", "rebuild")
+        assert remaining == []
+        assert retry is None
+        assert [a["attempt_id"] for a in tmp_project.list_attempts("unit")] == [key]
+
+    def test_nested_hard_links_leave_other_component_intact(self, tmp_project: ProjectManager):
+        src = tmp_project.impl_src_dir("unit")
+        other = _write(tmp_project.impl_src_dir("other"), "outside.py", b"")
+        (src / "lib").mkdir()
+        names = ["a.py", "lib/b.py", "lib/C.py"]
+        for name in names:
+            os.link(other, src / name)
+
+        key = _archive(tmp_project, "rebuild")
+        assert _files(tmp_project.attempt_src_dir("unit", key)) == dict.fromkeys(names, b"")
+        assert other.read_bytes() == b""
+
+    def test_edit_remaining_hard_link(self, tmp_project: ProjectManager, monkeypatch):
+        src = tmp_project.impl_src_dir("unit")
+        first = _write(src, "a.py", b"old")
+        os.link(first, src / "b.py")
+        unlink = Path.unlink
+        edited = []
+
+        def edit_after_unlink(path, *args, **kwargs):
+            result = unlink(path, *args, **kwargs)
+            if not edited and path.parent == src.parent and path.name.startswith(".pact-"):
+                remaining = next(src.iterdir())
+                info = remaining.stat()
+                remaining.write_bytes(b"new")
+                os.utime(remaining, ns=(info.st_atime_ns, info.st_mtime_ns))
+                edited.append(remaining.name)
+            return result
+
+        monkeypatch.setattr(Path, "unlink", edit_after_unlink)
+        key = tmp_project.archive_current_impl("unit", "rebuild")
+        assert key is not None
+        assert _files(tmp_project.attempt_src_dir("unit", key)) == {
+            "a.py": b"old", "b.py": b"old",
+        }
+        assert len(edited) == 1
+        assert _files(src) == {edited[0]: b"new"}
+
     @pytest.mark.parametrize("trigger", ["publication", "cleanup"])
     def test_live_edit(self, tmp_project: ProjectManager, monkeypatch, trigger):
         current = tmp_project.impl_src_dir("unit")

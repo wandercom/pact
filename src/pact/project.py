@@ -217,13 +217,22 @@ def _clear_archived_files(
     root: Path, archived: Path, files: ImplementationFiles, directories: list[Path],
 ) -> None:
     """Retire only published files, leaving concurrent additions and edits live."""
+    retired_links: set[FileFingerprint] = set()
     for name, expected in files.items():
         path = root / name
         # Move the candidate aside before deleting so a replacement at the
         # live name cannot be unlinked between the identity check and removal.
         held = root.parent / f".pact-{uuid4().hex}"
         try:
-            if path.resolve() != path or _fingerprint(path.lstat()) != expected:
+            if path.resolve() != path:
+                continue
+            info = path.lstat()
+            current = _fingerprint(info)
+            # Unlinking a sibling changes ctime on every remaining hard link.
+            # Only accept that difference after retiring a matching name.
+            if current != expected and (
+                expected not in retired_links or current[:-1] != expected[:-1]
+            ):
                 continue
             path.rename(held)
         except FileNotFoundError:
@@ -242,6 +251,8 @@ def _clear_archived_files(
             if not unchanged:
                 os.link(held, path, follow_symlinks=False)
             held.unlink()
+        if unchanged and info.st_nlink > 1:
+            retired_links.add(expected)
 
     # Only prune empty folders seen before publication, children first.
     for directory in reversed(directories):
