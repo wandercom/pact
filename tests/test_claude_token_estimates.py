@@ -39,6 +39,21 @@ def _assessment_prompt(execute):
     return cmd[cmd.index("-p") + 1]
 
 
+@contextmanager
+def _assessment_attempts(budget, *attempts):
+    processes = []
+    for returncode, stdout, stderr in attempts:
+        proc = MagicMock(returncode=returncode)
+        proc.communicate = AsyncMock(return_value=(stdout, stderr))
+        processes.append(proc)
+    with (
+        patch("pact.backends.claude_code.AgentRuntimeSpec.env", return_value={}),
+        patch("asyncio.create_subprocess_exec", side_effect=processes) as execute,
+        patch.object(budget, "record_tokens", wraps=budget.record_tokens) as charge,
+    ):
+        yield execute, charge
+
+
 def test_assess_charges_complete_submitted_prompt():
     budget = BudgetTracker()
     backend = ClaudeCodeBackend(budget=budget)
@@ -126,6 +141,110 @@ def test_assess_stops_before_retry_when_first_response_exceeds_project_cap():
         estimate_tokens(_assessment_prompt(execute)), estimate_tokens(raw),
     )
     assert budget.is_exceeded()
+
+
+def test_assess_charges_failed_cli_response_and_retry_against_project_cap():
+    budget = BudgetTracker(per_project_cap=5.00, input_cost_per_million=1_000)
+    backend = ClaudeCodeBackend(budget=budget)
+    task = "a" * 9_000
+    failed = b'{"result":"The operation timed out.","input_tokens":2,"output_tokens":1}'
+    retry = b'{"result":{"task_summary":"ok"},"input_tokens":2,"output_tokens":1}'
+
+    with _assessment_attempts(
+        budget, (1, failed, b"timed out"), (0, retry, b""),
+    ) as (execute, charge):
+        with pytest.raises(BudgetExceeded):
+            asyncio.run(backend.assess(ResearchReport, task, "Summarize the task"))
+
+    assert execute.await_count == 2
+    submitted = _assessment_prompt(execute)
+    assert task in submitted
+    assert charge.call_args_list == [
+        call(estimate_tokens(submitted), estimate_tokens(raw.decode())) for raw in (failed, retry)
+    ]
+    assert budget.is_exceeded()
+
+
+@pytest.mark.parametrize("stdout", [b"", b"not JSON", b"\xff", b"null", b"[]"])
+def test_assess_retries_cli_timeout_without_a_response(stdout):
+    budget = BudgetTracker(per_project_cap=5.00, input_cost_per_million=1_000)
+    backend = ClaudeCodeBackend(budget=budget)
+    retry = b'{"result":{"task_summary":"ok"},"input_tokens":2,"output_tokens":1}'
+
+    with _assessment_attempts(
+        budget, (1, stdout, b"timed out"), (0, retry, b""),
+    ) as (execute, charge):
+        result = asyncio.run(backend.assess(ResearchReport, "a" * 9_000, "Summarize the task"))
+
+    assert execute.await_count == 2
+    assert result == (ResearchReport(task_summary="ok"), 2, 1)
+    charge.assert_called_once_with(
+        estimate_tokens(_assessment_prompt(execute)), estimate_tokens(retry.decode()),
+    )
+
+
+def test_assess_failed_cli_usage_can_stop_retry_at_daily_limit():
+    budget = BudgetTracker(daily_cap=1.00, output_cost_per_million=1_000)
+    backend = ClaudeCodeBackend(budget=budget)
+    failed = b'{"result":"Timed out","input_tokens":2,"output_tokens":1001}'
+
+    with _assessment_attempts(budget, (1, failed, b"timed out")) as (execute, charge):
+        with pytest.raises(BudgetExceeded):
+            asyncio.run(backend.assess(ResearchReport, "Sort tiles", "Summarize the task"))
+
+    execute.assert_awaited_once()
+    charge.assert_called_once_with(estimate_tokens(_assessment_prompt(execute)), 1_001)
+    assert budget.daily_spend > budget.daily_cap
+
+
+def test_assess_failed_cli_preserves_exit_error_despite_valid_result():
+    budget = BudgetTracker()
+    backend = ClaudeCodeBackend(budget=budget)
+    failed = b'{"result":{"task_summary":"The operation timed out."}}'
+
+    with _assessment_attempts(budget, (2, failed, b"bad exit")) as (execute, charge):
+        with pytest.raises(RuntimeError, match=r"claude CLI failed \(exit 2\): bad exit"):
+            asyncio.run(backend.assess(ResearchReport, "Sort tiles", "Summarize the task"))
+
+    execute.assert_awaited_once()
+    charge.assert_called_once_with(
+        estimate_tokens(_assessment_prompt(execute)), estimate_tokens(failed.decode()),
+    )
+
+
+@pytest.mark.parametrize("returncode, input_tokens, output_tokens", [
+    (1, None, 200),
+    (0, 5_000, ""),
+    (1, "unknown", 200),
+    (0, 5_000, []),
+    (1, {}, 200),
+    (1, float("nan"), 200),
+])
+def test_assess_unusable_usage_does_not_mask_timeout(returncode, input_tokens, output_tokens):
+    budget = BudgetTracker()
+    backend = ClaudeCodeBackend(budget=budget)
+    failed = json.dumps({
+        "result": "The operation timed out.",
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+    })
+    retry = b'{"result":{"task_summary":"ok"},"input_tokens":2,"output_tokens":1}'
+
+    with _assessment_attempts(
+        budget, (returncode, failed.encode(), b"timed out"), (0, retry, b""),
+    ) as (execute, charge):
+        result = asyncio.run(backend.assess(ResearchReport, "Sort tiles", "Summarize the task"))
+
+    assert execute.await_count == 2
+    assert result == (ResearchReport(task_summary="ok"), 2, 1)
+    prompt_tokens = estimate_tokens(_assessment_prompt(execute))
+    assert charge.call_args_list == [
+        call(
+            5_000 if input_tokens == 5_000 else prompt_tokens,
+            200 if output_tokens == 200 else estimate_tokens(failed),
+        ),
+        call(prompt_tokens, estimate_tokens(retry.decode())),
+    ]
 
 
 def test_implement_charges_prompt_with_worker_instructions():
