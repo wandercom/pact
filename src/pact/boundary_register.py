@@ -34,6 +34,7 @@ import re
 import reprlib
 from collections.abc import Iterator
 from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -73,6 +74,7 @@ _ANGLE_PLACEHOLDER_RE = re.compile(r"<[^<>\s]+>")
 
 _TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
 _SEPARATORS_RE = re.compile(r"[-_.\s]")
+_FILE_LINE_NUMBERING = "universal-newlines"
 MAX_RECORD_BYTES = 16 * 1024 * 1024
 
 
@@ -162,6 +164,30 @@ def contains_token(haystack: str, value: str) -> bool:
         if before and after:
             return True
         start = index + 1
+
+
+def _file_lines(text: str) -> tuple[list[str], bool]:
+    """Split LF, CRLF and CR, reporting whether LF-only numbering could differ."""
+    text = text.replace("\r\n", "\n")
+    return text.replace("\r", "\n").split("\n"), "\r" in text
+
+
+def _legacy_match_elsewhere(text: str, line_no: int, value: str) -> bool:
+    """Could the LF-only line cite a match on a different physical line?"""
+    legacy_no = 1
+    # Keep terminators so only LF and CRLF advance the legacy count.
+    for number, line in enumerate(StringIO(text, newline=""), start=1):
+        if (
+            legacy_no == line_no
+            and number != line_no
+            and contains_token(line.rstrip("\r\n"), value)
+        ):
+            return True
+        if line.endswith("\n"):
+            legacy_no += 1
+            if legacy_no > line_no:
+                break
+    return False
 
 
 def is_placeholder(value: str) -> bool:
@@ -389,15 +415,23 @@ def _verify_record(
     if kind == "file":
         if line_no is None:
             return errors
-        lines = text.split("\n")
+        lines, has_lone_cr = _file_lines(text)
         if line_no > len(lines):
             errors.append(
                 f"{where}: line {_field_text(line_no)} is beyond the end of '{path}' ({len(lines)} lines)"
             )
             return errors
-        cited = lines[line_no - 1].rstrip("\r")
-        if not contains_token(cited, value):
+        if not contains_token(lines[line_no - 1], value):
             errors.append(f"{where}: '{path}' line {line_no} does not contain {value!r} as a token")
+        elif (
+            has_lone_cr
+            and rec.get("line_numbering") != _FILE_LINE_NUMBERING
+            and _legacy_match_elsewhere(text, line_no, value)
+        ):
+            errors.append(
+                f"{where}: '{path}' line {line_no} is ambiguous for {value!r} under LF-only "
+                "and universal line numbering. Get a fresh citation with `pact boundary cite`"
+            )
     else:
         if not contains_token(text, value):
             errors.append(f"{where}: observation '{path}' does not contain {value!r} as a token")
@@ -628,6 +662,9 @@ def cite_record(
     contains it as a token; for observations, anywhere in the file. The
     returned record round-trips through ``verify_entries``. Raises
     ``CiteError`` instead of producing a record that would not verify.
+
+    File citations count LF, CRLF and CR as one line ending each. They include
+    ``line_numbering`` only for files containing a lone CR.
     """
     if kind not in RECORD_KINDS:
         raise CiteError(f"kind must be one of {sorted(RECORD_KINDS)} (got {kind!r})")
@@ -645,10 +682,10 @@ def cite_record(
     text = data.decode("utf-8", errors="replace")
 
     if kind == "file":
-        lines = text.split("\n")
+        lines, has_lone_cr = _file_lines(text)
         if line is None:
             for number, content in enumerate(lines, start=1):
-                if contains_token(content.rstrip("\r"), value):
+                if contains_token(content, value):
                     line = number
                     break
             else:
@@ -656,9 +693,12 @@ def cite_record(
         else:
             if line < 1 or line > len(lines):
                 raise CiteError(f"line {line} is outside '{path}' ({len(lines)} lines)")
-            if not contains_token(lines[line - 1].rstrip("\r"), value):
+            if not contains_token(lines[line - 1], value):
                 raise CiteError(f"'{path}' line {line} does not contain {value!r} as a token")
-        return {"kind": "file", "path": path, "line": line, "sha256": digest}
+        record = {"kind": "file", "path": path, "line": line, "sha256": digest}
+        if has_lone_cr:
+            record["line_numbering"] = _FILE_LINE_NUMBERING
+        return record
 
     if not contains_token(text, value):
         raise CiteError(f"observation '{path}' does not contain {value!r} as a token")
