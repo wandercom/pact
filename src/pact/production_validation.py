@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import os
 import re
+import tokenize
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -140,6 +141,14 @@ def _latest_review_report(project: ProjectManager) -> list[str]:
     return [str(candidates[-1])] if candidates else []
 
 
+def _read_test_code(path: Path) -> str:
+    """Honor Python encoding declarations and consume UTF-8 BOMs in both test formats."""
+    if path.suffix == ".py":
+        with tokenize.open(path) as source:
+            return source.read()
+    return path.read_text(encoding="utf-8-sig")
+
+
 def _component_evidence(project: ProjectManager, source: str, component_id: str) -> Path | None:
     if source == "contracts":
         path = project.audit_root / "contracts" / component_id / "interface.json"
@@ -155,9 +164,9 @@ def _component_evidence(project: ProjectManager, source: str, component_id: str)
             contract = project.load_contract(component_id)
             if contract is None or contract.component_id != component_id:
                 return None
-        elif not path.read_text(encoding="utf-8").strip():
+        elif not _read_test_code(path).strip():
             return None
-    except (OSError, RuntimeError, ValueError):
+    except (LookupError, OSError, RuntimeError, SyntaxError, ValueError):
         return None
     return path
 
