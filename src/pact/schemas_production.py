@@ -92,23 +92,71 @@ class ArchitectureLaws(BaseModel):
     laws: list[ArchitectureLaw] = Field(default_factory=list)
 
 
-# The shared placeholder check would join the operators in "latency < 200 ms
-# and success > 99%". Mask just the comparison operator so a <placeholder>
-# elsewhere in the same rule still fails validation.
-_NUMERIC_BOUND = r"=?\s*[+-]?\.?\d"
-_LESS_THAN_RE = re.compile(
-    rf"<(?={_NUMERIC_BOUND}[^<>]*[<>]{_NUMERIC_BOUND})"
-    r"|<=?(?=\s[^<>]*\s(?:and|or)\s+[\w.]+\s+[<>]=?\s+\w)",
+_CLAUSE_BREAK = re.compile(
+    r"\s(?:and|or|with|when|where|while|if|but|for|then|unless)(?=\s|$)"
+    r"|[,;，&|(](?:\s*[^\W\d]|$)|\.\s|\s[^\w\s]\s",
     re.IGNORECASE,
 )
+_RIGHT_OPERAND = re.compile(r"=?\s*[+±-]?\.?[\w($]")
+_FINAL_OPERAND = re.compile(r"\s*[^\s<>]+\s*\Z")
+_NUMERIC_BOUND = re.compile(r"=?\s*[+-]?\.?\d")
+_MEASUREMENT = re.compile(r"=?\s*[+-]?[\d.]+(?:[%/]|[^\W\d])")
+
+
+def _is_comparison(match: re.Match[str]) -> bool:
+    # In "a < b and c > d" the angles belong to separate clauses. Inspect
+    # the last '<' so a preceding comparison cannot hide a real <slot>.
+    text = match.string
+    opening = text.rfind("<", match.start(), match.end())
+    if opening < 0 or not _RIGHT_OPERAND.match(text, match.end()):
+        return False
+
+    body = text[opening + 1:match.end() - 1]
+    terms = body.strip()
+    joined = _CLAUSE_BREAK.search(terms)
+    next_line = re.search(r"\n[ \t]*[^\W\d]", terms)
+
+    # A bracketed phrase within prose needs an explicit join and a final
+    # operand. A line break alone may just wrap a multiword placeholder.
+    attached = opening > 0 and not text[opening - 1].isspace()
+    spaced = body[:1].isspace() and body[-1:].isspace()
+    inclusive = body.startswith("=") or text[match.end()] == "="
+    gap = text[match.end()].isspace()
+    if not (attached or spaced or inclusive) and (body == terms or gap):
+        if not opening or not _FINAL_OPERAND.match(text, match.end()):
+            return False
+        if body == terms and gap and not _NUMERIC_BOUND.match(terms):
+            return bool(joined)
+        return bool(joined or next_line)
+    if joined or next_line:
+        return True
+
+    # Chained bounds (0 < x > -1) and adjacent measurements
+    # (latency<1ms p99>2ms) need no conjunction.
+    if body != terms and terms.isidentifier() and _NUMERIC_BOUND.match(text, match.end()):
+        while opening and text[opening - 1].isspace():
+            opening -= 1
+        return opening > 0 and text[opening - 1].isdigit()
+    return bool(
+        _NUMERIC_BOUND.match(terms)
+        and _MEASUREMENT.match(text, match.end())
+        and re.search(r"\s", terms)
+    )
 
 
 def _validate_required_text(value: str) -> str:
     # Import here because production_validation imports these schemas.
-    from pact.production_validation import _is_placeholder
+    from pact.production_validation import PLACEHOLDER_RE
 
-    if _is_placeholder(_LESS_THAN_RE.sub(" ", value)):
-        raise ValueError("Text must not be blank or contain a placeholder.")
+    # Avoid scanning the same unclosed tail for every '<' in a long rule.
+    end = len(value)
+    if "<" in value:
+        end = value.rfind(">") + 1
+        if not end:
+            return value
+    for match in PLACEHOLDER_RE.finditer(value, 0, end):
+        if not _is_comparison(match):
+            raise ValueError("Text must not be blank or contain a placeholder.")
     return value
 
 
