@@ -157,6 +157,29 @@ def test_reader_dependencies(tmp_path, case, threshold):
     _check_readers(report, case, threshold)
 
 
+@pytest.mark.parametrize("case", [
+    Readers(
+        "import sys\n"
+        "match sys.platform:\n"
+        "    case 'win32':\n"
+        "        core = 'windows'\n"
+        "    case _:\n"
+        "        core = 'unix'\n",
+        ("__init__.py",),
+        "from sample import core\ncore.upper()\n",
+    ),
+    Readers(
+        TYPE_IMPORT + "match 1:\n    case _ if TYPE_CHECKING:\n        core = 'typing'\n",
+        reader="from sample import core\ncore.item()\n",
+    ),
+], ids=["platform", "typing_only"])
+@pytest.mark.parametrize("threshold", [8, 5])
+def test_match_reader_dependencies(tmp_path, case, threshold):
+    root = _project(tmp_path, case)
+    report = assess_codebase(root, thresholds={"hub_fan_in_warning": threshold})
+    _check_readers(report, case, threshold)
+
+
 def test_small_initializer_supplies_value_without_execution(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     root = _project(tmp_path, Readers("core = 'runtime'\nopen('marker', 'w').close()\n"))

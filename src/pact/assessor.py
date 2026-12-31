@@ -293,7 +293,7 @@ class _ModuleAnalysis:
                             alias.name, f"{base}.{alias.name}",
                         )
                 continue
-            if not isinstance(stmt, (ast.If, ast.Try, ast.With, ast.AsyncWith)):
+            if not isinstance(stmt, (ast.If, ast.Match, ast.Try, ast.With, ast.AsyncWith)):
                 # Function-local imports count as edges, never as exports.
                 self.imports.extend(
                     node for node in ast.walk(stmt)
@@ -334,6 +334,25 @@ class _ModuleAnalysis:
                 else:
                     branch = stmt.body if condition else stmt.orelse
                     bindings = self.block(branch, bindings, failures)
+            elif isinstance(stmt, ast.Match):
+                alternatives: list[_Bindings | None] = []
+                subject = _binding_value(stmt.subject, bindings)
+                for case in stmt.cases:
+                    branch_scope = bindings.copy()
+                    pattern: ast.pattern | None = case.pattern
+                    while isinstance(pattern, ast.MatchAs):
+                        if pattern.name:
+                            branch_scope[pattern.name] = subject
+                        pattern = pattern.pattern
+                    guard = True if case.guard is None else _guard_value(case.guard, branch_scope)
+                    if guard is not False:
+                        alternatives.append(self.block(case.body, branch_scope, failures))
+                    if pattern is None and guard is True:
+                        break
+                else:
+                    # No unconditional catch-all, so the subject may fall through.
+                    alternatives.append(bindings)
+                bindings = _common_bindings(alternatives)
             elif isinstance(stmt, ast.Try):
                 # A failed import leaves earlier assignments intact.
                 failed: list[_Bindings] = []
