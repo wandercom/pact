@@ -7,13 +7,14 @@ import json
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Annotated, Literal, NamedTuple, TypeVar
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
-from pydantic import AliasPath, BaseModel, ConfigDict, Field, create_model, field_validator
+from pydantic import AliasPath, BaseModel, ConfigDict, Field, Json, create_model, field_validator
 from typing_extensions import TypedDict
 
-from pact.schemas import ComponentContract, FieldSpec, TypeSpec, ValidatorSpec
+from pact.decomposer import run_decomposition
+from pact.schemas import ComponentContract, ContractTestSuite, FieldSpec, TypeSpec, ValidatorSpec
 from tests.test_boundary_register import _contract, _equal_entry
 from tests.test_validation_retry import _make_backend
 
@@ -134,6 +135,95 @@ type Shades = list[str]
 
 @pytest.mark.parametrize("cached", [False, True], ids=["ordinary", "cached"])
 class TestStructuredReplies:
+    @pytest.mark.parametrize(("children", "child_id"), [
+        pytest.param('["reed"]', "reed", id="encoded"),
+        pytest.param(["reed"], "reed", id="native"),
+        pytest.param(' [ "[17]", ] ', "[17]", id="literal-id"),
+    ])
+    def test_decomposition_builds_tree_from_component_children(self, cached, children, child_id):
+        data = {"components": [
+            {"id": "shade", "name": "Shade", "description": "Blend colors", "children": children},
+            {"id": child_id, "name": "Reed", "description": "Read colors", "children": []},
+        ]}
+        backend = _make_backend()
+        agent = MagicMock(assess=backend.assess_with_cache if cached else backend.assess)
+        method = "_call_llm_cached" if cached else "_call_llm"
+        with patch.object(backend, method, return_value=(data, "tool_use", 100, 50)) as call:
+            tree = asyncio.run(run_decomposition(agent, "Blend colors")).tree
+
+        call.assert_called_once()
+        assert tree.root_id == "shade"
+        assert tree.nodes["shade"].children == [child_id]
+        assert tree.nodes[child_id].parent_id == "shade"
+        assert tree.nodes[child_id].depth == 1
+        assert data["components"][0]["children"] == children
+
+    def test_unrelated_component_dictionaries_keep_literal_text(self, cached):
+        class Reply(BaseModel):
+            components: list[dict]
+
+        data = {"components": [{"children": '["reed"]', "dependencies": "[17]"}]}
+
+        result = _assess_reply(Reply, data, cached=cached)
+
+        assert result.components == [{"children": '["reed"]', "dependencies": "[17]"}]
+
+    @pytest.mark.parametrize("fields", [
+        pytest.param(""" "id": "reed', "description": "read" """, id="mismatched-quotes"),
+        pytest.param(""" 'id': 'reed", "description": "read' """, id="adjacent-mismatches"),
+        pytest.param('"id": "reed", "description": "read"', id="valid-json"),
+    ])
+    def test_repairs_quoted_test_cases_without_dropping_them(self, cached, fields):
+        cases = f'[{{{fields}, "function": "blend", "category": "happy_path"}}]'
+        data = {"component_id": "shade", "contract_version": 1, "test_cases": cases}
+
+        result = _assess_reply(ContractTestSuite, data, cached=cached)
+
+        assert [case.id for case in result.test_cases] == ["reed"]
+        assert result.test_cases[0].description == "read"
+
+    def test_wrong_container_retries_instead_of_returning_an_empty_suite(self, cached):
+        case = {"id": "reed", "description": "read", "function": "blend", "category": "happy_path"}
+        suite = {"component_id": "shade", "contract_version": 1}
+        replies = [
+            ({**suite, "test_cases": json.dumps(case)}, "tool_use", 10, 3),
+            ({**suite, "test_cases": [case]}, "tool_use", 11, 4),
+        ]
+        backend = _make_backend()
+        method = "_call_llm_cached" if cached else "_call_llm"
+        assess = backend.assess_with_cache if cached else backend.assess
+        with patch.object(backend, method, side_effect=replies) as call:
+            result, in_tok, out_tok = asyncio.run(assess(ContractTestSuite, "prompt", "system"))
+
+        assert call.call_count == 2
+        assert "test_cases" in call.call_args_list[1].args[1]
+        assert [test.id for test in result.test_cases] == ["reed"]
+        assert (in_tok, out_tok) == (21, 7)
+
+    def test_encoded_empty_suite_needs_no_correction(self, cached):
+        data = {"component_id": "shade", "contract_version": 1, "test_cases": "[]"}
+
+        result = _assess_reply(ContractTestSuite, data, cached=cached)
+
+        assert result.test_cases == []
+
+    @pytest.mark.parametrize(("variants", "expected"), [
+        pytest.param("""['reed", "shade']""", ["reed", "shade"], id="separate-items"),
+        pytest.param("""['reed", "[1,]",]""", ["reed", "[1,]"], id="literal-comma"),
+        pytest.param("""["reed', 'shade",]""", ["reed', 'shade"], id="quoted-comma"),
+        pytest.param(r"['can\'t']", ["can't"], id="escaped-apostrophe"),
+        pytest.param(
+            r"""['can\'t', '{"unit": "reed"}', "[1,]",]""",
+            ["can't", '{"unit": "reed"}', "[1,]"], id="embedded-quotes",
+        ),
+    ])
+    def test_repairs_mixed_quotes_without_rewriting_literals(self, cached, variants, expected):
+        data = {"name": "Mark", "kind": "enum", "variants": variants}
+
+        result = _assess_reply(TypeSpec, data, cached=cached)
+
+        assert result.variants == expected
+
     @pytest.mark.parametrize("record", [Palette, PaletteDict])
     def test_repairs_encoded_record_and_its_nested_list(self, cached, record):
         schema = create_model("Reply", palette=(record, ...))
@@ -151,6 +241,14 @@ class TestStructuredReplies:
 
         assert list(result.shades) == ["[17]", "{}"]
 
+    @pytest.mark.parametrize("annotation", [Iterable[str], Iterable[str] | int])
+    def test_iterable_reads_keys_of_an_encoded_mapping(self, cached, annotation):
+        schema = create_model("Reply", shades=(annotation, ...))
+
+        result = _assess_reply(schema, {"shades": '{"reed": 1, "shade": 2}'}, cached=cached)
+
+        assert list(result.shades) == ["reed", "shade"]
+
     def test_repairs_typed_extra_fields_and_tuple_items(self, cached):
         class Swatch(NamedTuple):
             label: str
@@ -164,6 +262,13 @@ class TestStructuredReplies:
         result = _assess_reply(Reply, data, cached=cached)
 
         assert result.swatch == Swatch("[17]", ["[]", "{}"])
+
+        named = {"label": "reed", "shades": '["shade"]'}
+        data = {"named": named, "encoded": json.dumps(named)}
+        result = _assess_reply(Reply, data, cached=cached)
+
+        assert result.named == Swatch("reed", ["shade"])
+        assert result.encoded == Swatch("reed", ["shade"])
 
     @pytest.mark.parametrize("alias_first", [False, True])
     def test_alias_path_and_parent_share_repairs_in_either_order(self, cached, alias_first):
@@ -192,6 +297,73 @@ class TestStructuredReplies:
         assert result.nested == ["[17]"]
         assert result.short == [17]
         assert result.word == [17]
+
+    def test_union_respects_model_constraints_and_pydantic_patterns(self, cached):
+        class Reply(BaseModel):
+            model_config = ConfigDict(strict=True, str_max_length=2)
+            binary: bytes | list[int]
+            short: str | list[int]
+            word: Annotated[str, Field(pattern=r"^\p{L}+$")] | list[int]
+            literal: str | list[int]
+
+        data = {"binary": "[17]", "short": "[3]", "word": "[]", "literal": "[]"}
+        result = _assess_reply(Reply, data, cached=cached)
+
+        assert result.binary == [17]
+        assert result.short == [3]
+        assert result.word == []
+        assert result.literal == "[]"
+
+    def test_union_preserves_only_matching_json_text(self, cached):
+        class Reply(BaseModel):
+            words: Json[list[int]] | list[str]
+            numbers: Json[list[int]] | list[str]
+
+        data = {"words": '["reed"]', "numbers": '["17"]'}
+        result = _assess_reply(Reply, data, cached=cached)
+
+        assert result.words == ["reed"]
+        assert result.numbers == [17]
+
+    def test_union_checks_container_limits_before_preserving_items(self, cached):
+        class Reply(BaseModel):
+            short: Annotated[list[str], Field(max_length=1)] | list[list[int]]
+            long: Annotated[list[str], Field(min_length=2)] | list[list[int]]
+            pair: tuple[str, str] | list[list[int]]
+            mapping: dict[int, str] | dict[str, list[int]]
+
+        data = {
+            "short": '["[1]", "[2]"]', "long": '["[1]"]', "pair": '["[1]"]',
+            "mapping": '{"reed":"[1]"}',
+        }
+        result = _assess_reply(Reply, data, cached=cached)
+
+        assert result.short == [[1], [2]]
+        assert result.long == [[1]]
+        assert result.pair == [[1]]
+        assert result.mapping == {"reed": [1]}
+
+        control = {
+            "short": '["[1]"]', "long": '["[1]", "[2]"]', "pair": '["[1]", "[2]"]',
+            "mapping": '{"0":"[1]"}',
+        }
+        result = _assess_reply(Reply, control, cached=cached)
+
+        assert result.short == ["[1]"]
+        assert result.long == ["[1]", "[2]"]
+        assert result.pair == ("[1]", "[2]")
+        assert result.mapping == {0: "[1]"}
+
+    def test_union_counts_distinct_values_after_conversion(self, cached):
+        class Reply(BaseModel):
+            labels: Annotated[set[str], Field(min_length=2)] | list[list[int]]
+            keys: Annotated[dict[int, str], Field(min_length=2)] | dict[str, list[int]]
+
+        data = {"labels": '["[1]", "[1]"]', "keys": '{"1":"[1]", "01":"[2]"}'}
+        result = _assess_reply(Reply, data, cached=cached)
+
+        assert result.labels == [[1], [1]]
+        assert result.keys == {"1": [1], "01": [2]}
 
     @pytest.mark.parametrize("kind", ["text", "array"])
     def test_union_repairs_only_the_selected_shape_and_validates_once(self, cached, kind):

@@ -22,6 +22,7 @@ from math import inf
 from typing import TypeVar
 
 from pydantic import BaseModel, ValidationError
+from pydantic_core import SchemaValidator
 
 from pact.budget import BudgetExceeded, BudgetTracker
 
@@ -209,27 +210,63 @@ class AnthropicBackend:
         refs = {item["ref"]: item for item in schema.get("definitions", [])}
         if schema["type"] == "definitions":
             schema = schema["schema"]
-        return cls._coerce_value(data, schema, refs)[0]
+        result, _ = cls._coerce_value(data, schema, refs)
+
+        # run_decomposition's local response declares components as list[dict],
+        # but its component links are lists of IDs. Leave other free-form
+        # dictionary values (including names and descriptions) as supplied.
+        if (
+            model.__module__ == "pact.decomposer" and model.__name__ == "DecomposeResponse"
+            and isinstance(result, dict) and isinstance(result.get("components"), list)
+        ):
+            for component in result["components"]:
+                if not isinstance(component, dict):
+                    continue
+                for key in ("children", "dependencies"):
+                    if key in component:
+                        component[key], _ = cls._coerce_value(
+                            component[key], {"type": "list"}, refs,
+                        )
+        return result
 
     @classmethod
-    def _coerce_value(cls, data, schema: dict, refs: dict, config=None):
+    def _coerce_value(cls, data, schema: dict, refs: dict, config=None, check: bool = False):
         """Return the value and number of decodes, or infinity for a shape mismatch."""
         kind = schema["type"]
         if kind == "definition-ref":
-            return cls._coerce_value(data, refs[schema["schema_ref"]], refs)
+            return cls._coerce_value(data, refs[schema["schema_ref"]], refs, config, check)
         if kind == "json-or-python":
-            return cls._coerce_value(data, schema["json_schema"], refs)
+            return cls._coerce_value(data, schema["json_schema"], refs, config, check)
         if kind == "lax-or-strict":
-            return cls._coerce_value(data, schema["lax_schema"], refs)
+            return cls._coerce_value(data, schema["lax_schema"], refs, config, check)
         if "json_schema_input_schema" in schema:
-            return cls._coerce_value(data, schema["json_schema_input_schema"], refs, config)
+            return cls._coerce_value(data, schema["json_schema_input_schema"], refs, config, check)
         if kind == "nullable" and data is None:
             return data, 0
         if kind in (
             "model", "dataclass", "default", "nullable", "custom-error",
             "function-before", "function-after", "function-wrap",
         ):
-            return cls._coerce_value(data, schema["schema"], refs, schema.get("config", config))
+            config = schema.get("config", config)
+            return cls._coerce_value(data, schema["schema"], refs, config, check)
+
+        # Only union choices need a fit check. Let Pydantic check built-in
+        # shapes as a whole, including constraints, key conversions and tuple
+        # lengths. User callbacks must run only in the final model_validate.
+        if check and cls._builtin_shape(schema):
+            candidate, count = cls._coerce_value(data, schema, refs, config)
+            if not SchemaValidator(schema, config).isinstance_python(candidate):
+                count = inf
+            return candidate, count
+
+        if check and kind == "json":
+            # For Json[T] with user-defined types, check only the shape of T.
+            try:
+                inner = json.loads(data)
+            except (TypeError, ValueError, RecursionError):
+                return data, inf
+            _, count = cls._coerce_value(inner, schema["schema"], refs, config, check)
+            return data, 0 if count == 0 else inf
 
         if kind in ("union", "tagged-union"):
             # Prefer a shape that accepts the original text. If the outer
@@ -241,7 +278,7 @@ class AnthropicBackend:
             for choice in choices:
                 if isinstance(choice, tuple):  # (schema, branch label)
                     choice = choice[0]
-                candidate, count = cls._coerce_value(data, choice, refs)
+                candidate, count = cls._coerce_value(data, choice, refs, config, check=True)
                 if count < changes:
                     best, changes = candidate, count
                     if not changes:
@@ -252,35 +289,75 @@ class AnthropicBackend:
         mapping = kind in ("dict", "ordered-dict", "frozendict", "counter")
         array = kind in ("list", "tuple", "named-tuple", "set", "frozenset", "generator", "deque")
         if not (record or mapping or array):
-            return data, 0 if cls._matches_scalar(data, schema) else inf
+            return data, 0 if not check or cls._matches_scalar(data, schema) else inf
 
         encoded = isinstance(data, str)
         value = cls._repair_json(data.strip()) if encoded else data
+        if kind == "generator" and isinstance(value, dict):
+            # Iterable fields also accept a mapping and iterate over its keys.
+            return value.copy(), int(encoded)
+        if kind == "named-tuple" and isinstance(value, dict):
+            # Pydantic accepts named arguments as well as positional arrays.
+            record, array = True, False
         if not isinstance(value, list if array else dict):
-            return data, inf
+            # Let validation see a decoded but wrong-shaped container. For
+            # example, ContractTestSuite treats unparsed test_cases text as [].
+            return (data if value is None else value), inf
         changes = int(encoded)
 
         if record:
             config = schema.get("config", config) or {}
-            result, count = cls._coerce_model(value, schema, refs, config)
+            result, count = cls._coerce_model(value, schema, refs, config, check)
             return result, changes + count
 
         items = schema.get("items_schema") if array else schema.get("values_schema")
         if kind == "named-tuple":
             items = [field["schema"] for field in schema["fields"]]
-        if not items:
-            return value, changes
+        if check and isinstance(items, list) and "variadic_item_index" not in schema:
+            if len(value) > len(items) or any(
+                field["type"] != "default" for field in items[len(value):]
+            ):
+                return value, inf
+        keys = schema.get("keys_schema")
+        if check and not schema.get("min_length", 0) <= len(value) <= schema.get("max_length", inf):
+            changes = inf
+
         result = value.copy()
+        if not items:
+            return result, changes
         for key, item in enumerate(value) if array else value.items():
+            if check and keys and keys["type"] != "any":
+                # Check the key type without rewriting any identifiers.
+                _, key_changes = cls._coerce_value(key, keys, refs, config, check)
+                if key_changes:
+                    changes = inf
             child = items
             if isinstance(items, list):  # Positional or variadic tuple.
                 index = schema.get("variadic_item_index", key)
                 if index >= len(items):
                     return data, inf
                 child = items[index]
-            result[key], count = cls._coerce_value(item, child, refs)
+            result[key], count = cls._coerce_value(item, child, refs, config, check)
             changes += count
         return result, changes
+
+    @classmethod
+    def _builtin_shape(cls, schema: dict) -> bool:
+        """Only schemas made entirely of built-in types are safe to probe."""
+        kind = schema["type"]
+        if kind in ("str", "bytes", "int", "float", "bool", "none", "any"):
+            return True
+        if kind not in ("list", "tuple", "set", "frozenset", "dict", "nullable", "json"):
+            return False
+        for name in ("items_schema", "keys_schema", "values_schema", "schema"):
+            children = schema.get(name)
+            if not children:
+                continue
+            if not isinstance(children, list):
+                children = [children]
+            if not all(cls._builtin_shape(child) for child in children):
+                return False
+        return True
 
     @staticmethod
     def _matches_scalar(data, schema: dict) -> bool:
@@ -290,32 +367,17 @@ class AnthropicBackend:
             return data in schema["expected"]
         if kind == "enum":
             return any(data == item.value for item in schema["members"])
-        if kind in ("any", "function-plain"):
-            return True
-        if kind in ("bytes", "json"):
-            return isinstance(data, str)
-        if kind == "str":
-            if not isinstance(data, str):
-                return False
-            text = data.strip() if schema.get("strip_whitespace") else data
-            if not schema.get("min_length", 0) <= len(text) <= schema.get("max_length", inf):
-                return False
-            if "pattern" in schema:
-                try:
-                    return re.search(schema["pattern"], text) is not None
-                except re.error:
-                    # Pydantic also accepts patterns outside Python's regex syntax.
-                    pass
+        if kind == "function-plain":
             return True
         if isinstance(data, str):
             return not data.lstrip().startswith(("[", "{"))
         return not isinstance(data, (list, dict))
 
     @classmethod
-    def _coerce_model(cls, data: dict, schema: dict, refs: dict, config: dict):
+    def _coerce_model(cls, data: dict, schema: dict, refs: dict, config: dict, check: bool):
         """Apply every field to the accumulated result, including shared alias paths."""
         fields = schema["fields"]
-        if isinstance(fields, list):  # Dataclass constructor arguments.
+        if isinstance(fields, list):  # Dataclass or named tuple arguments.
             fields = {field["name"]: field for field in fields}
         result = data.copy()
         extras = set(data)
@@ -349,7 +411,9 @@ class AnthropicBackend:
                     value = parent[path[-1]]
                 except (KeyError, IndexError, TypeError, AttributeError):
                     continue
-                parent[path[-1]], count = cls._coerce_value(value, field["schema"], refs)
+                parent[path[-1]], count = cls._coerce_value(
+                    value, field["schema"], refs, config, check,
+                )
                 changes += decoded + count
                 extras.discard(path[0])
                 result = candidate
@@ -361,7 +425,9 @@ class AnthropicBackend:
         behavior = schema.get("extra_behavior", config.get("extra_fields_behavior"))
         if "extras_schema" in schema:
             for key in extras:
-                result[key], count = cls._coerce_value(result[key], schema["extras_schema"], refs)
+                result[key], count = cls._coerce_value(
+                    result[key], schema["extras_schema"], refs, config, check,
+                )
                 changes += count
         elif extras and behavior == "forbid":
             changes = inf
@@ -372,15 +438,10 @@ class AnthropicBackend:
         """Decode a JSON container, allowing common LLM syntax errors."""
         if not s.startswith(("[", "{")):
             return None
-        try:
-            return json.loads(s)
-        except RecursionError:
-            return None
-        except (json.JSONDecodeError, ValueError):
-            pass
 
-        # Match whole quoted strings so a trailing comma repair never
-        # changes literal text such as "[1,]" inside an encoded list.
+        # Keep quoted text such as "[1,]" intact when removing trailing commas.
+        tokens = r'''("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|,\s*(?=[}\]])'''
+
         def repair(match: re.Match) -> str:
             token = match[0]
             if token.startswith(","):
@@ -391,14 +452,26 @@ class AnthropicBackend:
                 return '"' + body.replace(r"\'", "'") + '"'
             return token
 
-        fixed = re.sub(
-            r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|,\s*(?=[}\]])''',
-            repair, s,
-        )
-        try:
-            return json.loads(fixed)
-        except (json.JSONDecodeError, ValueError, RecursionError):
-            return None
+        def candidates():
+            yield s
+            if "," in s:
+                yield re.sub(tokens, r"\1", s)
+            if "'" in s:
+                # Mismatched delimiters can span fields, e.g. {'a': 'x", "b": "y'}.
+                # Try matching them as JSON before treating each pair as one string.
+                quotes = {"'": '"', r"\'": "'"}
+                normalized = re.sub(r"\\.|'", lambda m: quotes.get(m[0], m[0]), s)
+                yield re.sub(tokens, r"\1", normalized)
+                yield re.sub(tokens, repair, s)
+
+        for candidate in candidates():
+            try:
+                return json.loads(candidate)
+            except RecursionError:
+                return None
+            except ValueError:
+                continue
+        return None
 
     async def _call_llm(
         self,
