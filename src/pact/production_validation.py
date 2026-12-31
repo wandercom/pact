@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import fcntl
+import io
+import json
 import os
 import re
+import sys
 import tokenize
 from datetime import datetime, timezone
 from pathlib import Path
@@ -141,12 +144,23 @@ def _latest_review_report(project: ProjectManager) -> list[str]:
     return [str(candidates[-1])] if candidates else []
 
 
-def _read_test_code(path: Path) -> str:
-    """Honor Python encoding declarations and consume UTF-8 BOMs in both test formats."""
+def _has_test_code(path: Path) -> bool:
+    raw = path.read_bytes()
     if path.suffix == ".py":
-        with tokenize.open(path) as source:
-            return source.read()
-    return path.read_text(encoding="utf-8-sig")
+        # detect_encoding expects UTF-8 lines even when a comment beside the
+        # encoding cookie uses the declared codec. Only repair the preview.
+        with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8", errors="replace") as header:
+            encoding, _ = tokenize.detect_encoding(lambda: header.readline().encode("utf-8"))
+        code = raw.decode(encoding)
+    else:
+        try:
+            code = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            # Pact also saves TypeScript with Path.write_text's default encoding.
+            with io.TextIOWrapper(io.BytesIO(raw), encoding=io.text_encoding(None)) as source:
+                code = source.read()
+    # ECMAScript treats U+FEFF as whitespace anywhere, including after a newline.
+    return re.search(r"[^\s\ufeff]", code) is not None
 
 
 def _component_evidence(project: ProjectManager, source: str, component_id: str) -> Path | None:
@@ -164,7 +178,7 @@ def _component_evidence(project: ProjectManager, source: str, component_id: str)
             contract = project.load_contract(component_id)
             if contract is None or contract.component_id != component_id:
                 return None
-        elif not _read_test_code(path).strip():
+        elif not _has_test_code(path):
             return None
     except (LookupError, OSError, RuntimeError, SyntaxError, ValueError):
         return None
@@ -177,15 +191,29 @@ def _certification_evidence(project: ProjectManager) -> tuple[list[str], str]:
     try:
         if not path.resolve().is_relative_to(project.audit_root) or not path.is_file():
             return [], ""
-        cert = CertificationArtifact.model_validate_json(path.read_text(encoding="utf-8"))
-        valid, issues = verify_certification(cert)
+        # Match the encoding used by ProjectManager.save_certification and load_certification.
+        cert = CertificationArtifact.model_validate_json(path.read_text())
+        valid, _ = verify_certification(cert)
     except (OSError, RuntimeError, ValueError):
         return [], "Invalid or unreadable certification.json."
     if not valid:
-        return [], "Certification verification failed. " + " ".join(issues)
+        reason = "Self-hash mismatch." if cert.self_hash else "No self_hash present."
+        return [], f"Certification verification failed. {reason}"
     if cert.verdict != "pass":
         return [], f"Certification verdict is '{cert.verdict}', expected 'pass'."
     return [str(path)], ""
+
+
+def _component_label(component_id: str) -> str:
+    # The CLI prints findings directly in both text and JSON modes.
+    label = repr(component_id)
+    encoding = getattr(sys.stdout, "encoding", None)
+    if isinstance(encoding, str):
+        try:
+            label.encode(encoding)
+        except (LookupError, UnicodeEncodeError):
+            return ascii(component_id)
+    return label
 
 
 def _derived_evidence(
@@ -233,7 +261,7 @@ def _derived_evidence(
             for component_id in tree.nodes:
                 path = _component_evidence(project, source, component_id)
                 if path is None:
-                    missing.append(repr(component_id))
+                    missing.append(_component_label(component_id))
                 else:
                     paths.append(str(path))
             if missing:
@@ -740,7 +768,8 @@ def _write_production_report(report: ProductionValidationReport, project: Projec
     except (OSError, RuntimeError, ValueError, yaml.YAMLError):
         path = _report_path(project.project_dir, fallback)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(report.model_dump_json(indent=2))
+    # JSON escapes keep the report readable by both UTF-8 and locale-default readers.
+    path.write_text(json.dumps(report.model_dump(mode="json"), indent=2), encoding="utf-8")
     return path
 
 

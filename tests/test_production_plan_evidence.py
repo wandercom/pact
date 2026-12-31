@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import argparse
+import io
+import json
 import re
+from contextlib import redirect_stdout
 from typing import Literal
 
 import pytest
 import yaml
 
 from pact.certification import compute_self_hash, verify_certification
-from pact.production import initialize_production_pack, validate_production_pack
+from pact.cli import cmd_production
+from pact.contracts import validate_test_suite
+from pact.production import (
+    initialize_production_pack,
+    save_production_report,
+    validate_production_pack,
+)
 from pact.project import ProjectManager
 from pact.schemas import (
     CertificationArtifact,
@@ -19,6 +29,7 @@ from pact.schemas import (
     DecompositionTree,
 )
 from pact.schemas_production import ProductionValidationReport
+from tests.test_contracts import _make_test_suite
 from tests.test_production import _make_ready_pack, _write_yaml
 from tests.test_project import tmp_project as tmp_project
 
@@ -164,6 +175,171 @@ def test_blank_goodhart_test_for_ink_blocks_gate(plan: ProjectManager) -> None:
     plan.goodhart_test_code_path("ink").write_text(" \t\n")
 
     _assert_blocked(_validate(plan, *PLAN_SOURCES), "goodhart_tests", "ink")
+
+
+def _save_typescript_tests(plan: ProjectManager, source: str, ink_code: str) -> None:
+    config = yaml.safe_load(plan.config_path.read_text())
+    config["language"] = "typescript"
+    _write_yaml(plan.config_path, config)
+    default_code = "test('sum', () => expect(1 + 1).toBe(2))"
+    for cid in ("board", "ink", "paper"):
+        for name, save in (
+            ("contract_tests", plan.save_test_suite),
+            ("goodhart_tests", plan.save_goodhart_suite),
+        ):
+            code = ink_code if cid == "ink" and name == source else default_code
+            suite = _make_test_suite(cid, code)
+            suite.test_language = "typescript"
+            assert validate_test_suite(suite) == []
+            save(suite)
+
+
+@pytest.mark.parametrize("source", ["goodhart_tests", "contract_tests"])
+@pytest.mark.parametrize("code", ["\n\ufeff", "\ufeff", "\ufeff \t\ufeff\u2028\ufeff\n"])
+def test_typescript_whitespace_blocks_gate(plan: ProjectManager, source: str, code: str) -> None:
+    _save_typescript_tests(plan, source, code)
+
+    _assert_blocked(_validate(plan, *PLAN_SOURCES), source, "ink")
+
+
+@pytest.mark.parametrize("source", ["goodhart_tests", "contract_tests"])
+def test_nonblank_typescript_with_bom_passes(plan: ProjectManager, source: str) -> None:
+    _save_typescript_tests(plan, source, "\n\ufefftest('sum', () => expect(1 + 1).toBe(2))\ufeff")
+
+    report = _validate(plan, *PLAN_SOURCES)
+    assert report.passed is True, report.findings
+
+
+@pytest.mark.parametrize("header", [
+    b"# coding: latin-1\n",
+    b"# coding: latin-1  # caf\xe9\n",
+    b"# caf\xe9\n# coding=Latin-1\n",
+    b"# caf\xe9\r# coding: ISO-8859-1\r",
+])
+def test_latin1_python_test_passes(plan: ProjectManager, header: bytes) -> None:
+    path = plan.test_code_path("ink")
+    code = header + b"def test_word():\n    assert len('caf\xe9') == 4\n"
+    compile(code, str(path), "exec")
+    path.write_bytes(code)
+
+    report = _validate(plan, *PLAN_SOURCES)
+    assert report.passed is True, report.findings
+
+
+@pytest.mark.parametrize("code", [
+    b"\xef\xbb\xbf \n",
+    b"\xef\xbb\xbf# coding: latin-1\n",
+    b"# coding: unknown\n",
+    b"\xff\n",
+])
+def test_blank_or_unreadable_python_test_blocks_gate(plan: ProjectManager, code: bytes) -> None:
+    plan.goodhart_test_code_path("ink").write_bytes(code)
+
+    _assert_blocked(_validate(plan, *PLAN_SOURCES), "goodhart_tests", "ink")
+
+
+@pytest.fixture
+def latin1_plan(plan: ProjectManager, monkeypatch: pytest.MonkeyPatch) -> ProjectManager:
+    # Simulate a Latin-1 default for pathlib without changing the process locale.
+    monkeypatch.setattr(io, "text_encoding", lambda encoding, stacklevel=2: encoding or "latin-1")
+    return plan
+
+
+@pytest.mark.parametrize("source", ["goodhart_tests", "contract_tests"])
+def test_typescript_saved_under_latin1_requires_nonblank_code(
+    latin1_plan: ProjectManager, source: str,
+) -> None:
+    code = "test('sum', () => expect(1 + 1).toBe(2)) // café\n"
+    _save_typescript_tests(latin1_plan, source, code)
+    report = _validate(latin1_plan, *PLAN_SOURCES)
+    assert report.passed is True, report.findings
+
+    _save_typescript_tests(latin1_plan, source, " \xa0\n")
+    _assert_blocked(_validate(latin1_plan, *PLAN_SOURCES), source, "ink")
+
+
+def test_verified_latin1_certificate_passes(latin1_plan: ProjectManager) -> None:
+    cert = _certificate(latin1_plan, "pass")
+    cert.summary = "Tests terminés."
+    cert.self_hash = compute_self_hash(cert)
+    path = latin1_plan.save_certification(cert)
+    assert b"termin\xe9s" in path.read_bytes()
+    loaded = latin1_plan.load_certification()
+    assert loaded is not None
+    assert loaded == cert
+    assert verify_certification(loaded) == (True, [])
+
+    report = _validate(latin1_plan, "certification")
+    assert report.passed is True, report.findings
+
+
+def test_latin1_project_path_round_trips_in_saved_report(latin1_plan: ProjectManager) -> None:
+    root = latin1_plan.project_dir
+    project = ProjectManager(root.rename(root.with_name("café")))
+    report = _validate(project, *PLAN_SOURCES)
+    assert report.passed is True, report.findings
+
+    saved = save_production_report(report, project.project_dir)
+    assert ProductionValidationReport.model_validate_json(saved.read_text()) == report
+    assert ProductionValidationReport.model_validate_json(saved.read_bytes()) == report
+
+
+def test_missing_hash_saves_failed_report_under_latin1(latin1_plan: ProjectManager) -> None:
+    cert = _certificate(latin1_plan, "pass")
+    cert.self_hash = ""
+    latin1_plan.save_certification(cert)
+
+    report = _validate(latin1_plan, "certification")
+    _assert_blocked(report, "certification")
+    saved = save_production_report(report, latin1_plan.project_dir)
+    assert ProductionValidationReport.model_validate_json(saved.read_bytes()) == report
+    assert ProductionValidationReport.model_validate_json(saved.read_text()) == report
+
+
+@pytest.mark.parametrize("bad_hash", ["", "\u2603"])
+@pytest.mark.parametrize("json_output", [False, True])
+def test_bad_hash_reports_failure_to_latin1_cli(
+    latin1_plan: ProjectManager, capsys: pytest.CaptureFixture[str],
+    bad_hash: str, json_output: bool,
+) -> None:
+    cert = _certificate(latin1_plan, "pass")
+    cert.self_hash = bad_hash
+    path = latin1_plan.certification_dir / "certification.json"
+    path.write_text(json.dumps(cert.model_dump()))
+    _assert_blocked(_validate(latin1_plan, "certification"), "certification")
+
+    with pytest.raises(SystemExit) as exc:
+        cmd_production(argparse.Namespace(
+            production_command="validate", project_dir=str(latin1_plan.project_dir),
+            json_output=json_output,
+        ))
+    assert exc.value.code == 1
+    assert b"certification" in capsys.readouterr().out.encode("latin-1")
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_missing_component_is_identifiable_on_latin1_console(
+    plan: ProjectManager, json_output: bool,
+) -> None:
+    cid = "ink-\u2603"
+    node = DecompositionNode(component_id=cid, name="Ink", description="Drawing ink")
+    plan.save_tree(DecompositionTree(root_id=cid, nodes={cid: node}))
+    report = _validate(plan, "contract_tests")
+    _assert_blocked(report, "contract_tests")
+    assert cid in report.findings[0].message
+
+    output = io.BytesIO()
+    with io.TextIOWrapper(output, encoding="latin-1", write_through=True) as console:
+        with redirect_stdout(console), pytest.raises(SystemExit) as exc:
+            cmd_production(argparse.Namespace(
+                production_command="validate", project_dir=str(plan.project_dir),
+                json_output=json_output,
+            ))
+        assert exc.value.code == 1
+        text = output.getvalue().decode("latin-1")
+    if json_output:
+        text = json.loads(text)["findings"][0]["message"]
+    assert ascii(cid) in text
 
 
 @pytest.mark.parametrize("verdict", ["partial", "fail"])
