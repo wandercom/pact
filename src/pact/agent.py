@@ -681,16 +681,28 @@ def _read_context_file(path: Path) -> tuple[str, str, int] | None:
     return hashlib.sha256(data).hexdigest(), text, len(data)
 
 
-def _iter_context_file_paths(root: Path) -> Iterator[Path]:
+def _is_goodhart_test_dir(path: Path) -> bool:
+    return path.match("tests/*/goodhart", case_sensitive=False)
+
+
+def _iter_context_file_paths(root: Path, workspace_root: Path) -> Iterator[Path]:
+    # An explicit root can start inside a suite the walk would otherwise prune.
+    relative_root = root.relative_to(workspace_root)
+    if any(_is_goodhart_test_dir(path) for path in (relative_root, *relative_root.parents)):
+        return
+
     for dirpath, dirnames, filenames in os.walk(root):
+        directory = Path(dirpath)
+        relative_dir = directory.relative_to(workspace_root)
         dirnames[:] = [
             name
             for name in sorted(dirnames)
             if name not in SKIPPED_CONTEXT_DIRS
-            and not (Path(dirpath) / name).is_symlink()
+            and not _is_goodhart_test_dir(relative_dir / name)
+            and not (directory / name).is_symlink()
         ]
         for filename in sorted(filenames):
-            yield Path(dirpath) / filename
+            yield directory / filename
 
 
 def _collect_context_files(
@@ -703,7 +715,7 @@ def _collect_context_files(
     raw_candidates = 0
     workspace_root = cwd.resolve()
     for root in roots:
-        for path in _iter_context_file_paths(root.resolved):
+        for path in _iter_context_file_paths(root.resolved, workspace_root):
             raw_candidates += 1
             if raw_candidates > MAX_CONTEXT_FILES:
                 violations.append(violation("context", f"context candidate files exceed MAX_CONTEXT_FILES={MAX_CONTEXT_FILES}"))
