@@ -112,7 +112,8 @@ class ClaudeCodeBackend:
             session_id=self._session_id,
         )
 
-        prompt_bytes = full_prompt.encode()
+        # Preserve undecodable filename bytes just as passing the prompt in argv did.
+        prompt_bytes = full_prompt.encode("utf-8", errors="surrogateescape")
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdin=asyncio.subprocess.PIPE,
@@ -126,6 +127,12 @@ class ClaudeCodeBackend:
             stdout, stderr = await asyncio.wait_for(
                 proc.communicate(input=prompt_bytes), timeout=self._timeout,
             )
+        except asyncio.CancelledError:
+            # Cancellation during drain() skips communicate()'s stdin close.
+            # Queue EOF after the buffered prompt without delaying the caller.
+            if proc.stdin is not None:
+                proc.stdin.close()
+            raise
         except asyncio.TimeoutError:
             logger.warning(
                 "claude CLI timed out after %ds (pid=%s), killing",

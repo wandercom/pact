@@ -7,7 +7,7 @@ import json
 import os
 import re
 import sys
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
@@ -15,8 +15,11 @@ from pydantic import ValidationError
 from pact.agents.base import AgentBase
 from pact.backends.claude_code import ClaudeCodeBackend
 from pact.budget import BudgetExceeded, estimate_tokens
+from pact.config import GlobalConfig
+from pact.daemon import Daemon
 from pact.decomposer import DECOMPOSE_SYSTEM, decompose_and_contract
 from pact.pitch_utils import build_pitch_context_for_handoff
+from pact.scheduler import Scheduler
 from pact.schemas import TypeRegistry
 from pact.schemas_shaping import (
     Affordance,
@@ -279,6 +282,24 @@ def test_long_task_and_saved_raw_problem_reach_claude_stdin(tmp_project, budget,
     assert budget.project_tokens == (estimate_tokens(prompt), estimate_tokens(reply))
 
 
+@pytest.mark.parametrize(
+    "filename", [b"caf\xe9.py", b"caf\xc3\xa9.py"], ids=["escaped", "utf8"],
+)
+def test_assessment_preserves_filename_bytes(budget, claude_exec, filename):
+    backend = ClaudeCodeBackend(budget, model="test-model")
+    proc = _process(b'{"result":{"name":"Index"},"input_tokens":120,"output_tokens":25}')
+    claude_exec.return_value = proc
+
+    result, in_tok, out_tok = asyncio.run(backend.assess(
+        Affordance, os.fsdecode(filename), "Index this file.",
+    ))
+
+    claude_exec.assert_awaited_once()
+    assert b"Task:\n" + filename + b"\n\n" in _stdin(claude_exec.await_args, proc)
+    assert result == Affordance(name="Index")
+    assert (in_tok, out_tok) == budget.project_tokens == (120, 25)
+
+
 def test_timeout_retries_complete_utf8_assessment_and_charges_once(
     tmp_path, budget, claude_exec,
 ):
@@ -374,6 +395,71 @@ os.wait()
                 await proc.wait()
 
     asyncio.run(exercise())
+    assert budget.project_tokens == (0, 0)
+
+
+@pytest.mark.parametrize("size", [10, 400_000], ids=["drained", "buffered"])
+def test_phase_timeout_delivers_eof_after_complete_prompt(
+    tmp_project, budget, claude_exec, size,
+):
+    task = "Import rows\n" + "A" * size
+    pitch = ShapingPitch(problem=task[:500], appetite=Appetite.big, status=ShapingStatus.raw)
+    tmp_project.task_path.write_text(task)
+    tmp_project.save_pitch(pitch)
+    state = tmp_project.create_run()
+    state.phase = "decompose"
+    tmp_project.save_state(state)
+    config = GlobalConfig(autonomous_timeout=1, role_backends={"decomposer": "claude_code"})
+    scheduler = Scheduler(
+        tmp_project, config, tmp_project.load_config(), budget, event_bus=AsyncMock(),
+    )
+    daemon = Daemon(tmp_project, scheduler, phase_timeout=config.autonomous_timeout)
+
+    # Pause after 256 bytes until the daemon cancels the phase, then echo through EOF.
+    script = """
+import os
+import sys
+
+prefix = os.read(0, 256)
+os.read(int(sys.argv[1]), 1)
+sys.stdout.buffer.write(prefix + sys.stdin.buffer.read())
+"""
+
+    async def exercise():
+        read_fd, release_fd = os.pipe()
+        proc = None
+        try:
+            proc = await asyncio.subprocess.create_subprocess_exec(
+                sys.executable, "-B", "-c", script, str(read_fd),
+                pass_fds=(read_fd,), env={},
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            claude_exec.return_value = proc
+            async with asyncio.timeout(10):
+                failed = await daemon.run()
+                assert failed.status == "failed"
+                assert "Phase decompose timed out" in failed.pause_reason
+                assert proc.stdin.is_closing()
+                os.write(release_fd, b"1")
+                prompt = (await proc.stdout.read()).decode()
+                assert await proc.wait() == 0
+                assert prompt.startswith(DECOMPOSE_SYSTEM)
+                assert f"Task:\n{task}\n\nSOPs:" in prompt
+                assert pitch.problem in _shaping_section(prompt)
+                assert prompt.endswith(
+                    "Respond ONLY with the JSON object matching the schema above."
+                )
+        finally:
+            os.close(release_fd)
+            os.close(read_fd)
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+    asyncio.run(exercise())
+    claude_exec.assert_awaited_once()
     assert budget.project_tokens == (0, 0)
 
 
