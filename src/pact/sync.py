@@ -10,18 +10,30 @@ import asyncio
 import hashlib
 import logging
 import shutil
+import tempfile
 from pathlib import Path
 
 from pact.project import ProjectManager
 
 logger = logging.getLogger(__name__)
 
+# Look up the paths used by ProjectManager, test_gen, and the test harness
+# directly so the filesystem applies the same case rules as the readers.
+_VISIBLE_TEST_FILES = (
+    "contract_test.py",
+    "contract_test.test.ts",
+    "contract_test.ts",
+    "contract_test.rs",
+    "contract_test_suite.json",
+    "test_suite.json",
+)
+
 
 def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
     """Copy visible tests from audit repo to code repo.
 
     Returns dict of {cid: status} where status is "synced" or "skipped".
-    Skips goodhart/ directories entirely — they never leave the audit repo.
+    Only direct contract files are visible, regardless of the component name.
     """
     if not project.has_audit_repo:
         return {}
@@ -29,7 +41,7 @@ def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
     audit_tests = project._visible_tests_dir   # audit_dir/tests/
     synced_tests = project.synced_tests_dir     # project_dir/tests/
 
-    if synced_tests is None or not audit_tests.exists():
+    if synced_tests is None or audit_tests.is_symlink() or not audit_tests.is_dir():
         return {}
 
     results: dict[str, str] = {}
@@ -38,20 +50,27 @@ def sync_visible_tests(project: ProjectManager) -> dict[str, str]:
         if not cid_dir.is_dir():
             continue
         cid = cid_dir.name
+        results[cid] = "skipped"
         dest = synced_tests / cid
-        dest.mkdir(parents=True, exist_ok=True)
+        if cid_dir.is_symlink() or synced_tests.is_symlink() or dest.is_symlink():
+            continue
 
-        synced_any = False
-        for f in cid_dir.iterdir():
-            # NEVER sync goodhart tests or any subdirectories
-            if f.name == "goodhart" or f.is_dir():
+        for name in _VISIBLE_TEST_FILES:
+            source = cid_dir / name
+            if source.is_symlink() or not source.is_file():
                 continue
-            shutil.copy2(f, dest / f.name)
-            synced_any = True
+            target = dest / name
+            if target.is_symlink() or (target.exists() and not target.is_file()):
+                continue
+            dest.mkdir(parents=True, exist_ok=True)
+            # Publish only complete files, even if copies overlap or fail.
+            with tempfile.TemporaryDirectory(dir=dest) as staging:
+                staged = Path(staging) / name
+                shutil.copy2(source, staged)
+                staged.replace(target)
+            results[cid] = "synced"
 
-        results[cid] = "synced" if synced_any else "skipped"
-
-    logger.info("Synced visible tests for %d components", len(results))
+    logger.info("Synced visible tests for %d components", list(results.values()).count("synced"))
     return results
 
 
