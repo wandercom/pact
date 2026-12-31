@@ -32,12 +32,13 @@ from __future__ import annotations
 import hashlib
 import re
 import reprlib
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Annotated, Any
+from typing import Any
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic.json_schema import SkipJsonSchema
 
 SCHEMA_ID = "boundary-register/1"
@@ -81,9 +82,8 @@ MAX_RECORD_BYTES = 16 * 1024 * 1024
 # loosely-typed data so a malformed LLM entry never makes the whole contract
 # unloadable; ``verify_entries`` then reports every defect as an error.
 
-# Keep the generated schema string-only. Try normal string parsing first,
-# then retain malformed values so the verifier can report them in context.
-_BoundaryString = Annotated[str | SkipJsonSchema[object], Field(union_mode="left_to_right")]
+# Advertise only strings to generators, but retain malformed values for verification.
+_BoundaryString = str | SkipJsonSchema[object]
 
 
 class BoundaryRecord(BaseModel):
@@ -250,6 +250,10 @@ def _as_dict(entry: Any) -> Any:
 # ── Verification ──────────────────────────────────────────────────────
 
 
+def _valid_choice(value: object, choices: frozenset[str]) -> bool:
+    return isinstance(value, str) and value in choices
+
+
 def _field_text(value: object, *, quoted: bool = True) -> str:
     """Bound YAML collections and handle integers too large to print in decimal."""
     try:
@@ -309,7 +313,7 @@ def _record_kind_error(rec: Any, where: str) -> str:
     if not isinstance(rec, dict):
         return f"{where}: record must be a mapping"
     kind = rec.get("kind")
-    if not isinstance(kind, str) or kind not in RECORD_KINDS:
+    if not _valid_choice(kind, RECORD_KINDS):
         return (
             f"{where}: record kind must be one of {sorted(RECORD_KINDS)} "
             f"(got {_field_text(kind)})"
@@ -452,12 +456,12 @@ def verify_entries(
             seen[eid] = origin or "register"
 
         kind = entry.get("kind")
-        if not isinstance(kind, str) or kind not in ENTRY_KINDS:
+        if not _valid_choice(kind, ENTRY_KINDS):
             errors.append(
                 f"{label}: kind must be one of {sorted(ENTRY_KINDS)} (got {_field_text(kind)})"
             )
         relation = entry.get("relation")
-        valid_relation = isinstance(relation, str) and relation in RELATIONS
+        valid_relation = _valid_choice(relation, RELATIONS)
         if not valid_relation:
             errors.append(
                 f"{label}: relation must be 'equal' or 'absent' (got {_field_text(relation)})"
@@ -493,7 +497,7 @@ def verify_entries(
                     f"{s_label}: party {party!r} is not a component of this project "
                     f"(known: {sorted(known_components)}); use 'external:<system>' for outside systems"
                 )
-            if not isinstance(role, str) or role not in SIDE_ROLES:
+            if not _valid_choice(role, SIDE_ROLES):
                 errors.append(
                     f"{s_label}: role must be one of {sorted(SIDE_ROLES)} (got {_field_text(role)})"
                 )
@@ -676,16 +680,29 @@ def cite_record(
 # ── Rendering for implementers ────────────────────────────────────────
 
 
-def entries_for_party(entries: list[Any], party: str) -> list[BoundaryEntry]:
-    out: list[BoundaryEntry] = []
+def _renderable_entries(entries: list[Any]) -> Iterator[BoundaryEntry]:
+    """Filter only at render time so the gate can still report malformed fields."""
     for raw in entries:
         try:
-            entry = raw if isinstance(raw, BoundaryEntry) else BoundaryEntry.model_validate(raw)
-        except Exception:
+            entry = BoundaryEntry.model_validate(raw)
+        except ValidationError:
             continue
-        if any(side.party == party for side in entry.sides):
-            out.append(entry)
-    return out
+        if not _valid_choice(entry.kind, ENTRY_KINDS) or not _valid_choice(entry.relation, RELATIONS):
+            continue
+        if entry.sides and all(
+            _valid_choice(side.role, SIDE_ROLES)
+            and side.records
+            and all(_valid_choice(rec.kind, RECORD_KINDS) for rec in side.records)
+            for side in entry.sides
+        ):
+            yield entry
+
+
+def entries_for_party(entries: list[Any], party: str) -> list[BoundaryEntry]:
+    return [
+        entry for entry in _renderable_entries(entries)
+        if any(side.party == party for side in entry.sides)
+    ]
 
 
 def render_boundary_identifiers(component_id: str, entries: list[Any]) -> str:
@@ -701,10 +718,8 @@ def render_boundary_identifiers(component_id: str, entries: list[Any]) -> str:
     for entry in mine:
         lines.append(f"- {entry.id} ({entry.kind}, {entry.relation}): {entry.description}")
         for side in entry.sides:
-            cite = ""
-            if side.records:
-                rec = side.records[0]
-                cite = f"{rec.path}:{rec.line}" if rec.kind == "file" else f"{rec.path} [observed]"
+            rec = side.records[0]
+            cite = f"{rec.path}:{rec.line}" if rec.kind == "file" else f"{rec.path} [observed]"
             marker = " <- you" if side.party == component_id else ""
             lines.append(f"    {side.party} {side.role}: {side.value!r}  ({cite}){marker}")
     return "\n".join(lines)
@@ -733,20 +748,15 @@ open question for the owner of that system."""
 
 
 def render_register_for_prompt(entries: list[Any]) -> str:
-    """Render the full register (with records) so authors cite, never retype.
+    """Render register entries with usable fields and records so authors can cite them.
 
     The YAML here is the source of truth for values and digests: an author that
     needs an existing entry copies it verbatim rather than re-deriving it.
     """
-    dumped = []
-    for raw in entries:
-        entry = raw if isinstance(raw, BoundaryEntry) else None
-        if entry is None:
-            try:
-                entry = BoundaryEntry.model_validate(raw)
-            except Exception:
-                continue
-        dumped.append(entry.model_dump(exclude_none=True, exclude_defaults=True))
+    dumped = [
+        entry.model_dump(exclude_none=True, exclude_defaults=True)
+        for entry in _renderable_entries(entries)
+    ]
     if not dumped:
         return ""
     body = yaml.safe_dump({"schema": SCHEMA_ID, "entries": dumped}, sort_keys=False)
