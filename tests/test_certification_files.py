@@ -10,10 +10,11 @@ from pathlib import Path
 import pytest
 from pydantic import TypeAdapter
 
+from pact.certification_files import build_certification_inventory
 from pact.project import ProjectManager
 from pact.schemas import ContractTestSuite
 from tests.test_archive_artifact_sequences import _snapshot
-from tests.test_attempt_diff import _write
+from tests.test_attempt_diff import _OPEN, _intercept, _write
 
 
 VISIBLE = 'def test_count():\n    assert len("gold") == 4\n'
@@ -91,12 +92,16 @@ def _inventory(project: ProjectManager, *component_ids: str):
     return records
 
 
-def _check_hash(records, path: str, contents: bytes):
+def _check_hash(records, path: str, contents: bytes, *, owner: str | None = None):
+    matches = {row for row in records if path in row}
     digests = {
-        field for row in records if path in row
+        field for row in matches
         for field in row if re.fullmatch("[0-9a-f]{64}", field)
     }
-    assert digests == {hashlib.sha256(contents).hexdigest()}, (path, records)
+    expected = hashlib.sha256(contents).hexdigest()
+    assert digests == {expected}, (path, records)
+    if owner is not None:
+        assert matches == {(owner, path, expected)}
 
 
 def test_nested_sources_with_the_same_name_keep_their_own_hashes(project):
@@ -172,6 +177,80 @@ def test_canonical_executables_follow_project_language(project):
     _check_hash(records, "tests/cedar/goodhart/goodhart_test.test.ts", hidden.encode())
 
 
+def test_rust_executables_track_independent_edits(project):
+    # Leave the Python copies in place when switching to the harness's Rust paths.
+    project.config_path.write_text("language: rust\n")
+    visible = "tests/cedar/contract_test.rs"
+    hidden = "tests/cedar/goodhart/goodhart_test.rs"
+    count = b'#[test]\nfn count() { assert_eq!("gold".len(), 4); }\n'
+    sample = b'#[test]\nfn sample() { assert!(!"blue".is_empty()); }\n'
+    contract = _write(project.audit_root, visible, count)
+    goodhart = _write(project.audit_root, hidden, sample)
+
+    before = _inventory(project, "cedar")
+    _check_hash(before, visible, count, owner="audit")
+    _check_hash(before, hidden, sample, owner="audit")
+    assert {row[1] for row in before if row[0] == "audit"} == {visible, hidden}
+
+    changed = count.replace(b"4", b"5")
+    contract.write_bytes(changed)
+    after = _inventory(project, "cedar")
+    _check_hash(after, visible, changed, owner="audit")
+    _check_hash(after, hidden, sample, owner="audit")
+
+    green = sample.replace(b"blue", b"green")
+    goodhart.write_bytes(green)
+    final = _inventory(project, "cedar")
+    _check_hash(final, visible, changed, owner="audit")
+    _check_hash(final, hidden, green, owner="audit")
+
+
+def test_language_is_read_once_for_all_components(project, monkeypatch):
+    config = _write(project.project_dir, "pact.yaml", b"language: python\n")
+    replacement = _write(project.project_dir, "next.yaml", b"language: rust\n")
+    _save_suites(project, "maple")
+    first = project.test_code_path("cedar")
+    reads = []
+
+    def switch_language(path):
+        if path == config:
+            reads.append(path)
+        if path == first:
+            replacement.replace(config)
+
+    _intercept(monkeypatch, _OPEN, switch_language)
+    inventory = build_certification_inventory(project, ["cedar", "maple"])
+
+    assert not replacement.exists()
+    assert reads == [config]
+    assert set(inventory["audit"]) == {
+        "tests/cedar/contract_test.py", "tests/cedar/goodhart/goodhart_test.py",
+        "tests/maple/contract_test.py", "tests/maple/goodhart/goodhart_test.py",
+    }
+
+    # The next scan sees Rust. Stale Python files cannot satisfy missing Rust suites.
+    refreshed = build_certification_inventory(project, ["cedar"])
+    assert reads == [config, config]
+    assert refreshed["audit"] == {}
+    assert set(refreshed["missing"]["cedar"]) == {"visible", "goodhart"}
+
+
+def test_config_replaced_by_link_on_open_is_rejected(tmp_path, monkeypatch):
+    project = ProjectManager(tmp_path / "code", audit_dir=tmp_path / "audit")
+    config = _write(project.project_dir, "pact.yaml", b"language: python\n")
+    other = _write(project.audit_root, "pact.yaml", b"language: rust\n")
+
+    def replace_config(path):
+        if path == config and not path.is_symlink():
+            config.unlink()
+            config.symlink_to(other)
+
+    _intercept(monkeypatch, _OPEN, replace_config)
+    with pytest.raises(OSError):
+        build_certification_inventory(project, ["cedar"])
+    assert config.is_symlink()
+
+
 def test_split_roots_use_audit_tests_and_code_implementation(tmp_path):
     project = ProjectManager(tmp_path / "code", audit_dir=tmp_path / "audit")
     _save_suites(project, "cedar")
@@ -183,9 +262,9 @@ def test_split_roots_use_audit_tests_and_code_implementation(tmp_path):
 
     records = _inventory(project, "cedar")
 
-    _check_hash(records, "src/cedar/color.py", b"gold")
-    _check_hash(records, "tests/cedar/contract_test.py", VISIBLE.encode())
-    _check_hash(records, "tests/cedar/goodhart/goodhart_test.py", HIDDEN.encode())
+    _check_hash(records, "src/cedar/color.py", b"gold", owner="code")
+    _check_hash(records, "tests/cedar/contract_test.py", VISIBLE.encode(), owner="audit")
+    _check_hash(records, "tests/cedar/goodhart/goodhart_test.py", HIDDEN.encode(), owner="audit")
 
 
 def test_only_supplied_components_contribute_files(project):

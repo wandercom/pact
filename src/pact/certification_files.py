@@ -5,9 +5,12 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import TypedDict
+from typing import BinaryIO, TypedDict
+
+import yaml
 
 from pact.project import (
     FileFingerprint,
@@ -26,7 +29,9 @@ class CertificationInventory(TypedDict):
     missing: dict[str, list[str]]
 
 
-def _digest(root: Path, path: Path, expected: FileFingerprint) -> str:
+@contextmanager
+def _open_input(root: Path, path: Path, expected: FileFingerprint) -> Iterator[BinaryIO]:
+    """Read the indexed file through its owning root without following links."""
     def opener(name: str, flags: int) -> int:
         # A parent can become a link during discovery, before the fingerprint
         # is taken. Open each segment relative to the last pinned directory.
@@ -48,9 +53,29 @@ def _digest(root: Path, path: Path, expected: FileFingerprint) -> str:
                 raise ImplementationChanged(f"Certification input changed: {path}")
 
         verify()
-        digest = hashlib.file_digest(source, "sha256").hexdigest()
-        verify()
-        return digest
+        try:
+            yield source
+        finally:
+            verify()
+
+
+def _digest(root: Path, path: Path, expected: FileFingerprint) -> str:
+    with _open_input(root, path, expected) as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def _test_extension(project: ProjectManager) -> str:
+    """Match select_test_files without reopening pact.yaml for each suite."""
+    config = project.config_path
+    try:
+        info = config.lstat()
+    except FileNotFoundError:
+        return ".py"
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("pact.yaml must be a regular file inside the project directory")
+    with _open_input(project.project_dir, config, _fingerprint(info)) as source:
+        raw = yaml.safe_load(source) or {}
+    return {"typescript": ".test.ts", "rust": ".rs"}.get(raw.get("language"), ".py")
 
 
 def _implementation_hashes(root: Path, component: Path) -> dict[str, str]:
@@ -86,7 +111,7 @@ def build_certification_inventory(
     project: ProjectManager,
     component_ids: Iterable[str],
 ) -> CertificationInventory:
-    """Hash implementation files and the two executables used by certify().
+    """Hash implementation files and the canonical visible and Goodhart tests.
 
     The code map covers regular implementation files except Python bytecode
     and its cache directories. The audit map uses canonical test paths even
@@ -102,7 +127,9 @@ def build_certification_inventory(
     if isinstance(component_ids, str):
         component_ids = (component_ids,)
 
-    for cid in sorted(set(component_ids)):
+    planned = sorted(set(component_ids))
+    test_ext = _test_extension(project) if planned else ""
+    for cid in planned:
         component = Path(cid)
         if (
             not component.parts or component.is_absolute()
@@ -116,15 +143,10 @@ def build_certification_inventory(
         if not sources:
             absent.append("implementation")
 
-        # Both canonical path helpers consult the code repository's pact.yaml.
-        config = project.config_path.resolve()
-        if not config.is_relative_to(project.project_dir) or (
-            config.exists() and not config.is_file()
-        ):
-            raise ValueError("pact.yaml must be a regular file inside the project directory")
+        tests = project.audit_root / "tests" / component
         for kind, path in (
-            ("visible", project.test_code_path(cid)),
-            ("goodhart", project.goodhart_test_code_path(cid)),
+            ("visible", tests / f"contract_test{test_ext}"),
+            ("goodhart", tests / "goodhart" / f"goodhart_test{test_ext}"),
         ):
             relative = path.relative_to(project.audit_root)
             digest = _test_digest(project.audit_root, path)
