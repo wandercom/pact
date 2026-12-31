@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from typing import Literal
+from unicodedata import category
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
@@ -92,6 +93,32 @@ class ArchitectureLaws(BaseModel):
     laws: list[ArchitectureLaw] = Field(default_factory=list)
 
 
+# Unicode opening and closing punctuation, including paired quotation marks.
+_OPENING_PUNCTUATION = {"Ps", "Pi"}
+_CLOSING_PUNCTUATION = {"Pe", "Pf"}
+
+
+def _operand_gap(match: re.Match[str]) -> str:
+    """Remove padding inside groups and between a number and its sign or unit."""
+    left = match.string[match.start() - 1]
+    right = match.string[match.end()]
+    if left in "<>=" or right in "<>=" or match.string.startswith("->", match.end()):
+        return match[0]
+    if category(left) in _OPENING_PUNCTUATION or left in "+-−±":
+        return ""
+    if category(right) in _CLOSING_PUNCTUATION or right in "%‰":
+        return ""
+    # A currency symbol can prefix an amount or follow its digits.
+    if category(left) == "Sc" or (left.isdigit() and category(right) == "Sc"):
+        return ""
+    return match[0]
+
+
+def _has_operand(token: str) -> bool:
+    """Check for a word, number or symbol such as ✓ or ∞ within the delimiters."""
+    return any(c.isalnum() or c in "_∞" or category(c) == "So" for c in token)
+
+
 def _validate_gate_text(value: str, info: ValidationInfo) -> str:
     text = value.strip()
     if not text or text.casefold() in {"todo", "tbd", "fixme", "na", "n/a", "placeholder"}:
@@ -101,13 +128,25 @@ def _validate_gate_text(value: str, info: ValidationInfo) -> str:
 
     operators: set[int] = set()
     if info.field_name in {"description", "rule"}:
-        # Require a word or number on each side. The lookahead lets chained
-        # comparisons share an operand, as in "low < value > high".
+        # Strip padding inside a quoted operand or a quoted prompt. Don't
+        # pair apostrophes across comparisons such as "x' < 0 when y' > 1".
+        text = re.sub(
+            r"""(['"`])([^<>'"`]*|\s*<[^'"`]*>\s*)\1(?!\w)""",
+            lambda m: m[1] + m[2].strip() + m[1],
+            text,
+        )
+        # Match "( value )" like "(value)" without changing the field.
+        text = re.sub(r"(?<=\S)\s+(?=\S)", _operand_gap, text)
+
+        # The lookahead lets chained comparisons share an operand.
         for match in re.finditer(r"(?<!\S)(\S+)\s+([<>]=?|->|=>)(?=\s+(\S+))", text):
             left, _, right = match.groups()
-            if left[-1] in "([{" or right[0] in ")]}":
+            if (
+                category(left[-1]) in _OPENING_PUNCTUATION
+                or category(right[0]) in _CLOSING_PUNCTUATION
+            ):
                 continue
-            if re.search(r"\w", left) and re.search(r"\w", right):
+            if _has_operand(left) and _has_operand(right):
                 operators.add(match.start(2))
 
     # Track a prompt separately so an inner comparison cannot consume its
