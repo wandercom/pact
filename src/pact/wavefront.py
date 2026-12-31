@@ -42,14 +42,43 @@ PHASE_ORDER = [
 ]
 
 
-@dataclass
+@dataclass(frozen=True)
+class _Progress:
+    """Publish a phase and its detached contract snapshot in one write."""
+    phase: ComponentPhase = ComponentPhase.PENDING
+    contract: ComponentContract | None = None
+
+
+@dataclass(init=False)
 class ComponentState:
     """Tracks a single component's phase progress."""
     component_id: str
-    current_phase: ComponentPhase = ComponentPhase.PENDING
-    is_leaf: bool = True
-    dependencies: list[str] = field(default_factory=list)
-    children: list[str] = field(default_factory=list)
+    is_leaf: bool
+    dependencies: list[str]
+    children: list[str]
+    _progress: _Progress = field(repr=False)
+
+    def __init__(
+        self,
+        component_id: str,
+        current_phase: ComponentPhase = ComponentPhase.PENDING,
+        is_leaf: bool = True,
+        dependencies: list[str] | None = None,
+        children: list[str] | None = None,
+    ):
+        self.component_id = component_id
+        self.is_leaf = is_leaf
+        self.dependencies = dependencies if dependencies is not None else []
+        self.children = children if children is not None else []
+        self._progress = _Progress(current_phase)
+
+    @property
+    def current_phase(self) -> ComponentPhase:
+        return self._progress.phase
+
+    @current_phase.setter
+    def current_phase(self, phase: ComponentPhase) -> None:
+        self._progress = _Progress(phase, self._progress.contract)
 
 
 class WavefrontScheduler:
@@ -67,7 +96,6 @@ class WavefrontScheduler:
         self.max_concurrent = max_concurrent
         self.states: dict[str, ComponentState] = {}
         self._advance_lock = Lock()
-        self._contracts: dict[str, ComponentContract | None] = {}
 
         # Initialize component states from tree
         for node_id, node in tree.nodes.items():
@@ -75,7 +103,6 @@ class WavefrontScheduler:
             # For tree-based deps: leaves depend on nothing, parents depend on children
             self.states[node_id] = ComponentState(
                 component_id=node_id,
-                current_phase=ComponentPhase.PENDING,
                 is_leaf=len(node.children) == 0,
                 dependencies=[],  # Set externally via set_dependencies
                 children=list(node.children),
@@ -151,21 +178,18 @@ class WavefrontScheduler:
                 phase = ComponentPhase.COMPLETE
 
         with self._advance_lock:
+            progress = state._progress
             # Bind even out-of-order progress to the active contract. Only a
             # contract completion can start a new revision after that.
-            if phase == ComponentPhase.CONTRACT or component_id not in self._contracts:
+            if phase == ComponentPhase.CONTRACT or progress.phase == ComponentPhase.PENDING:
                 node = self.tree.nodes.get(component_id)
                 contract = node.contract if node else None
-                if (
-                    component_id not in self._contracts
-                    or contract != self._contracts[component_id]
-                ):
+                if contract != progress.contract:
                     snapshot = contract.model_copy(deep=True) if contract is not None else None
-                    state.current_phase = phase
-                    self._contracts[component_id] = snapshot
+                    state._progress = _Progress(phase, snapshot)
                     return
 
-            if PHASE_ORDER.index(phase) > PHASE_ORDER.index(state.current_phase):
+            if PHASE_ORDER.index(phase) > PHASE_ORDER.index(progress.phase):
                 state.current_phase = phase
 
     def is_complete(self) -> bool:

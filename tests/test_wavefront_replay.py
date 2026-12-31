@@ -1,7 +1,6 @@
 """Regression tests for replaying wavefront completions."""
 import random
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
 
 import pytest
 
@@ -194,9 +193,7 @@ def test_nested_edit_without_version_change():
     _check(ws, "complete", "contract", [("display", "test")])
 
 
-def test_interrupted_leaf_retry(monkeypatch):
-    events = START + TESTS + [("times", "implement")]
-    ws = _load(START + TESTS)
+def _interrupt_after_publication(monkeypatch, ws, phase):
     original = ComponentState.__setattr__
 
     class Interrupted(Exception):
@@ -204,7 +201,7 @@ def test_interrupted_leaf_retry(monkeypatch):
 
     def interrupt(state, name, value):
         original(state, name, value)
-        if name == "current_phase" and state is ws.states["times"]:
+        if state is ws.states["times"]:
             raise Interrupted
 
     class InterruptPublication(dict):
@@ -217,11 +214,32 @@ def test_interrupted_leaf_retry(monkeypatch):
     ws.states = InterruptPublication(ws.states)
     with monkeypatch.context() as patch:
         patch.setattr(ComponentState, "__setattr__", interrupt)
-        try:
-            ws.advance("times", "implement")
-        except Interrupted:
-            pass
+        with pytest.raises(Interrupted):
+            ws.advance("times", phase)
     ws.states = dict(ws.states)
+
+
+def test_interrupted_contract_then_rollback(monkeypatch):
+    ws = _load(START + TESTS + IMPLEMENT)
+    node = ws.tree.nodes["times"]
+    original = node.contract
+    node.contract = _contract("times", "departure")
+    _interrupt_after_publication(monkeypatch, ws, "contract")
+    _check(ws, "contract", "complete", [("times", "test")])
+
+    # Finish the replacement, then restore the original at the same version.
+    ws.advance("times", "test")
+    ws.advance("times", "implement")
+    _check(ws, "complete", "complete", [])
+    node.contract = original
+    ws.advance("times", "contract")
+    _check(ws, "contract", "complete", [("times", "test")])
+
+
+def test_interrupted_leaf_retry(monkeypatch):
+    events = START + TESTS + [("times", "implement")]
+    ws = _load(START + TESTS)
+    _interrupt_after_publication(monkeypatch, ws, "implement")
     assert ws.states["times"].current_phase in (
         ComponentPhase.IMPLEMENT, ComponentPhase.COMPLETE,
     )
@@ -287,21 +305,21 @@ def test_concurrent_dependency_update(monkeypatch):
     tree = _make_tree([("stops", "", []), ("times", "", [])])
     tree.nodes["times"].contract = _contract("times")
     ws = WavefrontScheduler(tree)
-    publish = Event()
-    updated = Event()
+    updated = False
     original = ComponentState.__setattr__
 
     def interleave():
-        # A scheduler lock may serialize the calls instead.
-        publish.set()
-        updated.wait(timeout=1)
+        nonlocal updated
+        setter = pool.submit(ws.set_dependencies, "times", ["stops"])
+        setter.result(timeout=5)
+        assert ws.states["times"].current_phase == ComponentPhase.PENDING
+        assert ws.states["times"].dependencies == ["stops"]
+        updated = True
 
     def update(state, name, value):
-        if name == "current_phase" and state is ws.states["times"]:
+        if name != "dependencies" and state is ws.states["times"]:
             interleave()
         original(state, name, value)
-
-    monkeypatch.setattr(ComponentState, "__setattr__", update)
 
     class InterleavedStates(dict):
         def __setitem__(self, key, state):
@@ -310,19 +328,12 @@ def test_concurrent_dependency_update(monkeypatch):
                 interleave()
             super().__setitem__(key, state)
 
-    def set_dependencies():
-        publish.wait()
-        ws.set_dependencies("times", ["stops"])
-        updated.set()
-
-    ws.states = InterleavedStates(ws.states)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        setter = pool.submit(set_dependencies)
-        try:
-            ws.advance("times", "contract")
-        finally:
-            publish.set()
-        setter.result()
+    with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as patch:
+        patch.setattr(ComponentState, "__setattr__", update)
+        ws.states = InterleavedStates(ws.states)
+        ws.advance("times", "contract")
+        assert updated
+    ws.states = dict(ws.states)
     ws.advance("times", "test")
     assert ws.states["times"].dependencies == ["stops"]
     assert ws.compute_ready_set() == [("stops", "contract")]
