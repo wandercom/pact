@@ -1575,8 +1575,7 @@ async def cmd_interview(args: argparse.Namespace) -> int:
             sops,
             readiness_profile=project_config.readiness,
         )
-        if not result.questions:
-            result.approved = True
+        result.approved = not result.questions
         try:
             project.save_interview(result, expected=version)
         except InterviewConflict as exc:

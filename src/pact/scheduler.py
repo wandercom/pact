@@ -57,6 +57,8 @@ from pact.schemas import ComponentTask, DecompositionTree, InterviewResult, RunS
 
 logger = logging.getLogger(__name__)
 
+INTERVIEW_PAUSE = "Interview questions pending"
+
 # ── Phase Classification ──────────────────────────────────────────
 
 PLANNING_PHASES = {"interview", "shape", "decompose", "diagnose"}
@@ -583,8 +585,7 @@ class Scheduler:
                 processing_register=config_register,
                 readiness_profile=self.project_config.readiness,
             )
-            if not result.questions:
-                result.approved = True
+            result.approved = not result.questions
             try:
                 self.project.save_interview(result, expected=version)
             except InterviewConflict as exc:
@@ -619,10 +620,10 @@ class Scheduler:
         if result and result.processing_register:
             state.processing_register = result.processing_register
         if not result or not result.approved:
-            state.pause("Interview questions pending — waiting for user answers")
+            state.pause(f"{INTERVIEW_PAUSE} — waiting for user answers")
             return state
 
-        if state.status == "paused" and state.pause_reason.startswith("Interview questions pending"):
+        if state.status == "paused" and state.pause_reason.startswith(INTERVIEW_PAUSE):
             state.status = "active"
             state.pause_reason = ""
         advance_phase(state)

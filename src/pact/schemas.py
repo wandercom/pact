@@ -8,10 +8,11 @@ single source of truth for all inter-agent communication.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self, SupportsIndex
 from uuid import uuid4
 
 import json as _json
@@ -396,6 +397,7 @@ class TestResults(BaseModel):
 
 class AnswerSource(StrEnum):
     """Where an answer came from — provenance tracking."""
+    UNKNOWN = "unknown"
     USER_INTERACTIVE = "user_interactive"
     AUTO_ASSUMPTION = "auto_assumption"
     INTEGRATION_SLACK = "integration_slack"
@@ -427,6 +429,26 @@ class _QuestionText(str):
 
 class _QuestionList(list[str]):
     """Bare strings inserted into this list are new, even after a clear."""
+
+    def insert(self, index: SupportsIndex, text: str, /) -> None:
+        # A move (pop then insert) keeps the ID. A copy must not take the
+        # original's ID, even if inserted before it.
+        if isinstance(text, _QuestionText) and any(
+            isinstance(q, _QuestionText) and q.row_id == text.row_id for q in self
+        ):
+            text = str(text)
+        super().insert(index, text)
+
+    def append(self, text: str, /) -> None:
+        self.insert(len(self), text)
+
+    def extend(self, texts: Iterable[str], /) -> None:
+        for text in list(texts):
+            self.append(text)
+
+    def __iadd__(self, texts: Iterable[str]) -> Self:
+        self.extend(texts)
+        return self
 
 
 def _legacy_row_id(identifier: str, rows: list[QuestionRow]) -> str | None:
@@ -466,22 +488,25 @@ def _ordered_matches(left: list[str], right: list[str]) -> dict[int, int]:
     return {i: j for i, j in first.items() if last.get(i) == j}
 
 
-def _match_question_rows(rows: list[QuestionRow], questions: list[str]) -> dict[int, QuestionRow]:
-    """Match surviving rows, including drafts edited as plain lists of strings."""
+def _match_question_rows(
+    rows: list[QuestionRow], questions: list[str],
+) -> tuple[dict[int, QuestionRow], set[str]]:
+    """Return known survivors and texts with unresolved old occurrences."""
     if not rows:
-        return {}
+        return {}, set()
     if isinstance(questions, _QuestionList) or any(isinstance(q, _QuestionText) for q in questions):
         by_id = {row.id: row for row in rows}
         counts = Counter(q.row_id for q in questions if isinstance(q, _QuestionText))
+        unresolved = {row.text for row in rows if counts[row.id] > 1}
         return {
             i: by_id[q.row_id] for i, q in enumerate(questions)
             if isinstance(q, _QuestionText) and counts[q.row_id] == 1
             and q.row_id in by_id and by_id[q.row_id].text == q
-        }
+        }, unresolved
 
     before = [row.text for row in rows]
     if before == questions:
-        return dict(enumerate(rows))
+        return dict(enumerate(rows)), set()
 
     # Distinct questions can move freely. For duplicates without explicit
     # identities, check both deletions and insertions for an unambiguous fit.
@@ -490,7 +515,10 @@ def _match_question_rows(rows: list[QuestionRow], questions: list[str]) -> dict[
     matched = {i: unique[q] for i, q in enumerate(questions) if q in unique}
     matched.update({i: rows[j] for i, j in _ordered_matches(questions, before).items()})
     matched.update({i: rows[j] for j, i in _ordered_matches(before, questions).items()})
-    return matched
+    # An unmatched new copy could be any unmatched old copy of that text.
+    # Preserve this uncertainty across saves instead of guessing a source.
+    retained = {row.id for row in matched.values()}
+    return matched, {row.text for row in rows if row.id not in retained}
 
 
 InterviewVersion = tuple[Path, bytes | None]
@@ -524,10 +552,10 @@ class InterviewResult(BaseModel):
 
     def bind_questions(self, *, original: list[QuestionRow] | None = None) -> None:
         """Carry identities through edits and bind any newly supplied audits."""
-        matched = _match_question_rows(self.question_rows, self.questions)
+        matched, unresolved = _match_question_rows(self.question_rows, self.questions)
         counts = Counter(row.id for row in self.question_rows)
         rows = []
-        texts = _QuestionList()
+        texts = []
         for i, q in enumerate(self.questions):
             row = matched.get(i)
             if row is None or not row.id or counts[row.id] != 1:
@@ -536,14 +564,32 @@ class InterviewResult(BaseModel):
             text = _QuestionText(q)
             text.row_id = row.id
             texts.append(text)
-        self.questions = texts
-        self.question_rows = rows
 
+        unplaced = set()
         for i, audit in enumerate(self.audited_answers):
             if not audit.row_id:
                 row_id = _legacy_row_id(audit.question_id, original or rows)
                 if row_id:
                     self.audited_answers[i] = audit.model_copy(update={"row_id": row_id})
+                elif not self.question_rows:
+                    # A legacy file may have lost a copy before its first
+                    # load. A position past the end makes the remaining
+                    # attribution for that value uncertain.
+                    unplaced.add(audit.answer)
+
+        if unresolved or unplaced:
+            for i, row in enumerate(rows):
+                answer = self.user_answers.get(row.text)
+                if answer is not None and (
+                    answer in unplaced or (i not in matched and row.text in unresolved)
+                ):
+                    self.audited_answers.append(AuditedAnswer(
+                        question_id=f"q_{i:03d}", row_id=row.id, answer=answer,
+                        source=AnswerSource.UNKNOWN, confidence=0.0,
+                    ))
+
+        self.questions = _QuestionList(texts)
+        self.question_rows = rows
 
     def current_audits(self) -> list[AuditedAnswer]:
         """Use the latest record for each surviving row only while its answer matches."""

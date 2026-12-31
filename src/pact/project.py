@@ -63,7 +63,7 @@ import shutil
 import stat
 from datetime import datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkstemp
 from typing import TYPE_CHECKING, Callable
 from uuid import uuid4
 
@@ -79,7 +79,6 @@ from pact.config import (
     load_project_config,
     resolve_environment,
 )
-from pact.readiness import _atomic_write_text
 from pact.schemas import (
     CertificationArtifact,
     ComponentContract,
@@ -838,10 +837,16 @@ class ProjectManager:
         Loaded drafts carry their own snapshot. Generation supplies the one
         taken before calling the agent, even when no interview existed.
         """
-        source = expected or result._source
-        version = source or self.interview_version()
-        path, original = version
-        if path != self.interview_path.resolve():
+        path = self.interview_path.resolve()
+        version = expected or result._source
+        if version is None:
+            # Without a read-time snapshot we can only create a new draft.
+            # A detached revision must not resurrect a deleted interview.
+            if result.revision:
+                raise InterviewConflict()
+            version = (path, None)
+        destination, original = version
+        if path != destination:
             raise InterviewConflict()
 
         # Stage edits separately so failed writes leave the caller's draft
@@ -868,14 +873,20 @@ class ProjectManager:
                 or not os.path.samestat(os.fstat(fd), path.parent.stat())
             ):
                 raise InterviewConflict()
-            # A draft reconstructed from JSON retains its revision but not
-            # the private byte snapshot. Don't treat it as a fresh replacement.
-            if source is None and result.revision:
-                current = self.load_interview(version)
-                if not current or current.revision != result.revision:
-                    raise InterviewConflict()
 
-            _atomic_write_text(path, data)
+            # Publish with the existing mode already set so shared readers
+            # never see a private replacement, even briefly.
+            temp_fd, name = mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+            try:
+                with os.fdopen(temp_fd, "wb") as pending:
+                    pending.write(data)
+                    pending.flush()
+                    if original is not None:
+                        os.fchmod(pending.fileno(), stat.S_IMODE(path.stat().st_mode))
+                    os.fsync(pending.fileno())
+                os.replace(name, path)
+            finally:
+                Path(name).unlink(missing_ok=True)
         finally:
             os.close(fd)
 

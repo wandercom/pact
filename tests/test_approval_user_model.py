@@ -10,6 +10,7 @@ import multiprocessing as mp
 import os
 import random
 import re
+import stat
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -20,7 +21,7 @@ from pact import cli
 from pact.budget import BudgetTracker
 from pact.config import GlobalConfig, ProjectConfig
 from pact.daemon import Daemon
-from pact.project import ProjectManager
+from pact.project import InterviewConflict, ProjectManager
 from pact.scheduler import Scheduler
 from pact.schemas import AnswerSource, AuditedAnswer, InterviewResult
 from tests.test_project import tmp_project as tmp_project
@@ -138,6 +139,92 @@ def test_audits_follow_surviving_questions(tmp_project, capsys, edit, sources, l
     assert [a.question_id for a in rows] == [f"q_{i:03d}" for i in range(len(expected))]
     for index, details in survivors.items():
         assert _details(rows[index]) == details
+
+
+def _edit_serialized_questions(pm, before, remove, history):
+    # The editor only sees JSON strings, never the in-memory question IDs.
+    write_json(pm.interview_path, {
+        "questions": before, "user_answers": {"Ink?": "blue"},
+        "audited_answers": [
+            audit.model_dump(mode="json", exclude={"row_id"})
+            for audit in (_audit(0, USER), _audit(len(before) - 1, AUTO))
+        ],
+    })
+    if history == "saved":
+        pm.save_interview(_load(pm))
+    edited = json.loads(pm.interview_path.read_bytes())
+    edited["questions"].pop(remove)
+    if history == "legacy":
+        # Apply a plain list to the original pre-migration draft.
+        draft = _load(pm)
+        draft.questions = edited["questions"]
+        pm.save_interview(draft)
+    else:
+        # Edit the file before Pact gets to read the revised questions.
+        write_json(pm.interview_path, edited)
+
+
+@pytest.mark.parametrize("history", ["saved", "legacy"])
+@pytest.mark.parametrize("remove_first", [True, False])
+def test_serialized_edit_uses_unchanged_anchor(tmp_project, capsys, remove_first, history):
+    before = ["Ink?", "Finish?", "Ink?"]
+    after = before[1:] if remove_first else before[:-1]
+    _edit_serialized_questions(tmp_project, before, 0 if remove_first else -1, history)
+    saved, rows = _approve_twice(tmp_project, capsys)
+    assert saved.questions == after
+    survivor = _audit(2, AUTO) if remove_first else _audit(0, USER)
+    assert _details(rows[after.index("Ink?")]) == _details(survivor)
+
+
+@pytest.mark.parametrize("history", ["saved", "legacy", "before_first_load"])
+def test_serialized_edit_does_not_guess_between_identical_rows(tmp_project, capsys, history):
+    pm = tmp_project
+    _edit_serialized_questions(pm, ["Ink?", "Ink?"], 0, history)
+    # The ambiguity must survive another save as well as direct approval.
+    draft = _load(pm)
+    draft.questions.append("Finish?")
+    pm.save_interview(draft)
+    cli.cmd_approve(_args(pm))
+    output = capsys.readouterr().out
+    saved = _load(pm)
+    assert saved.approved
+    assert saved.user_answers["Ink?"] == "blue"
+    audit = saved.audited_answers[0]
+    assert audit.question_id == "q_000"
+    assert audit.source.value == "unknown"
+    assert audit.confidence == 0.0
+    assert audit.timestamp not in (_audit(0, USER).timestamp, _audit(1, AUTO).timestamp)
+    assert 'Q: "Ink?" -> [unknown] "blue"' in output
+    committed = pm.interview_path.read_bytes()
+    cli.cmd_approve(_args(pm))
+    assert pm.interview_path.read_bytes() == committed
+
+
+@pytest.mark.parametrize("edit", ["append", "prepend", "extend_from_reload"])
+def test_copying_a_question_keeps_the_original_audit(tmp_project, edit):
+    pm = tmp_project
+    pm.save_interview(InterviewResult(
+        questions=["Ink?"], user_answers={"Ink?": "blue"}, audited_answers=[_audit(0, AUTO)],
+    ))
+    draft = _load(pm)
+    original_id = draft.question_rows[0].id
+    if edit == "prepend":
+        draft.questions.insert(0, draft.questions[0])
+    elif edit == "extend_from_reload":
+        draft.questions.extend(_load(pm).questions)
+    else:
+        draft.questions.append(draft.questions[0])
+    pm.save_interview(draft)
+    saved = _load(pm)
+    assert saved.questions == ["Ink?", "Ink?"]
+    original = 1 if edit == "prepend" else 0
+    assert saved.question_rows[original].id == original_id
+    assert saved.question_rows[1 - original].id != original_id
+    assert len(saved.audited_answers) == 1
+    audit = saved.audited_answers[0]
+    assert audit.row_id == original_id
+    assert audit.question_id == f"q_{original:03d}"
+    assert _details(audit) == _details(_audit(0, AUTO))
 
 
 @pytest.mark.parametrize("edit", [
@@ -391,6 +478,43 @@ def test_open_reader_keeps_original_document_during_save(tmp_project):
     assert json.loads(pm.interview_path.read_bytes())["user_answers"] == {"Ink?": "amber"}
 
 
+def test_deserialized_legacy_draft_cannot_replace_a_winner(tmp_project):
+    pm = tmp_project
+    write_json(pm.interview_path, {"questions": ["Ink?"], "assumptions": ["blue"]})
+    stale = InterviewResult.model_validate_json(pm.interview_path.read_bytes())
+    winner = _commit_amber(pm, approved=True)
+    stale.user_answers["Ink?"] = "blue"
+    stale.approved = True
+    with pytest.raises(InterviewConflict):
+        pm.save_interview(stale)
+    assert pm.interview_path.read_bytes() == winner
+
+
+def test_interview_replacement_preserves_shared_file_mode(tmp_project):
+    pm = tmp_project
+    pm.save_interview(_draft())
+    pm.interview_path.chmod(0o664)
+    draft = _load(pm)
+    draft.user_answers["Ink?"] = "amber"
+    pm.save_interview(draft)
+    assert stat.S_IMODE(pm.interview_path.stat().st_mode) == 0o664
+    assert _load(pm).user_answers == {"Ink?": "amber"}
+
+
+def test_interrupted_replacement_leaves_draft_retryable(tmp_project):
+    pm = tmp_project
+    pm.save_interview(_draft())
+    before = snapshot(pm.project_dir)
+    draft = _load(pm)
+    draft.user_answers["Ink?"] = "amber"
+    with patch.object(os, "replace", side_effect=OSError("publication failed")):
+        with pytest.raises(OSError, match="publication failed"):
+            pm.save_interview(draft)
+    assert snapshot(pm.project_dir) == before
+    pm.save_interview(draft)
+    assert _load(pm).user_answers == {"Ink?": "amber"}
+
+
 def _write_from_code_root(code, audit, pipe):
     pm = ProjectManager(code, audit_dir=audit)
     acquire = _nonblocking(fcntl.flock)
@@ -584,6 +708,23 @@ def test_generation_saves_current_draft(tmp_project, generation, writer):
 
 
 @pytest.mark.parametrize("writer", ["cli", "scheduler"])
+@pytest.mark.parametrize("questions", [["Ink?"], []], ids=["pending", "empty"])
+def test_generated_approval_depends_on_final_questions(tmp_project, generation, writer, questions):
+    pm = tmp_project
+    pm.save_state(pm.create_run())
+    generation.return_value = InterviewResult(questions=questions, approved=bool(questions))
+    if writer == "cli":
+        assert asyncio.run(cli.cmd_interview(_args(pm))) == 0
+    else:
+        state = asyncio.run(_scheduler(pm).run_once())
+        assert state.phase == ("interview" if questions else "shape")
+        assert state.status == ("paused" if questions else "active")
+    saved = _load(pm)
+    assert saved.questions == questions
+    assert saved.approved is (not questions)
+
+
+@pytest.mark.parametrize("writer", ["cli", "scheduler"])
 @pytest.mark.parametrize("approved", [False, True])
 @pytest.mark.parametrize("missing", [False, True])
 def test_generation_cannot_replace_newer_interview(
@@ -619,12 +760,16 @@ def test_generation_cannot_replace_newer_interview(
     assert pm.interview_path.read_bytes() == winner
 
 
-def _poll(pm):
+def _polling_daemon(pm, attempts=1):
     scheduler = _scheduler(pm)
-    daemon = Daemon(
+    return Daemon(
         pm, scheduler, event_bus=scheduler.event_bus,
-        poll_integrations=True, poll_interval=0, max_poll_attempts=1,
+        poll_integrations=True, poll_interval=0, max_poll_attempts=attempts,
     )
+
+
+def _poll(pm):
+    daemon = _polling_daemon(pm)
     with patch("pact.human.context.check_for_human_response", return_value="blue") as response:
         result = asyncio.run(daemon._poll_integrations_loop())
     response.assert_awaited_once()
@@ -636,6 +781,88 @@ def test_poll_commits_when_draft_is_current(paused):
     saved = _load(paused)
     assert saved.approved
     assert saved.user_answers == {"Ink?": "blue"}
+
+
+@pytest.mark.parametrize("replies", [["blue", "blue", "matte"], ["blue", "blue"]])
+def test_poll_waits_for_distinct_replies(paused, replies):
+    draft = _load(paused)
+    draft.questions.append("Finish?")
+    paused.save_interview(draft)
+    daemon = _polling_daemon(paused, attempts=len(replies))
+    with patch("pact.human.context.check_for_human_response", side_effect=replies) as poll:
+        result = asyncio.run(daemon._poll_integrations_loop())
+    assert poll.await_count == len(replies)
+    saved = _load(paused)
+    if "matte" in replies:
+        assert result == "approved"
+        assert saved.approved
+        assert saved.user_answers == {"Ink?": "blue", "Finish?": "matte"}
+    else:
+        assert result is None
+        assert not saved.approved
+        assert saved.user_answers == {"Ink?": "blue"}
+
+
+def test_poll_rechecks_version_after_partial_answer(paused):
+    draft = _load(paused)
+    draft.questions.append("Finish?")
+    paused.save_interview(draft)
+    daemon = _polling_daemon(paused, attempts=2)
+    winner = None
+
+    async def reply(event_bus):
+        nonlocal winner
+        current = _load(paused)
+        if not current.user_answers:
+            return "blue"
+        assert current.user_answers == {"Ink?": "blue"}
+        assert not current.approved
+        current.user_answers["Ink?"] = "amber"
+        current.questions.append("Paper?")
+        paused.save_interview(current)
+        winner = paused.interview_path.read_bytes()
+        return "matte"
+
+    with patch("pact.human.context.check_for_human_response", reply):
+        assert asyncio.run(daemon._poll_integrations_loop()) is None
+    assert winner is not None
+    assert paused.interview_path.read_bytes() == winner
+
+
+@pytest.mark.parametrize("phase,reason,signal", [
+    ("implement", "Review required", "resume"),
+    ("interview", "External dependency unavailable", "resume"),
+    ("interview", "Interview questions pending", None),
+])
+def test_poll_without_interview_resumes_only_general_pauses(tmp_project, phase, reason, signal):
+    state = tmp_project.create_run()
+    state.phase = phase
+    state.pause(reason)
+    tmp_project.save_state(state)
+    assert _poll(tmp_project) == signal
+    assert not tmp_project.interview_path.exists()
+
+
+@pytest.mark.parametrize("fifo", [None, "shutdown"])
+def test_simultaneous_fifo_and_poll_prefer_a_signal(paused, fifo):
+    daemon = _polling_daemon(paused)
+    replied = asyncio.Event()
+
+    async def read_fifo():
+        await replied.wait()
+        return fifo
+
+    async def reply(event_bus):
+        replied.set()
+        return "blue"
+
+    with (
+        patch.object(daemon, "_fifo_read_async", read_fifo),
+        patch("pact.human.context.check_for_human_response", reply),
+    ):
+        result = asyncio.run(daemon._wait_for_signal())
+    assert _load(paused).approved
+    assert result == (fifo or "approved")
 
 
 @pytest.mark.parametrize("approved", [False, True])

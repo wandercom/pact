@@ -26,7 +26,7 @@ from pathlib import Path
 
 from pact.events import EventBus
 from pact.project import InterviewConflict, ProjectManager
-from pact.scheduler import Scheduler
+from pact.scheduler import INTERVIEW_PAUSE, Scheduler
 from pact.schemas import RunState
 
 logger = logging.getLogger(__name__)
@@ -303,7 +303,9 @@ class Daemon:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if fifo_task in done:
-                    return fifo_task.result()
+                    signal = fifo_task.result()
+                    if signal or poll_task not in done:
+                        return signal
                 # An exhausted or stale poll isn't a FIFO timeout. Keep the
                 # reader open for the user who approves the current draft.
                 signal = poll_task.result()
@@ -327,12 +329,23 @@ class Daemon:
 
         if self.max_poll_attempts <= 0:
             return None
-        interview = self.project.load_interview()
+        state = self.project.load_state() if self.project.has_state() else None
+        general_pause = state is not None and (
+            state.phase != "interview"
+            or (state.status == "paused" and not state.pause_reason.startswith(INTERVIEW_PAUSE))
+        )
+        interview = None if general_pause else self.project.load_interview()
+        seen: set[str] = set()
         for _ in range(self.max_poll_attempts):
             await asyncio.sleep(self.poll_interval)
             response = await check_for_human_response(self.event_bus)
-            if not response:
+            if not response or response in seen:
                 continue
+            if general_pause:
+                return "resume"
+
+            # Integrations can return the same latest reply on every poll.
+            seen.add(response)
 
             if interview and not interview.approved:
                 for q in interview.questions:
@@ -346,6 +359,8 @@ class Daemon:
                     logger.info("%s", exc)
                 else:
                     logger.info("Saved integration response to the interview")
+                    if not interview.approved:
+                        continue
 
             # Never reuse this response against a changed draft or wake the
             # scheduler on the strength of an uncommitted approval.
