@@ -322,3 +322,19 @@ def test_export_prefix_is_insufficient(project, expression, name, prefix):
 def test_repeated_reference_warns_once_per_function(project):
     project.input("ridge", "shell.Outlinex | list[shell.Outlinex]")
     project.check_missing(project.analyze(), "shell", "Outlinex", "ridge")
+
+
+@pytest.mark.parametrize("expression", [
+    'shell.Outline | list["shell.Outline",]',
+    'shell.Outline | list["shell.Outline"]',
+])
+def test_optional_trailing_comma_in_list(project, expression):
+    project.input("ridge", expression)
+    project.stub()
+    assert project.analyze(validate=True).findings == []
+
+
+def test_trailing_comma_cannot_match_export(project):
+    project.exports("shell", "Outline", "Outlinex,")
+    project.input("ridge", "shell.Outline | list[shell.Outlinex, ]")
+    project.check_missing(project.analyze(), "shell", "Outlinex", "ridge")

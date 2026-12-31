@@ -217,7 +217,7 @@ def _matching_delimiters(expression: str) -> dict[int, int]:
     return pairs
 
 
-# A comma inside a single type argument belongs to the reference.
+# Only a trailing comma separates a single argument from the closing bracket.
 _SINGLE_ARGUMENT = {
     "list", "List", "set", "Set", "frozenset", "FrozenSet", "Optional",
     "Iterator", "Sequence", "Iterable", "Awaitable", "AsyncIterator",
@@ -285,7 +285,14 @@ def _qualified_references(
         elif bracket is not None and pairs.get(bracket) == end - 1:
             base = expression[start:bracket].rstrip()
             if base not in ("Literal", "typing.Literal"):
-                pending.append((bracket + 1, end - 1, base.removeprefix("typing.")))
+                generic = base.removeprefix("typing.")
+                args_end = end - 1
+                if generic in _SINGLE_ARGUMENT:
+                    while args_end > bracket + 1 and expression[args_end - 1].isspace():
+                        args_end -= 1
+                    if expression[args_end - 1] == ",":
+                        args_end -= 1
+                pending.append((bracket + 1, args_end, generic))
             if "." in base and (owner is not None or not base.startswith("typing.")):
                 references.append((base, owner))
         else:
