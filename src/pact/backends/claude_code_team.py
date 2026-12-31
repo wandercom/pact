@@ -22,7 +22,6 @@ import logging
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from pact.backends.agent_runtime import (
@@ -30,9 +29,7 @@ from pact.backends.agent_runtime import (
     build_tmux_launch_command,
     wrap_worker_prompt,
 )
-
-if TYPE_CHECKING:
-    from pact.budget import BudgetTracker
+from pact.budget import BudgetExceeded, BudgetTracker, estimate_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +55,21 @@ class AgentResult:
     content: str
     success: bool
     error: str = ""
+
+
+@dataclass
+class _WorkerCharge:
+    """Share one budget decision across all readers of a worker's output."""
+    input_tokens: int
+    accepted: bool | None = None
+
+    def record(self, budget: BudgetTracker, content: str) -> None:
+        if self.accepted is None:
+            self.accepted = budget.record_tokens(
+                self.input_tokens, estimate_tokens(content),
+            )
+        if not self.accepted:
+            raise BudgetExceeded("Budget exceeded after team worker completion")
 
 
 class ClaudeCodeTeamBackend:
@@ -90,6 +102,7 @@ class ClaudeCodeTeamBackend:
         self._active_panes: dict[str, int] = {}  # pane_name -> pane_id
         self._preamble_path: Path | None = None
         self._budget = budget
+        self._worker_charges: dict[Path, _WorkerCharge] = {}
 
     def write_shared_preamble(self, context: str) -> Path:
         """Write shared project context to a preamble file.
@@ -131,11 +144,16 @@ class ClaudeCodeTeamBackend:
             await create.wait()
             logger.info("Created tmux session: %s", self._session)
 
+    def _check_budget(self, pane_name: str) -> None:
+        if self._budget is not None and self._budget.is_exceeded():
+            raise BudgetExceeded(f"Budget exceeded before launching {pane_name}")
+
     async def spawn_agent(self, task: AgentTask) -> str:
         """Spawn a Claude Code agent in a tmux pane.
 
         Returns pane identifier for monitoring.
         """
+        self._check_budget(task.pane_name)
         await self.ensure_session()
 
         # Prepend preamble reference if shared context exists
@@ -165,7 +183,8 @@ class ClaudeCodeTeamBackend:
         cwd = task.working_dir or self._repo_path or str(Path.cwd())
         cmd = build_tmux_launch_command(worker_cmd, cwd, task.session_id)
 
-        # Create new tmux window and run command
+        # Another worker may have finished while we staged the prompt.
+        self._check_budget(task.pane_name)
         proc = await asyncio.create_subprocess_exec(
             "tmux", "new-window", "-t", self._session,
             "-n", task.pane_name,
@@ -175,7 +194,12 @@ class ClaudeCodeTeamBackend:
             stderr=asyncio.subprocess.PIPE,
         )
         await proc.wait()
+        if proc.returncode != 0:
+            raise RuntimeError(f"Failed to launch tmux window for {task.pane_name}")
 
+        if self._budget is not None:
+            key = Path(output_path).resolve()
+            self._worker_charges[key] = _WorkerCharge(estimate_tokens(prompt_text))
         self._active_panes[task.pane_name] = 1
         logger.info("Spawned agent in tmux pane: %s", task.pane_name)
         return task.pane_name
@@ -190,12 +214,20 @@ class ClaudeCodeTeamBackend:
         timeout = timeout or self._agent_timeout
         deadline = asyncio.get_event_loop().time() + timeout
         output_path = Path(output_file)
+        # Bind this wait to its launch before yielding, even if the path is reused.
+        key = output_path.resolve() if self._budget is not None else output_path
+        charge = self._worker_charges.get(key)
 
         while asyncio.get_event_loop().time() < deadline:
             if output_path.exists():
                 content = await asyncio.to_thread(output_path.read_text)
                 if "__CF_AGENT_DONE__" in content:
-                    return content.replace("__CF_AGENT_DONE__", "").strip()
+                    content = content.replace("__CF_AGENT_DONE__", "").strip()
+                    if self._budget is not None and charge is not None:
+                        charge.record(self._budget, content)
+                        if self._worker_charges.get(key) is charge:
+                            del self._worker_charges[key]
+                    return content
             await asyncio.sleep(self._poll_interval)
 
         raise TimeoutError(
@@ -216,11 +248,6 @@ class ClaudeCodeTeamBackend:
                 try:
                     await self.spawn_agent(task)
                     content = await self.wait_for_completion(task.output_file)
-                    if self._budget:
-                        from pact.budget import estimate_tokens
-                        est_in = estimate_tokens(task.prompt)
-                        est_out = estimate_tokens(content)
-                        self._budget.record_tokens(est_in, est_out)
                     return AgentResult(
                         pane_name=task.pane_name,
                         output_file=task.output_file,
@@ -250,6 +277,7 @@ class ClaudeCodeTeamBackend:
         )
         await proc.wait()
         self._active_panes.clear()
+        self._worker_charges.clear()
 
     async def close(self) -> None:
         """Cleanup prompt files. Does NOT kill the tmux session."""
