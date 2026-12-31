@@ -12,6 +12,7 @@ import random
 import re
 import stat
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -227,15 +228,19 @@ def test_copying_a_question_keeps_the_original_audit(tmp_project, edit):
     assert _details(audit) == _details(_audit(0, AUTO))
 
 
+@pytest.mark.parametrize("microsecond", [0, 1], ids=["same-instant", "one-microsecond-later"])
 @pytest.mark.parametrize("edit", [
     "replace_question", "replace_answer", "remove_then_restore", "retain_answer_key",
 ])
-def test_obsolete_audit_is_not_reused(tmp_project, capsys, edit):
+def test_obsolete_audit_is_not_reused(tmp_project, capsys, edit, microsecond):
     pm = tmp_project
+    original = _audit(0, AUTO)
     pm.save_interview(InterviewResult(
-        questions=["Ink?"], user_answers={"Ink?": "blue"}, audited_answers=[_audit(0, AUTO)],
+        questions=["Ink?"], user_answers={"Ink?": "blue"}, audited_answers=[original],
     ))
     draft = _load(pm)
+    assert [_details(a) for a in draft.audited_answers] == [_details(original)]
+    original_id = draft.question_rows[0].id
     if edit == "replace_question":
         draft.questions[0] = "Paper?"
         draft.user_answers = {"Paper?": "blue"}
@@ -253,10 +258,22 @@ def test_obsolete_audit_is_not_reused(tmp_project, capsys, edit):
         assert draft.user_answers == {"Ink?": "blue"}
     expected = dict(draft.user_answers)
     pm.save_interview(draft)
-    saved, rows = _approve_twice(pm, capsys)
+    # Check the stored draft before loading can filter out an obsolete audit.
+    assert json.loads(pm.interview_path.read_bytes()).get("audited_answers", []) == []
+
+    # A new audit can share the previous one's timestamp.
+    approved_at = datetime.fromisoformat(original.timestamp).replace(microsecond=microsecond)
+    with patch.object(cli, "datetime") as clock:
+        clock.now.return_value = approved_at
+        saved, rows = _approve_twice(pm, capsys)
     assert saved.user_answers == expected
     assert [(a.source, a.confidence) for a in rows] == [(USER, 1.0)]
-    assert rows[0].timestamp != _audit(0, AUTO).timestamp
+    assert rows[0].row_id == saved.question_rows[0].id
+    if edit == "replace_answer":
+        assert rows[0].row_id == original_id
+    else:
+        assert rows[0].row_id != original_id
+    assert rows[0].timestamp == approved_at.isoformat()
     assert rows[0].matched_assumption is None
 
 
