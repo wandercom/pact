@@ -159,8 +159,8 @@ def _source_snapshot(root: Path, pack: Path) -> tuple[str, list[str]]:
     manifest = (pack / REQUIRED_FILES["manifest"]).resolve()
     outputs = reports | {manifest} if manifest.is_relative_to(root) else reports
 
-    # Saving a report can create any missing directory in its path. Ignore
-    # their presence through aliases, but always visit their contents.
+    # Saving a report can create missing ancestors, but a link to an ancestor
+    # containing inputs must still record whether those inputs are reachable.
     report_dirs = {
         parent for report in reports for parent in report.parents if parent.is_relative_to(root)
     }
@@ -170,6 +170,8 @@ def _source_snapshot(root: Path, pack: Path) -> tuple[str, list[str]]:
     hasher = hashlib.sha256()
     unsafe: list[str] = []
     visited = set()
+    report_aliases: list[tuple[str, tuple[int, int]]] = []
+    input_dirs: set[Path] = set()
     hashed: set[Path] = set()
     pending = [root / name for name in reversed(SOURCE_FINGERPRINT_PATHS)]
     while pending:
@@ -178,6 +180,7 @@ def _source_snapshot(root: Path, pack: Path) -> tuple[str, list[str]]:
         try:
             linked = path.is_symlink()
             if linked:
+                input_dirs.add(path.parent)
                 target = _resolve_source_link(hasher, root, path, set())
                 if target is None:
                     unsafe.append(f"{name} resolves outside the project directory")
@@ -198,13 +201,16 @@ def _source_snapshot(root: Path, pack: Path) -> tuple[str, list[str]]:
                     unsafe.append(f"{name} points to a generated production output")
                 continue
             if stat.S_ISDIR(info.st_mode):
-                track_presence = linked or name in SOURCE_FINGERPRINT_PATHS
-                if track_presence and not _matches_destination(info, report_dirs):
-                    hasher.update(os.fsencode(f"DIRECTORY\0{name}\0"))
+                if linked or name in SOURCE_FINGERPRINT_PATHS:
+                    if _matches_destination(info, report_dirs):
+                        report_aliases.append((name, identity))
+                    else:
+                        hasher.update(os.fsencode(f"DIRECTORY\0{name}\0"))
                 if identity not in visited:
                     visited.add(identity)
                     pending.extend(sorted(target.iterdir(), reverse=True))
             elif regular:
+                input_dirs.add(target.parent)
                 if linked:
                     hasher.update(os.fsencode(f"FILE_TARGET\0{name}\0"))
                 if target not in hashed:
@@ -219,6 +225,24 @@ def _source_snapshot(root: Path, pack: Path) -> tuple[str, list[str]]:
                 unsafe.append(f"Could not resolve {name}: {exc}")
                 continue
             raise ValueError(f"Could not read {name}: {exc}") from exc
+
+    # A different alias may have supplied the inputs, even with different
+    # casing. Match their ancestors by identity, independently of visit order.
+    if report_aliases:
+        ancestors = set()
+        for directory in input_dirs:
+            while directory not in ancestors:
+                ancestors.add(directory)
+                if directory == root:
+                    break
+                directory = directory.parent
+        input_ids = set()
+        for directory in ancestors:
+            info = directory.stat()
+            input_ids.add((info.st_dev, info.st_ino))
+        for name, identity in report_aliases:
+            if identity in input_ids:
+                hasher.update(os.fsencode(f"DIRECTORY\0{name}\0"))
     return hasher.hexdigest(), unsafe
 
 

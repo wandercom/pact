@@ -195,6 +195,86 @@ def test_missing_linked_app_and_configured_pack(tmp_project, capsys):
     _recheck(root, capsys, stamp)
 
 
+@pytest.mark.parametrize("destination", ["build/../app", "app"])
+def test_source_reachability_when_tests_already_visit_pack_parent(tmp_project, capsys, destination):
+    root = tmp_project.project_dir
+    _ready(tmp_project, "app/production")
+    helper = root / "app" / "helper.py"
+    helper.write_text("value = 1\n")
+    (root / "tests" / "app").symlink_to("../app", target_is_directory=True)
+    build = root / "build"
+    build.mkdir()
+    src = root / "src"
+    src.rmdir()
+    src.symlink_to(destination, target_is_directory=True)
+    assert (src / "helper.py").samefile(helper)
+    stamp = _stamp(root)
+    _recheck(root, capsys, stamp)
+
+    build.rmdir()
+    assert (root / "tests" / "app" / "helper.py").samefile(helper)
+    assert (src / "helper.py").exists() == (destination == "app")
+    _recheck(root, capsys, stamp, changed=destination != "app")
+    build.mkdir()
+    _recheck(root, capsys, stamp)
+
+
+def test_missing_endpoint_stays_missing_when_intermediate_directory_disappears(ready, capsys):
+    build = ready / "build"
+    build.mkdir()
+    src = ready / "src"
+    src.rmdir()
+    src.symlink_to("build/../absent", target_is_directory=True)
+    assert not src.exists()
+    stamp = _stamp(ready)
+    _recheck(ready, capsys, stamp)
+    build.rmdir()
+    assert not src.exists()
+    _recheck(ready, capsys, stamp)
+
+
+def test_source_crosses_link_before_reaching_shared_reports(ready, capsys):
+    reports = _pack(ready) / "reports"
+    (reports / "helper.py").write_text("value = 1\n")
+    (ready / "tests" / "shared").symlink_to(reports, target_is_directory=True)
+    build = ready / "Build Area"
+    build.mkdir()
+    (ready / "via").symlink_to(build, target_is_directory=True)
+    src = ready / "src"
+    src.rmdir()
+    src.symlink_to("via/../production/reports", target_is_directory=True)
+    stamp = _stamp(ready)
+    _recheck(ready, capsys, stamp)
+    build.rmdir()
+    build.write_text("not a directory")
+    assert not src.exists()
+    _recheck(ready, capsys, stamp, changed=True)
+    build.unlink()
+    build.mkdir()
+    _recheck(ready, capsys, stamp)
+
+
+def test_shared_report_ancestor_with_differently_spelled_child(ready, capsys):
+    reports = _pack(ready) / "reports"
+    reports.rmdir()
+    reports.symlink_to("../runs/one", target_is_directory=True)
+    (ready / "runs" / "one").mkdir(parents=True)
+    (reports / "helper.py").write_text("value = 1\n")
+    (ready / "tests" / "first").symlink_to("../RUNS/one", target_is_directory=True)
+    (ready / "tests" / "second").symlink_to("../runs", target_is_directory=True)
+    build = ready / "build"
+    build.mkdir()
+    src = ready / "src"
+    src.rmdir()
+    src.symlink_to("build/../runs", target_is_directory=True)
+    stamp = _stamp(ready)
+    _recheck(ready, capsys, stamp)
+    build.rmdir()
+    _recheck(ready, capsys, stamp, changed=True)
+    build.mkdir()
+    _recheck(ready, capsys, stamp)
+
+
 def test_root_source_ignores_fallback_report_after_restore(tmp_project, capsys):
     root = tmp_project.project_dir
     _ready(tmp_project, "app/production")
@@ -255,6 +335,30 @@ def test_missing_ancestor_of_linked_reports(ready, capsys):
     _recheck(ready, capsys, stamp, changed=True)
     helper.unlink()
     _recheck(ready, capsys, stamp)
+
+
+def test_crossing_generated_directory_does_not_invalidate_stamp(ready, capsys):
+    reports = _pack(ready) / "reports"
+    reports.rmdir()
+    link = ready / "src" / "results"
+    link.symlink_to("../production/reports/../reports", target_is_directory=True)
+    assert not link.exists()
+    stamp = _stamp(ready)
+    _recheck(ready, capsys, stamp)
+    assert link.samefile(reports)
+    _recheck(ready, capsys, stamp)
+
+
+def test_empty_subdirectory_in_linked_reports_is_not_a_source_edit(ready, capsys):
+    reports = _pack(ready) / "reports"
+    (ready / "src" / "results").symlink_to(reports, target_is_directory=True)
+    stamp = _stamp(ready)
+    _recheck(ready, capsys, stamp)
+    empty = reports / "empty"
+    empty.mkdir()
+    _recheck(ready, capsys, stamp)
+    (empty / "helper.py").write_text("value = 1\n")
+    _recheck(ready, capsys, stamp, changed=True)
 
 
 def test_report_created_during_snapshot(ready, monkeypatch):
