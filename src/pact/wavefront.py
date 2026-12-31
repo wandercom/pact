@@ -80,6 +80,7 @@ class WavefrontScheduler:
         # thread. Only guard publication of the changes that affect a scan.
         self._ready_lock = RLock()
         self._ready_revision = 0
+        self._registered_dependencies: dict[str, tuple[str, ...]] = {}
         self.tree = tree
         self.max_concurrent = max_concurrent
         self.states: dict[str, ComponentState] = {}
@@ -101,8 +102,19 @@ class WavefrontScheduler:
             state = self.states.get(component_id)
             if state is None:
                 return
-            if state.dependencies != deps:
-                self._ready_revision += 1
+            # The live list may already have been edited. Check both its last
+            # registration and its current contents against the new decision.
+            registered = tuple(deps)
+            phase = self._next_phase(state)
+            if phase == ComponentPhase.CONTRACT or phase == ComponentPhase.IMPLEMENT:
+                previous = self._registered_dependencies.get(component_id, ())
+                allowed = self._dependencies_ready(registered, phase)
+                if (
+                    self._dependencies_ready(previous, phase) != allowed
+                    or self._dependencies_ready(tuple(state.dependencies), phase) != allowed
+                ):
+                    self._ready_revision += 1
+            self._registered_dependencies[component_id] = registered
             state.dependencies = deps
 
     def compute_ready_set(self) -> list[tuple[str, str]]:
@@ -144,12 +156,7 @@ class WavefrontScheduler:
                 if allowed:
                     ready.append((cid, next_phase.value))
 
-            # A caller can edit a registered list in place without calling
-            # set_dependencies. Recheck those decisions against the live lists.
-            if any(
-                self._can_advance(cid, phase) != allowed
-                for cid, phase, allowed in dependency_checks
-            ):
+            if not self._dependencies_unchanged(dependency_checks):
                 continue
             with self._ready_lock:
                 if revision == self._ready_revision:
@@ -238,6 +245,41 @@ class WavefrontScheduler:
 
         return next_phase
 
+    def _dependencies_unchanged(self, checks: list[tuple[str, ComponentPhase, bool]]) -> bool:
+        # In-place edits can bypass set_dependencies and repeat during both
+        # scans. Recheck all users of a shared list against one read, keeping
+        # the live references to catch edits while we check other lists.
+        observed: dict[int, tuple[str, ...]] = {}
+        sources: list[tuple[ComponentState, list[str], ComponentPhase, bool]] = []
+        for cid, phase, allowed in checks:
+            state = self.states[cid]
+            deps = state.dependencies
+            key = id(deps)
+            if key not in observed:
+                observed[key] = tuple(deps)
+            if self._dependencies_ready(observed[key], phase) != allowed:
+                return False
+            sources.append((state, deps, phase, allowed))
+
+        for state, deps, phase, allowed in sources:
+            # Follow a replacement even if it was equal when registered.
+            latest = tuple(deps)
+            current = state.dependencies
+            if current is not deps:
+                latest = tuple(current)
+            if latest != observed[id(deps)] and self._dependencies_ready(latest, phase) != allowed:
+                return False
+        return True
+
+    def _dependencies_ready(self, deps: tuple[str, ...], phase: ComponentPhase) -> bool:
+        """Check a fixed sequence of IDs against live prerequisite phases."""
+        required = PHASE_ORDER.index(phase)
+        for dep_id in deps:
+            dep = self.states.get(dep_id)
+            if dep is not None and PHASE_ORDER.index(dep.current_phase) < required:
+                return False
+        return True
+
     def _can_advance(self, component_id: str, target_phase: ComponentPhase) -> bool:
         """Check if a component can advance to target_phase."""
         state = self.states[component_id]
@@ -245,11 +287,7 @@ class WavefrontScheduler:
         if target_phase == ComponentPhase.CONTRACT:
             if state.current_phase != ComponentPhase.PENDING:
                 return False
-            for dep_id in state.dependencies:
-                dep = self.states.get(dep_id)
-                if dep is not None and dep.current_phase == ComponentPhase.PENDING:
-                    return False
-            return True
+            return self._dependencies_ready(tuple(state.dependencies), target_phase)
 
         if target_phase == ComponentPhase.TEST:
             # Must have completed CONTRACT
@@ -259,11 +297,7 @@ class WavefrontScheduler:
             # Must have completed TEST, and all deps must be IMPLEMENT or beyond
             if state.current_phase != ComponentPhase.TEST:
                 return False
-            for dep_id in state.dependencies:
-                dep = self.states.get(dep_id)
-                if dep and PHASE_ORDER.index(dep.current_phase) < PHASE_ORDER.index(ComponentPhase.IMPLEMENT):
-                    return False
-            return True
+            return self._dependencies_ready(tuple(state.dependencies), target_phase)
 
         if target_phase == ComponentPhase.INTEGRATE:
             # For parents: all children must be COMPLETE

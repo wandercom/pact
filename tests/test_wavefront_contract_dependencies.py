@@ -1,6 +1,6 @@
 """Contract readiness for dependencies registered with the wavefront scheduler."""
 from concurrent.futures import ThreadPoolExecutor
-from threading import RLock
+from threading import RLock, get_ident
 
 import pytest
 
@@ -299,6 +299,189 @@ def test_clearing_dependencies_during_query(monkeypatch, method):
 
     ready = _ready_during_update(monkeypatch, ws, clear_dependencies)
     assert ready == [("agate", "contract")]
+
+
+def _ready_during_dependency_edits(monkeypatch, ws, edit):
+    reader = get_ident()
+    state_type = type(ws.states["agate"])
+    original = state_type.__getattribute__
+    checks = []
+
+    def read(self, name):
+        if name == "dependencies" and get_ident() == reader and len(checks) < 4:
+            cid = self.component_id
+            if cid in ("agate", "amber"):
+                worker.submit(edit, cid).result()
+                checks.append(cid)
+        return original(self, name)
+
+    # Repeat the same edits immediately before each pair of eligibility checks.
+    monkeypatch.setattr(state_type, "__getattribute__", read)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        ready = ws.compute_ready_set()
+    assert checks == ["agate", "amber", "agate", "amber"]
+    return ready
+
+
+def _ready_during_shared_edits(monkeypatch, ws, agate_deps, amber_deps, reregister):
+    deps = []
+    for cid in ("agate", "amber"):
+        ws.set_dependencies(cid, deps)
+
+    def edit(cid):
+        deps[:] = agate_deps if cid == "agate" else amber_deps
+        if reregister:
+            ws.set_dependencies(cid, deps)
+
+    return _ready_during_dependency_edits(monkeypatch, ws, edit)
+
+
+@pytest.mark.parametrize("reregister", [True, False])
+@pytest.mark.parametrize("phase", ["contract", "implement"])
+@pytest.mark.parametrize("agate_deps,amber_deps,winner", [
+    ([], [], "agate"),
+    (["zinc"], ["zinc"], "zinc"),
+    (["zinc"], [], "agate"),
+])
+def test_shared_dependencies_edited_during_query(
+    monkeypatch, agate_deps, amber_deps, winner, phase, reregister,
+):
+    _check_lock_contention(monkeypatch)
+    ws = _leaves("agate", "amber", "zinc", max_concurrent=1)
+    if phase == "implement":
+        for cid in ("agate", "amber", "zinc"):
+            ws.advance(cid, "contract")
+            ws.advance(cid, "test")
+
+    # Agate wins with an empty list and zinc wins otherwise. Amber never wins.
+    ready = _ready_during_shared_edits(monkeypatch, ws, agate_deps, amber_deps, reregister)
+    assert ready == [(winner, phase)]
+
+
+@pytest.mark.parametrize("reregister", [True, False])
+def test_shared_dependencies_gate_different_phases_together(monkeypatch, reregister):
+    _check_lock_contention(monkeypatch)
+    ws = _leaves("agate", "amber", "zinc", max_concurrent=2)
+    ws.advance("amber", "contract")
+    ws.advance("amber", "test")
+
+    # If amber can implement, agate can contract and takes priority over it.
+    ready = _ready_during_shared_edits(monkeypatch, ws, ["zinc"], [], reregister)
+    assert ready == [("agate", "contract"), ("zinc", "contract")]
+
+
+@pytest.mark.parametrize("reregister", [True, False])
+@pytest.mark.parametrize("replace", [False, True])
+def test_separate_dependencies_edited_during_query(monkeypatch, reregister, replace):
+    _check_lock_contention(monkeypatch)
+    ws = _leaves("agate", "amber", "zinc", max_concurrent=1)
+    deps = {"agate": ["zinc"], "amber": ["zinc"]}
+    for cid, items in deps.items():
+        ws.set_dependencies(cid, items)
+
+    def edit(cid):
+        # Block amber first and unblock agate first. Amber never wins.
+        if replace and cid == "amber":
+            deps["agate"] = deps["agate"].copy()
+            ws.set_dependencies("agate", deps["agate"])
+        order = ("amber", "agate") if cid == "agate" else ("agate", "amber")
+        for name in order:
+            deps[name][:] = ["zinc"] if cid == "agate" else []
+            if reregister:
+                ws.set_dependencies(name, deps[name])
+
+    assert _ready_during_dependency_edits(monkeypatch, ws, edit) == [("agate", "contract")]
+
+
+@pytest.mark.parametrize("copy", [False, True])
+@pytest.mark.parametrize("first,second", [
+    (["absent"], ["absent"]),
+    ([], ["absent"]),
+    (["tin"], ["tin", "tin"]),
+    (["tin", "iron"], ["iron", "tin"]),
+    ([], ["tin"]),
+    (["tin"], ["iron"]),
+])
+def test_equivalent_registrations_do_not_restart_query(monkeypatch, copy, first, second):
+    ws = _leaves("agate", "zinc", "tin", "iron", max_concurrent=1)
+    ws.advance("tin", "contract")
+    ws.advance("iron", "contract")
+    deps = first.copy()
+    ws.set_dependencies("agate", deps)
+    can_advance = ws._can_advance
+    calls = 0
+
+    def register_each_time(cid, phase):
+        nonlocal calls
+        if cid == "agate":
+            calls += 1
+            assert calls <= 2, "unchanged registrations keep restarting the query"
+            deps[:] = second if calls % 2 else first
+            ws.set_dependencies(cid, deps.copy() if copy else deps)
+        return can_advance(cid, phase)
+
+    monkeypatch.setattr(ws, "_can_advance", register_each_time)
+    assert ws.compute_ready_set() == [("agate", "contract")]
+    assert calls > 0
+
+
+def test_edits_to_replaced_lists_do_not_restart_query(monkeypatch):
+    ws = _leaves("agate", "zinc", max_concurrent=1)
+    ws.set_dependencies("agate", [])
+    zinc = ws.states["zinc"]
+    original = type(zinc).__getattribute__
+    replacements = 0
+
+    def replace(self, name):
+        nonlocal replacements
+        if self is zinc and name == "dependencies":
+            replacements += 1
+            assert replacements <= 3, "edits to detached lists keep restarting the query"
+            old = ws.states["agate"].dependencies
+            ws.set_dependencies("agate", [])
+            old.append("zinc")
+        return original(self, name)
+
+    monkeypatch.setattr(type(zinc), "__getattribute__", replace)
+    assert ws.compute_ready_set() == [("agate", "contract")]
+    assert replacements > 0
+
+
+@pytest.mark.parametrize("phase", ["contract", "implement"])
+def test_reordering_during_lookup_cannot_hide_a_prerequisite(monkeypatch, phase):
+    _check_lock_contention(monkeypatch)
+    ws = _leaves("agate", "zinc", max_concurrent=1)
+    if phase == "implement":
+        for cid in ("agate", "zinc"):
+            ws.advance(cid, "contract")
+            ws.advance(cid, "test")
+    deps = ["air", "zinc"]
+    ws.set_dependencies("agate", deps)
+    reader = get_ident()
+    edits = []
+
+    def reverse():
+        deps.reverse()
+        ws.set_dependencies("agate", deps)
+        edits.append(deps.copy())
+
+    # Reverse between lookups. Iterating the live list can visit air twice
+    # even though zinc is present throughout.
+    class ReorderingStates(dict):
+        def get(self, key, default=None):
+            result = super().get(key, default)
+            if key == "air" and get_ident() == reader and len(edits) < 6:
+                worker.submit(reverse).result()
+            return result
+
+        def __contains__(self, key):
+            return self.get(key) is not None
+
+    ws.states = ReorderingStates(ws.states)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        ready = ws.compute_ready_set()
+    assert edits
+    assert ready == [("zinc", phase)]
 
 
 @pytest.mark.parametrize("field", ["current_phase", "dependencies"])
