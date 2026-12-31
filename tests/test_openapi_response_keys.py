@@ -165,3 +165,58 @@ def test_quoted_429_accepts_mixed_case_retry_after(tmp_path: Path) -> None:
     result = _rate_limit_result(tmp_path, paths)
 
     assert result.status == "pass"
+
+
+@pytest.mark.parametrize("method", ["post", "trace", "TrAcE"])
+def test_missing_retry_after_on_second_operation(tmp_path: Path, method: str) -> None:
+    (tmp_path / "openapi.yaml").write_text(
+        "{openapi: 3.0.3, info: {title: Seeds, version: '1'}, security: [{}], "
+        "paths: {/north: {get: {responses: {'429': {description: limited, headers: "
+        "{retry-after: {schema: {type: integer}}}}}}}, /south: {"
+        f"{method}: "
+        "{responses: {429: {description: limited}}}}}}"
+    )
+
+    results = run_static_checks(tmp_path)
+
+    assert _result(results, "static.openapi_error_responses").status == "pass"
+    result = _result(results, "static.openapi_rate_limit_shape")
+    assert isinstance(result, StaticCheckResult)
+    assert result.evidence == ["openapi.yaml"]
+    _assert_missing_retry_after(result)
+
+
+@pytest.mark.parametrize("key", ["x-trace", None, 42])
+def test_documented_429_on_trace_ignores_non_method_keys(
+    tmp_path: Path,
+    key: str | int | None,
+) -> None:
+    paths = {
+        "/south": {
+            "trace": {"responses": {429: _WITH_RETRY_AFTER}},
+            key: {"responses": {429: _WITHOUT_RETRY_AFTER}},
+        },
+    }
+
+    result = _rate_limit_result(tmp_path, paths)
+
+    assert result.status == "pass"
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [("/x-template", "fail"), ("x-template", "pass")],
+)
+def test_trace_route_and_paths_extension_are_distinct(
+    tmp_path: Path,
+    path: str,
+    expected: str,
+) -> None:
+    paths = {
+        "/north": {"get": {"responses": {"429": _WITH_RETRY_AFTER}}},
+        path: {"trace": {"responses": {"429": _WITHOUT_RETRY_AFTER}}},
+    }
+
+    result = _rate_limit_result(tmp_path, paths)
+
+    assert result.status == expected

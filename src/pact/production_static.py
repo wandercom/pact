@@ -51,6 +51,7 @@ _OPENAPI_NAMES = {
     "swagger.yaml",
     "swagger.yml",
 }
+_OPENAPI_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
 _MANIFEST_NAMES = {
     "pyproject.toml",
     "package.json",
@@ -141,11 +142,13 @@ def _operations(spec: dict[str, Any]) -> list[dict[str, Any]]:
     paths = spec.get("paths", {})
     if not isinstance(paths, dict):
         return operations
-    for path_item in paths.values():
+    for path, path_item in paths.items():
+        if isinstance(path, str) and path.startswith("x-"):
+            continue
         if not isinstance(path_item, dict):
             continue
         for method, operation in path_item.items():
-            if method.lower() not in {"get", "post", "put", "patch", "delete", "head", "options"}:
+            if not isinstance(method, str) or method.lower() not in _OPENAPI_METHODS:
                 continue
             if isinstance(operation, dict):
                 operations.append(operation)
