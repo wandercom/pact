@@ -1,4 +1,4 @@
-"""Google Gemini backend — structured output via response_schema.
+"""Google Gemini backend — structured JSON output.
 
 Charge replies before running Pydantic validators on the supplied data.
 """
@@ -14,6 +14,7 @@ from pydantic import BaseModel, RootModel, ValidationError
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import to_jsonable_python
 
+from pact.backends.openai import _schemas
 from pact.budget import BudgetExceeded, BudgetTracker, estimate_tokens
 from pact.schemas import AnswerSource, AuditedAnswer, InterviewResult
 
@@ -151,14 +152,26 @@ class GeminiBackend:
         """Request structured JSON and validate the reply after recording usage."""
         from google.genai import types
 
+        # Pass a dictionary so the SDK cannot run Pact validators before charging.
+        json_schema = schema.model_json_schema()
+
+        # The Developer API rejects open mappings in response_schema, even in $defs.
+        fields = getattr(types.GenerateContentConfig, "model_fields", None) or {}
+        if "response_json_schema" in fields and any(
+            node.get("additionalProperties") not in (None, False)
+            or node.get("additional_properties")
+            or node.get("patternProperties")
+            for node in _schemas(json_schema)
+        ):
+            schema_args: dict = {"response_json_schema": json_schema}
+        else:
+            schema_args = {"response_schema": json_schema}
+
         config = types.GenerateContentConfig(
             system_instruction=system,
             response_mime_type="application/json",
-            # A model class lets the SDK run validators before returning usage.
-            # Keep the supplied fields intact until after charging, including
-            # empty questions and any audits that Pact will bind locally.
-            response_schema=schema.model_json_schema(),
             max_output_tokens=max_tokens,
+            **schema_args,
         )
 
         estimated_in = estimate_tokens(system) + estimate_tokens(prompt)
