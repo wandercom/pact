@@ -14,6 +14,7 @@ Example for tree with components A(root), B(leaf), C(leaf), D(depends on B):
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -49,6 +50,7 @@ class ComponentState:
     is_leaf: bool = True
     dependencies: list[str] = field(default_factory=list)
     children: list[str] = field(default_factory=list)
+    contract_snapshot: str | None = field(default=None, repr=False)
 
 
 class WavefrontScheduler:
@@ -91,9 +93,8 @@ class WavefrontScheduler:
           - TEST: component's CONTRACT phase is complete
           - IMPLEMENT: component's TEST phase is complete AND
                        all dependencies have completed IMPLEMENT
-          - INTEGRATE: component's IMPLEMENT is complete (for leaves) OR
-                       all children have completed IMPLEMENT (for parents)
-          - COMPLETE: INTEGRATE is done
+          - INTEGRATE: parent has implemented and all children are complete
+          - COMPLETE: automatic after leaf implementation, otherwise after integration
 
         Postconditions:
           - No two entries have a blocking dependency relationship
@@ -139,12 +140,26 @@ class WavefrontScheduler:
             return
 
         phase = ComponentPhase(completed_phase)
-        state.current_phase = phase
+        if state.is_leaf and not state.children:
+            if phase == ComponentPhase.INTEGRATE:
+                return
+            if phase == ComponentPhase.IMPLEMENT:
+                phase = ComponentPhase.COMPLETE
 
-        # If implementation is complete for a leaf, jump to COMPLETE
-        # (leaves don't need integration)
-        if phase == ComponentPhase.IMPLEMENT and state.is_leaf and not state.children:
-            state.current_phase = ComponentPhase.COMPLETE
+        if phase == ComponentPhase.CONTRACT:
+            # Corrections can reuse or lower the version. Freeze the full value
+            # so in-place edits are visible and mapping order is irrelevant.
+            contract = self.tree.nodes[component_id].contract
+            snapshot = None
+            if contract is not None:
+                snapshot = json.dumps(contract.model_dump(mode="json"), sort_keys=True)
+            if snapshot != state.contract_snapshot:
+                state.contract_snapshot = snapshot
+                state.current_phase = ComponentPhase.CONTRACT
+                return
+
+        if PHASE_ORDER.index(phase) > PHASE_ORDER.index(state.current_phase):
+            state.current_phase = phase
 
     def is_complete(self) -> bool:
         """Check if all components have completed."""
