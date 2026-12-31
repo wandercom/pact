@@ -31,12 +31,15 @@ from __future__ import annotations
 
 import hashlib
 import re
+import reprlib
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic.json_schema import SkipJsonSchema
 
 SCHEMA_ID = "boundary-register/1"
 REGISTER_FILENAME = "boundary_register.yaml"
@@ -79,11 +82,14 @@ MAX_RECORD_BYTES = 16 * 1024 * 1024
 # loosely-typed data so a malformed LLM entry never makes the whole contract
 # unloadable; ``verify_entries`` then reports every defect as an error.
 
+# Advertise only strings to generators, but retain malformed values for verification.
+_BoundaryString = str | SkipJsonSchema[object]
+
 
 class BoundaryRecord(BaseModel):
     """Evidence that a side's value is what the source says it is."""
     model_config = ConfigDict(extra="allow")
-    kind: str = ""
+    kind: _BoundaryString = ""
     path: str = ""
     line: int | str | None = None
     sha256: str = ""
@@ -95,7 +101,7 @@ class BoundarySide(BaseModel):
     """One party's view of the identifier, with its records."""
     model_config = ConfigDict(extra="allow")
     party: str = ""
-    role: str = ""
+    role: _BoundaryString = ""
     value: str = ""
     records: list[BoundaryRecord] = []
 
@@ -104,8 +110,8 @@ class BoundaryEntry(BaseModel):
     """One identifier that must agree (or must be absent) across a boundary."""
     model_config = ConfigDict(extra="allow")
     id: str = ""
-    kind: str = ""
-    relation: str = ""
+    kind: _BoundaryString = ""
+    relation: _BoundaryString = ""
     description: str = ""
     sides: list[BoundarySide] = []
 
@@ -244,6 +250,20 @@ def _as_dict(entry: Any) -> Any:
 # ── Verification ──────────────────────────────────────────────────────
 
 
+def _valid_choice(value: object, choices: frozenset[str]) -> bool:
+    return isinstance(value, str) and value in choices
+
+
+def _field_text(value: object, *, quoted: bool = True) -> str:
+    """Bound YAML collections and handle integers too large to print in decimal."""
+    try:
+        if isinstance(value, (list, dict, set)):
+            return reprlib.repr(value)
+        return repr(value) if quoted else str(value)
+    except ValueError:
+        return f"<{type(value).__name__}>"
+
+
 class _FileCache:
     """Reads each cited file once per verification run."""
 
@@ -288,6 +308,19 @@ class _FileCache:
         return data, ""
 
 
+def _record_kind_error(rec: Any, where: str) -> str:
+    """Check the record's shape even when its side cannot be verified."""
+    if not isinstance(rec, dict):
+        return f"{where}: record must be a mapping"
+    kind = rec.get("kind")
+    if not _valid_choice(kind, RECORD_KINDS):
+        return (
+            f"{where}: record kind must be one of {sorted(RECORD_KINDS)} "
+            f"(got {_field_text(kind)})"
+        )
+    return ""
+
+
 def _verify_record(
     rec: Any,
     *,
@@ -302,12 +335,10 @@ def _verify_record(
     cited place) or ``"absent"`` (``value`` is the subject and must NOT occur
     anywhere in the record's bytes).
     """
-    if not isinstance(rec, dict):
-        return [f"{where}: record must be a mapping"]
+    if error := _record_kind_error(rec, where):
+        return [error]
     errors: list[str] = []
     kind = rec.get("kind")
-    if kind not in RECORD_KINDS:
-        return [f"{where}: record kind must be one of {sorted(RECORD_KINDS)} (got {kind!r})"]
     path = rec.get("path")
     sha = rec.get("sha256")
     if not isinstance(sha, str) or not SHA256_RE.match(sha):
@@ -425,11 +456,16 @@ def verify_entries(
             seen[eid] = origin or "register"
 
         kind = entry.get("kind")
-        if kind not in ENTRY_KINDS:
-            errors.append(f"{label}: kind must be one of {sorted(ENTRY_KINDS)} (got {kind!r})")
+        if not _valid_choice(kind, ENTRY_KINDS):
+            errors.append(
+                f"{label}: kind must be one of {sorted(ENTRY_KINDS)} (got {_field_text(kind)})"
+            )
         relation = entry.get("relation")
-        if relation not in RELATIONS:
-            errors.append(f"{label}: relation must be 'equal' or 'absent' (got {relation!r})")
+        valid_relation = _valid_choice(relation, RELATIONS)
+        if not valid_relation:
+            errors.append(
+                f"{label}: relation must be 'equal' or 'absent' (got {_field_text(relation)})"
+            )
         description = entry.get("description")
         if not isinstance(description, str) or not description.strip():
             errors.append(f"{label}: description must say why the sides must agree")
@@ -447,7 +483,7 @@ def verify_entries(
             party = side.get("party")
             role = side.get("role")
             value = side.get("value")
-            s_label = f"{label} side[{s_index} {party}/{role}]"
+            s_label = f"{label} side[{s_index} {party}/{_field_text(role, quoted=False)}]"
             ok = True
             if not isinstance(party, str) or not party.strip():
                 errors.append(f"{s_label}: party is required (component id or 'external:<system>')")
@@ -461,8 +497,10 @@ def verify_entries(
                     f"{s_label}: party {party!r} is not a component of this project "
                     f"(known: {sorted(known_components)}); use 'external:<system>' for outside systems"
                 )
-            if role not in SIDE_ROLES:
-                errors.append(f"{s_label}: role must be one of {sorted(SIDE_ROLES)} (got {role!r})")
+            if not _valid_choice(role, SIDE_ROLES):
+                errors.append(
+                    f"{s_label}: role must be one of {sorted(SIDE_ROLES)} (got {_field_text(role)})"
+                )
                 ok = False
             if not isinstance(value, str) or not value:
                 errors.append(f"{s_label}: value must be the exact literal (non-empty string)")
@@ -479,9 +517,14 @@ def verify_entries(
                     f"{s_label}: UNVERIFIED: no records. Every side must cite at least one "
                     f"file or observation record"
                 )
-                ok = False
-            if ok:
+                continue
+
+            if ok and valid_relation:
                 well_formed.append((s_index, side, s_label))
+            else:
+                for r_index, rec in enumerate(records):
+                    if error := _record_kind_error(rec, f"{s_label} record[{r_index}]"):
+                        errors.append(error)
 
         if relation == "equal":
             errors.extend(_check_equal(label, sides, well_formed, files))
@@ -492,7 +535,10 @@ def verify_entries(
 
 
 def _roles(sides: list) -> list[str]:
-    return [s.get("role") for s in sides if isinstance(s, dict)]
+    return [
+        role for s in sides
+        if isinstance(s, dict) and isinstance(role := s.get("role"), str)
+    ]
 
 
 def _check_equal(label: str, sides: list, well_formed: list, files: _FileCache) -> list[str]:
@@ -512,7 +558,7 @@ def _check_equal(label: str, sides: list, well_formed: list, files: _FileCache) 
     ]
     distinct = sorted({v for _, _, v in values})
     if len(distinct) > 1:
-        detail = "; ".join(f"{p}/{r}={v!r}" for p, r, v in values)
+        detail = "; ".join(f"{p}/{_field_text(r, quoted=False)}={v!r}" for p, r, v in values)
         msg = f"{label}: MISMATCH: sides disagree ({detail})"
         hints = {near_miss(distinct[0], other) for other in distinct[1:]}
         hints.discard("")
@@ -540,7 +586,7 @@ def _check_absent(label: str, sides: list, well_formed: list, files: _FileCache)
         )
     if "denies" not in roles:
         errors.append(f"{label}: relation 'absent' needs at least one 'denies' side")
-    others = sorted({r for r in roles if r not in {"presents", "denies"} and isinstance(r, str)})
+    others = sorted(set(roles) - {"presents", "denies"})
     if others:
         errors.append(f"{label}: relation 'absent' allows only presents and denies sides (got {others})")
 
@@ -557,6 +603,8 @@ def _check_absent(label: str, sides: list, well_formed: list, files: _FileCache)
                 errors.extend(_verify_record(
                     rec, where=where, value=subject, files=files, mode="absent",
                 ))
+            elif error := _record_kind_error(rec, where):
+                errors.append(error)
     return errors
 
 
@@ -632,16 +680,29 @@ def cite_record(
 # ── Rendering for implementers ────────────────────────────────────────
 
 
-def entries_for_party(entries: list[Any], party: str) -> list[BoundaryEntry]:
-    out: list[BoundaryEntry] = []
+def _renderable_entries(entries: list[Any]) -> Iterator[BoundaryEntry]:
+    """Filter only at render time so the gate can still report malformed fields."""
     for raw in entries:
         try:
-            entry = raw if isinstance(raw, BoundaryEntry) else BoundaryEntry.model_validate(raw)
-        except Exception:
+            entry = BoundaryEntry.model_validate(raw)
+        except ValidationError:
             continue
-        if any(side.party == party for side in entry.sides):
-            out.append(entry)
-    return out
+        if not _valid_choice(entry.kind, ENTRY_KINDS) or not _valid_choice(entry.relation, RELATIONS):
+            continue
+        if entry.sides and all(
+            _valid_choice(side.role, SIDE_ROLES)
+            and side.records
+            and all(_valid_choice(rec.kind, RECORD_KINDS) for rec in side.records)
+            for side in entry.sides
+        ):
+            yield entry
+
+
+def entries_for_party(entries: list[Any], party: str) -> list[BoundaryEntry]:
+    return [
+        entry for entry in _renderable_entries(entries)
+        if any(side.party == party for side in entry.sides)
+    ]
 
 
 def render_boundary_identifiers(component_id: str, entries: list[Any]) -> str:
@@ -657,10 +718,8 @@ def render_boundary_identifiers(component_id: str, entries: list[Any]) -> str:
     for entry in mine:
         lines.append(f"- {entry.id} ({entry.kind}, {entry.relation}): {entry.description}")
         for side in entry.sides:
-            cite = ""
-            if side.records:
-                rec = side.records[0]
-                cite = f"{rec.path}:{rec.line}" if rec.kind == "file" else f"{rec.path} [observed]"
+            rec = side.records[0]
+            cite = f"{rec.path}:{rec.line}" if rec.kind == "file" else f"{rec.path} [observed]"
             marker = " <- you" if side.party == component_id else ""
             lines.append(f"    {side.party} {side.role}: {side.value!r}  ({cite}){marker}")
     return "\n".join(lines)
@@ -689,20 +748,15 @@ open question for the owner of that system."""
 
 
 def render_register_for_prompt(entries: list[Any]) -> str:
-    """Render the full register (with records) so authors cite, never retype.
+    """Render register entries with usable fields and records so authors can cite them.
 
     The YAML here is the source of truth for values and digests: an author that
     needs an existing entry copies it verbatim rather than re-deriving it.
     """
-    dumped = []
-    for raw in entries:
-        entry = raw if isinstance(raw, BoundaryEntry) else None
-        if entry is None:
-            try:
-                entry = BoundaryEntry.model_validate(raw)
-            except Exception:
-                continue
-        dumped.append(entry.model_dump(exclude_none=True, exclude_defaults=True))
+    dumped = [
+        entry.model_dump(exclude_none=True, exclude_defaults=True)
+        for entry in _renderable_entries(entries)
+    ]
     if not dumped:
         return ""
     body = yaml.safe_dump({"schema": SCHEMA_ID, "entries": dumped}, sort_keys=False)
