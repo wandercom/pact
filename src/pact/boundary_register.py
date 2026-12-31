@@ -21,8 +21,8 @@ Invariants upheld here:
   hand-edit it to fit.
 - ``relation: equal`` requires one authority side (defines|grants) and one
   user side (consumes|presents), with byte-identical values.
-- ``relation: absent`` proves isolation: the subject value must NOT occur as
-  a token in any denies-side record.
+- ``relation: absent`` requires each denies-side record to cite its policy or
+  resource as a token and exclude the subject token from the entire record.
 - Placeholder values are refused; a value nobody can cite is an open question,
   not a register entry.
 """
@@ -327,13 +327,11 @@ def _verify_record(
     where: str,
     value: str,
     files: _FileCache,
-    mode: str,
+    forbidden_subject: str | None = None,
 ) -> list[str]:
-    """Verify one record.
+    """Verify the side's value as a token at the cited place.
 
-    ``mode`` is ``"present"`` (the side's value must occur as a token at the
-    cited place) or ``"absent"`` (``value`` is the subject and must NOT occur
-    anywhere in the record's bytes).
+    For a denial, also check the entire record for the forbidden subject.
     """
     if error := _record_kind_error(rec, where):
         return [error]
@@ -380,17 +378,11 @@ def _verify_record(
         return errors
 
     text = data.decode("utf-8", errors="replace")
-    if mode == "absent":
-        if contains_token(text, value):
-            errors.append(
-                f"{where}: isolation violated: subject {value!r} occurs as a token in "
-                f"'{path}', which this side cites as proof of absence"
-            )
-        if kind == "file" and line_no is not None:
-            count = len(text.split("\n"))
-            if line_no > count:
-                errors.append(f"{where}: line {line_no} is beyond the end of '{path}' ({count} lines)")
-        return errors
+    if forbidden_subject and contains_token(text, forbidden_subject):
+        errors.append(
+            f"{where}: isolation violated: subject {forbidden_subject!r} occurs as a token in "
+            f"'{path}', which this side cites as proof of absence"
+        )
 
     if kind == "file":
         if line_no is None:
@@ -570,7 +562,7 @@ def _check_equal(label: str, sides: list, well_formed: list, files: _FileCache) 
         for r_index, rec in enumerate(side["records"]):
             errors.extend(_verify_record(
                 rec, where=f"{s_label} record[{r_index}]",
-                value=side["value"], files=files, mode="present",
+                value=side["value"], files=files,
             ))
     return errors
 
@@ -593,15 +585,13 @@ def _check_absent(label: str, sides: list, well_formed: list, files: _FileCache)
     subject = presents[0].get("value") if len(presents) == 1 else None
     for s_index, side, s_label in well_formed:
         role = side.get("role")
+        forbidden = subject if role == "denies" and isinstance(subject, str) else None
         for r_index, rec in enumerate(side["records"]):
             where = f"{s_label} record[{r_index}]"
-            if role == "presents":
+            if role in ("presents", "denies"):
                 errors.extend(_verify_record(
-                    rec, where=where, value=side["value"], files=files, mode="present",
-                ))
-            elif role == "denies" and isinstance(subject, str) and subject:
-                errors.extend(_verify_record(
-                    rec, where=where, value=subject, files=files, mode="absent",
+                    rec, where=where, value=side["value"], files=files,
+                    forbidden_subject=forbidden,
                 ))
             elif error := _record_kind_error(rec, where):
                 errors.append(error)
