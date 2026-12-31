@@ -28,8 +28,8 @@ def write_file(tmp_path, monkeypatch):
     return write
 
 
-def _capture(command, component="loom"):
-    roots = [f"src/{component}"] if command is agent.run_agent_repair else []
+def _capture(command, component="loom", *, source_root=None):
+    roots = [source_root or f"src/{component}"] if command is agent.run_agent_repair else []
     args = _args(source_root=roots, output="report.json")
     env = _env(
         PACT_AGENT_COMPONENT=component,
@@ -74,6 +74,53 @@ def test_repair_keeps_visible_tests_and_source_but_hides_goodhart_code(write_fil
     assert files == visible
     assert "goodhart_test.py" not in request
     assert "HIDDEN-71" not in request
+
+
+@pytest.mark.parametrize("source_root", ["services/api", "services/api/tests/scoring/goodhart/fixtures"])
+def test_repair_keeps_goodhart_lookalikes_outside_pact_tests(write_file, source_root):
+    visible = {
+        "services/api/tests/scoring/goodhart/fixtures/card.txt": "blue\n",
+        "pact/loom/examples/tests/scoring/goodhart/fixtures/card.txt": "green\n",
+    }
+    for path, content in visible.items():
+        write_file(path, content)
+    write_file("pact/loom/tests/scoring/goodhart/fixtures/card.txt", "HIDDEN-57\n")
+
+    files, request, _ = _capture(agent.run_agent_repair, source_root=source_root)
+
+    assert files == visible
+    assert "HIDDEN-57" not in request
+
+
+@pytest.mark.parametrize("command", [agent.run_agent_repair, agent.run_agent_spec_author])
+def test_mixed_case_goodhart_directory_is_hidden(write_file, command):
+    visible = "pact/loom/TeStS/loom/contract_test.py"
+    write_file(visible, "def test_weave(): assert weave()\n")
+    write_file("src/loom/weave.py", "def weave(): return 'cloth'\n")
+    write_file("pact/loom/TeStS/loom/GoOdHaRt/fixtures/card.txt", "CARD-67\n")
+
+    files, request, _ = _capture(command)
+
+    assert visible in files
+    assert "fixtures/card.txt" not in request
+    assert "CARD-67" not in request
+
+
+def test_repair_distinguishes_project_aliases_from_case_distinct_sources(write_file):
+    write_file(INTERFACE, CONTRACT)
+    # The second spelling may already refer to the project on this filesystem.
+    aliases_project = Path("Pact/Loom").is_dir()
+    source_root = "Pact/Loom/tests/loom/goodhart/fixtures"
+    fixture = f"{source_root}/card.txt"
+    write_file(fixture, "CARD-84\n")
+
+    files, request, _ = _capture(agent.run_agent_repair, source_root=source_root)
+
+    if aliases_project:
+        assert files == {INTERFACE: CONTRACT}
+        assert "CARD-84" not in request
+    else:
+        assert files == {INTERFACE: CONTRACT, fixture: "CARD-84\n"}
 
 
 def test_spec_author_hides_goodhart_suite_and_digest(write_file):
