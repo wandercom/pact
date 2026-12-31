@@ -20,8 +20,10 @@ suffixes handle collisions.
 from __future__ import annotations
 
 import re
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
+from typing import TypedDict
 
 
 def slugify(text: str, max_length: int = 40) -> str:
@@ -103,16 +105,18 @@ def extract_slug(path: Path) -> str:
 
 
 def _unique_dir(parent: Path, slug: str) -> Path:
-    """Find a unique subdirectory: parent/slug, parent/slug-2, ..."""
-    candidate = parent / slug
-    if not candidate.exists():
-        return candidate
-    for i in range(2, 10000):
-        candidate = parent / f"{slug}-{i}"
-        if not candidate.exists():
+    """Reserve a fresh subdirectory: parent/slug, parent/slug-2, ..."""
+    suffix = 1
+    while True:
+        candidate = parent / (slug if suffix == 1 else f"{slug}-{suffix}")
+        try:
+            candidate.mkdir()
             return candidate
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    return parent / f"{slug}-{ts}"
+        except FileExistsError:
+            suffix += 1
+        except FileNotFoundError:
+            # Cleanup may have removed the parent. Retry the same name.
+            parent.mkdir(parents=True, exist_ok=True)
 
 
 def archive_artifacts(
@@ -159,32 +163,59 @@ def archive_artifacts(
 
     archive_base.mkdir(parents=True, exist_ok=True)
     subdir = _unique_dir(archive_base, slug)
-    subdir.mkdir(parents=True, exist_ok=True)
 
     archived: list[tuple[Path, Path]] = []
     for path in existing:
         dest = subdir / path.name
-        path.rename(dest)
+        try:
+            path.rename(dest)
+        except OSError:
+            if not archived:
+                # rmdir only removes an empty reservation. Keep the move error.
+                with suppress(OSError):
+                    subdir.rmdir()
+            raise
         archived.append((path, dest))
 
     return subdir, archived
 
 
-def list_archived_sessions(archive_base: Path) -> list[dict[str, str | Path]]:
+class _ArchivedSession(TypedDict):
+    slug: str
+    path: Path
+    files: list[str]
+
+
+def _entries(directory: Path) -> list[Path]:
+    """Cleanup can remove a directory between discovery and enumeration."""
+    try:
+        return list(directory.iterdir())
+    except FileNotFoundError:
+        return []
+
+
+def list_archived_sessions(archive_base: Path) -> list[_ArchivedSession]:
     """List all archived sessions with their slug and path.
 
     Returns a list of dicts with keys ``slug``, ``path``, and ``files``.
     Sorted by directory modification time (newest first).
     """
-    if not archive_base.exists():
-        return []
-    dirs = [d for d in archive_base.iterdir() if d.is_dir()]
-    dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
-    result = []
-    for d in dirs:
-        files = [f.name for f in d.iterdir() if f.is_file()]
-        result.append({"slug": d.name, "path": d, "files": files})
-    return result
+    sessions: list[tuple[int, _ArchivedSession]] = []
+    for d in _entries(archive_base):
+        try:
+            if not d.is_dir():
+                continue
+            entries = _entries(d)
+            # Even a relative symlink that no longer resolves is an archived entry.
+            if not entries:
+                continue
+            files = [f.name for f in entries if f.is_file()]
+            mtime = d.stat().st_mtime_ns
+        except FileNotFoundError:
+            continue
+        sessions.append((mtime, {"slug": d.name, "path": d, "files": files}))
+    sessions.sort(key=lambda item: item[0], reverse=True)
+    return [session for _, session in sessions]
 
 
 def load_archived_artifacts(archive_base: Path, slug: str | None = None) -> dict[str, str]:
@@ -212,7 +243,7 @@ def load_archived_artifacts(archive_base: Path, slug: str | None = None) -> dict
         subdir = sessions[0]["path"]
 
     artifacts = {}
-    for f in subdir.iterdir():
+    for f in _entries(subdir):
         if f.is_file():
             try:
                 artifacts[f.name] = f.read_text(encoding="utf-8")
