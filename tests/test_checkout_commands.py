@@ -59,7 +59,11 @@ def test_plain_install_keeps_providers_optional(provider):
 
 def _executable(path: Path, body: str):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"#!{sys.executable}\n" + textwrap.dedent(body), encoding="utf-8")
+    # A shebang splits on whitespace. Quote the interpreter in a shell launcher
+    # and replace Python's "-c" with the invoked tool path in sys.argv.
+    code = "import sys\nsys.argv.pop(0)\n" + textwrap.dedent(body)
+    command = shlex.join([sys.executable, "-c", code])
+    path.write_text(f'#!/bin/sh\nexec {command} "$0" "$@"\n', encoding="utf-8")
     path.chmod(0o755)
 
 
@@ -85,10 +89,10 @@ def checkout(tmp_path):
             scripts.mkdir(parents=True)
             (scripts / "activate").touch()
             for name in ("python", "python3", "pip", "pytest"):
-                (scripts / name).symlink_to(Path(__file__).resolve())
+                (scripts / name).symlink_to(Path(sys.argv[0]).resolve())
         elif command == "pip" and args[:1] == ["install"]:
             with open("installs.jsonl", "a") as log:
-                print(json.dumps(args[1:]), file=log)
+                print(json.dumps([sys.argv[0], args[1:]]), file=log)
         elif command == "pytest":
             os.execv(sys.executable, [sys.executable, "-m", "pytest", *args])
         else:
@@ -127,6 +131,21 @@ def _run(checkout, *command):
     )
 
 
+def test_launcher_handles_spaces_in_interpreter_path(tmp_path, monkeypatch):
+    interpreter = tmp_path / "python with spaces"
+    interpreter.symlink_to(sys.executable)
+    monkeypatch.setattr(sys, "executable", str(interpreter))
+    tool = tmp_path / "sample tool"
+    _executable(tool, """\
+        import json
+        import sys
+        print(json.dumps(sys.argv))
+    """)
+    result = _run(tmp_path, tool, "two words")
+    assert result.returncode == 0, result.stdout
+    assert json.loads(result.stdout) == [str(tool), "two words"]
+
+
 def _installed(checkout, *targets):
     assert not (checkout / ".venv").exists()
     result = _run(checkout, _make(), *targets)
@@ -139,7 +158,11 @@ def _installed(checkout, *targets):
     editable = []
     packages = []
     for line in log.read_text().splitlines():
-        args = parser.parse_args(json.loads(line))
+        installer, arguments = json.loads(line)
+        # Both shims point to the same file, so compare their containing directories.
+        bin_dir = (checkout / installer).parent
+        assert bin_dir.samefile(checkout / ".venv" / "bin"), f"Installer outside .venv: {installer}"
+        args = parser.parse_args(arguments)
         editable.extend(args.editable)
         packages.extend(args.packages)
     assert any(item == "." or item.startswith(".[") for item in editable), log.read_text()
