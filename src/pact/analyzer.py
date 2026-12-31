@@ -7,6 +7,10 @@ No LLM calls required.
 from __future__ import annotations
 
 from decimal import Decimal
+from enum import Enum
+from pathlib import PurePath
+
+from pydantic import TypeAdapter, ValidationError
 
 from pact.schemas import (
     ComponentContract,
@@ -33,10 +37,50 @@ VAGUE_WORDS = frozenset({
 # Minimum description length (word count) before flagging
 MIN_DESCRIPTION_WORDS = 10
 
+_VERSION_TYPE = TypeAdapter(int)
+
 
 def _next_id(counter: list[int]) -> str:
     counter[0] += 1
     return f"F{counter[0]:03d}"
+
+
+def _normalize_version(value: object) -> object:
+    """Apply the integer field's rules to raw values left by Python enums."""
+    if type(value) is int:
+        return value
+    while isinstance(value, Enum):
+        value = value.value
+    # Only convert scalars that serialize as text. Serializing arbitrary
+    # payloads here could consume an iterator belonging to the caller.
+    candidate = value
+    if isinstance(value, bytearray):
+        candidate = bytes(value)
+    elif isinstance(value, PurePath):
+        candidate = str(value)
+    try:
+        return _VERSION_TYPE.validate_python(candidate)
+    except ValidationError:
+        return value
+
+
+def _versions_match(expected: object, actual: object) -> bool:
+    # Compare values, never their potentially lossy diagnostic text.
+    try:
+        return bool(expected == actual)
+    except (ArithmeticError, RecursionError, TypeError, ValueError):
+        # Some enum payloads, such as a signaling NaN, cannot be compared.
+        return False
+
+
+def _version_text(version: object) -> str:
+    if isinstance(version, int):
+        # Decimal preserves all digits beyond Python's integer string limit.
+        return str(Decimal(version))
+    try:
+        return repr(version)
+    except (ValueError, RecursionError):
+        return f"<unprintable {type(version).__name__}>"
 
 
 def _check_coverage(
@@ -104,8 +148,9 @@ def _check_coverage(
         if not component_ids_match:
             continue
 
-        if suite.contract_version != contract.version:
-            # Decimal preserves all digits beyond Python's integer string limit.
+        expected = _normalize_version(contract.version)
+        actual = _normalize_version(suite.contract_version)
+        if not _versions_match(expected, actual):
             findings.append(AnalysisFinding(
                 id=_next_id(counter),
                 severity=FindingSeverity.error,
@@ -113,7 +158,7 @@ def _check_coverage(
                 component_id=node_id,
                 description=(
                     f"Test suite contract_version mismatch in {suite_path}: "
-                    f"expected {Decimal(contract.version)}, got {Decimal(suite.contract_version)}"
+                    f"expected {_version_text(expected)}, got {_version_text(actual)}"
                 ),
                 suggestion="Regenerate the test suite from the current contract",
                 artifacts=[contract_path, suite_path],
