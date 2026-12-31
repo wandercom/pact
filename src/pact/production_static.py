@@ -242,7 +242,10 @@ def _openapi_results(root: Path) -> list[StaticCheckResult]:
                     continue
                 has_429 = True
                 headers = response.get("headers", {}) if isinstance(response, dict) else {}
-                if not isinstance(headers, dict) or "Retry-After" not in headers:
+                if not isinstance(headers, dict) or not any(
+                    isinstance(name, str) and name.lower() == "retry-after"
+                    for name in headers
+                ):
                     missing_retry_after = True
             if not has_error_response:
                 missing_errors += 1

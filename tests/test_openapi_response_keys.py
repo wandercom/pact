@@ -123,3 +123,45 @@ def test_both_429_keys_in_one_response_map_are_checked(
     result = _rate_limit_result(tmp_path, paths)
 
     _assert_missing_retry_after(result)
+
+
+def test_mixed_429_keys_accept_lowercase_retry_after(tmp_path: Path) -> None:
+    (tmp_path / "openapi.yaml").write_text(
+        "{openapi: 3.0.3, info: {title: Seeds, version: '1'}, security: [{}], "
+        "paths: {/seeds: {get: {responses: {"
+        "429: {description: limited, headers: "
+        "{retry-after: {schema: {type: integer}}}}, "
+        "'429': {description: limited, headers: "
+        "{Retry-After: {schema: {type: integer}}}}}}}}}"
+    )
+
+    result = _result(run_static_checks(tmp_path), "static.openapi_rate_limit_shape")
+
+    assert isinstance(result, StaticCheckResult)
+    assert result.status == "pass"
+    assert result.severity == "info"
+    assert result.evidence == ["openapi.yaml"]
+
+
+def test_similar_header_does_not_count_as_retry_after(tmp_path: Path) -> None:
+    response = {
+        "description": "rate limited",
+        "headers": {None: {}, 42: {}, "X-Retry-After": {"schema": {"type": "integer"}}},
+    }
+    paths = {"/seeds": {"get": {"responses": {"429": response}}}}
+
+    result = _rate_limit_result(tmp_path, paths)
+
+    _assert_missing_retry_after(result)
+
+
+def test_quoted_429_accepts_mixed_case_retry_after(tmp_path: Path) -> None:
+    response = {
+        "description": "rate limited",
+        "headers": {None: {}, 42: {}, "rEtRy-AfTeR": {"schema": {"type": "integer"}}},
+    }
+    paths = {"/seeds": {"get": {"responses": {"429": response}}}}
+
+    result = _rate_limit_result(tmp_path, paths)
+
+    assert result.status == "pass"
