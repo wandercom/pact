@@ -475,3 +475,67 @@ def test_snapshot_encoding_across_locales(tmp_path, monkeypatch):
     path = _saved(tmp_path).with_name(f"{cid}.json")
     path.write_bytes(saved.model_dump_json().encode("cp1252"))
     assert load_baseline(cid, tmp_path) == saved
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_reused_name_survives_rename_publication(tmp_path, monkeypatch, overlap):
+    old, new = "water_meter", "meter_water"
+    _pair(tmp_path, old, old)
+    _rename_component(tmp_path, old, new)
+    directory = _saved(tmp_path).parent
+    path = directory / f"{old}.json"
+    replace = os.replace
+    records = []
+
+    def reuse_name():
+        _component(tmp_path, old)
+        (tmp_path / "src" / old / "reading.py").write_text("reading = 2\n")
+        saved = capture_baseline(old, tmp_path)
+        assert saved.test_passed
+        assert load_baseline(old, tmp_path) == saved
+        records.append(path.read_bytes())
+        assert _selection(tmp_path) == CLEAN
+
+    def publish(src, dst):
+        replace(src, dst)
+        if overlap and dst == directory / f"{new}.json":
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(reuse_name).result()
+
+    monkeypatch.setattr(os, "replace", publish)
+    renamed = capture_baseline(new, tmp_path)
+    if not overlap:
+        reuse_name()
+    assert len(records) == 1
+    assert path.exists() and path.read_bytes() == records[0]
+    assert load_baseline(new, tmp_path) == renamed
+    assert _selection(tmp_path) == CLEAN
+
+
+def test_retry_after_interrupted_rename_publication(tmp_path, monkeypatch):
+    old, new = "water_meter", "meter_water"
+    _pair(tmp_path, old, old)
+    _rename_component(tmp_path, old, new)
+    replace = os.replace
+
+    def interrupt(src, dst):
+        replace(src, dst)
+        raise OSError(errno.EIO, "interrupted after publication")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt)
+        with pytest.raises(OSError):
+            capture_baseline(new, tmp_path)
+    capture_baseline(new, tmp_path)
+    assert _selection(tmp_path) == CLEAN
+
+
+def test_nested_baseline_round_trip(tmp_path):
+    cid = "group/meter"
+    _component(tmp_path, cid)
+    directory = _saved(tmp_path).parent / "group"
+    directory.mkdir()
+    saved = capture_baseline(cid, tmp_path)
+    assert (directory / "meter.json").is_file()
+    assert load_baseline(cid, tmp_path) == saved
+    assert _selection(tmp_path) == CLEAN

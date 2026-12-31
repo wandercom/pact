@@ -12,12 +12,14 @@ Storage: .pact/baselines/{component_id}.json
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
 import os
 import stat
 import tempfile
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -98,9 +100,25 @@ def _resolve(name: str, known: set[str]) -> str | None:
 def _component_paths(project_dir: Path, requested: str | None = None) -> dict[str, Path]:
     """Pair live directories and saved records without merging distinct IDs."""
     root = project_dir / ".pact" / "baselines"
-    live = {d.name for d in (project_dir / "contracts").glob("*") if d.is_dir()}
-    saved = {p.stem for p in root.glob("*.json")}
-    saved.update(p.stem for p in root.glob("*.failed"))
+    contracts = project_dir / "contracts"
+    saved = {
+        str(p.relative_to(root).with_suffix(""))
+        for pattern in ("*.json", "*.failed")
+        for p in root.rglob(pattern)
+    }
+    live = {d.name for d in contracts.glob("*") if d.is_dir()}
+    # A directory containing nested components can be just a namespace.
+    nested = {
+        str(p.parent.relative_to(contracts))
+        for p in contracts.glob("*/*/**/interface.json")
+    }
+    for cid in saved | nested:
+        if "/" in cid:
+            parent = cid.split("/", 1)[0]
+            if parent not in saved and not (contracts / parent / "interface.json").exists():
+                live.discard(parent)
+            if (contracts / cid).is_dir():
+                live.add(cid)
     # A removed contract can still have a distinct implementation. Only
     # consider source directories for known components, not unrelated code.
     sources = {d.name for d in (project_dir / "src").glob("*") if d.is_dir()}
@@ -150,6 +168,27 @@ def _baseline_target(component_id: str, project_dir: Path) -> tuple[str, Path]:
     return component_id, paths[match]
 
 
+@contextmanager
+def _locked_snapshot(path: Path):
+    """Serialize replacement and retirement of an existing snapshot inode."""
+    while True:
+        try:
+            handle = path.open("rb")
+        except FileNotFoundError:
+            yield None
+            return
+        with handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            info = os.fstat(handle.fileno())
+            try:
+                current = path.stat()
+            except FileNotFoundError:
+                continue
+            if os.path.samestat(info, current):
+                yield info
+                return
+
+
 def capture_baseline(component_id: str, project_dir: Path, test_passed: bool = True) -> ArtifactBaseline:
     """Capture and save current hashes for a component's artifacts.
     
@@ -169,12 +208,31 @@ def capture_baseline(component_id: str, project_dir: Path, test_passed: bool = T
     try:
         pending.write_text(baseline.model_dump_json(indent=2), encoding="utf-8")
         if test_passed:
-            if path.exists():
-                pending.chmod(stat.S_IMODE(path.stat().st_mode))
-            target = path.parent / f"{os.path.normpath(component_id)}.json"
-            os.replace(pending, target)
-            if path != target and path.exists() and not path.samefile(target):
-                path.unlink()
+            root = project_dir / ".pact" / "baselines"
+            target = root / f"{os.path.normpath(component_id)}.json"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with ExitStack() as stack:
+                # Pin the old inode without locking it during publication.
+                # Another writer can reuse the name, but not the inode.
+                previous = None
+                if path != target:
+                    try:
+                        handle = stack.enter_context(path.open("rb"))
+                        previous = os.fstat(handle.fileno())
+                    except FileNotFoundError:
+                        pass
+                try:
+                    with _locked_snapshot(target) as existing:
+                        mode_source = existing or previous
+                        if mode_source is not None:
+                            pending.chmod(stat.S_IMODE(mode_source.st_mode))
+                        os.replace(pending, target)
+                finally:
+                    # Replace can complete just before an interruption.
+                    if previous is not None and not pending.exists():
+                        with _locked_snapshot(path) as current:
+                            if current is not None and os.path.samestat(previous, current):
+                                path.unlink()
             path.with_suffix(".failed").unlink(missing_ok=True)
             if path != target:
                 target.with_suffix(".failed").unlink(missing_ok=True)
@@ -356,6 +414,7 @@ def detect_changed_components(project_dir: Path) -> list[str]:
     Components with no saved baseline are always included (first run).
     """
     required = {"contract_hash", "test_hash", "impl_hash"}
+    root = project_dir / ".pact" / "baselines"
     changed = []
     for cid, path in _component_paths(project_dir).items():
         baseline = _read_baseline(path)
@@ -369,7 +428,7 @@ def detect_changed_components(project_dir: Path) -> list[str]:
         if (
             not baseline.test_passed
             or not required.issubset(baseline.model_fields_set)
-            or _resolve(baseline.component_id, {path.stem}) is None
+            or _resolve(baseline.component_id, {str(path.relative_to(root).with_suffix(""))}) is None
         ):
             changed.append(cid)
             continue
@@ -447,21 +506,20 @@ def build_dependency_graph_from_contracts(
     if not contracts_dir.exists():
         return graph
 
-    for comp_dir in contracts_dir.iterdir():
-        if not comp_dir.is_dir():
-            continue
-        interface_path = comp_dir / "interface.json"
+    if contracts_dir.name != "contracts":
+        graph.update({d.name: [] for d in contracts_dir.iterdir() if d.is_dir()})
+    for cid in graph:
+        interface_path = contracts_dir / cid / "interface.json"
         if not interface_path.exists():
-            graph[comp_dir.name] = []
             continue
         try:
             data = json.loads(interface_path.read_text())
             deps = data.get("dependencies") if isinstance(data, dict) else None
-            graph[comp_dir.name] = (
+            graph[cid] = (
                 [dep for dep in deps if isinstance(dep, str)]
                 if isinstance(deps, list) else []
             )
         except (OSError, ValueError):
-            graph[comp_dir.name] = []
+            graph[cid] = []
 
     return graph
