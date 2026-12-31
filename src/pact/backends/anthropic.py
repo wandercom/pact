@@ -18,6 +18,8 @@ import json
 import logging
 import os
 import re
+from enum import Enum, EnumType
+from inspect import getattr_static
 from math import inf
 from typing import TypeVar
 
@@ -285,6 +287,15 @@ class AnthropicBackend:
                         break
             return best, changes
 
+        if kind == "enum":
+            if not check and schema.get("sub_type"):
+                return data, 0
+            if check and schema.get("strict", (config or {}).get("strict", False)):
+                return data, 0 if isinstance(data, schema["cls"]) else inf
+            value, count = cls._coerce_enum(data, [item.value for item in schema["members"]])
+            # Pydantic handles scalar conversions during the built-in fit check.
+            return value, count if check or count != inf else 0
+
         record = kind in ("model-fields", "dataclass-args", "typed-dict")
         mapping = kind in ("dict", "ordered-dict", "frozendict", "counter")
         array = kind in ("list", "tuple", "named-tuple", "set", "frozenset", "generator", "deque")
@@ -345,8 +356,18 @@ class AnthropicBackend:
     def _builtin_shape(cls, schema: dict) -> bool:
         """Only schemas made entirely of built-in types are safe to probe."""
         kind = schema["type"]
-        if kind in ("str", "bytes", "int", "float", "bool", "none", "any"):
+        if kind in (
+            "str", "bytes", "int", "float", "bool", "none", "any", "decimal", "fraction",
+            "complex", "date", "datetime", "time", "timedelta", "uuid", "url", "multi-host-url",
+        ):
             return True
+        if kind == "enum":
+            # A custom lookup must run only during final validation.
+            enum_cls = schema["cls"]
+            return (
+                type(enum_cls) is EnumType
+                and getattr_static(enum_cls, "_missing_") is getattr_static(Enum, "_missing_")
+            )
         if kind not in ("list", "tuple", "set", "frozenset", "dict", "nullable", "json"):
             return False
         for name in ("items_schema", "keys_schema", "values_schema", "schema"):
@@ -359,14 +380,41 @@ class AnthropicBackend:
                 return False
         return True
 
+    @classmethod
+    def _coerce_enum(cls, data, members: list):
+        """Match array or object members without decoding a literal alternative."""
+        if data in members:
+            return data, 0
+        if not any(isinstance(member, (list, dict)) for member in members):
+            return data, inf
+
+        encoded = isinstance(data, str)
+        value = cls._repair_json(data.strip()) if encoded else data
+        if not isinstance(value, (list, dict)):
+            return data, inf
+
+        container = list if isinstance(value, list) else dict
+        best, changes = data, inf
+        for member in members:
+            if not isinstance(member, container) or len(member) != len(value):
+                continue
+            if isinstance(value, dict) and member.keys() != value.keys():
+                continue
+            candidate = value.copy()
+            count = int(encoded)
+            for key, item in enumerate(value) if isinstance(value, list) else value.items():
+                candidate[key], cost = cls._coerce_enum(item, [member[key]])
+                count += cost
+            if count < changes:
+                best, changes = candidate, count
+        return best, changes
+
     @staticmethod
     def _matches_scalar(data, schema: dict) -> bool:
         """Identify text and literal alternatives without calling user validators."""
         kind = schema["type"]
         if kind == "literal":
             return data in schema["expected"]
-        if kind == "enum":
-            return any(data == item.value for item in schema["members"])
         if kind == "function-plain":
             return True
         if isinstance(data, str):
@@ -440,29 +488,51 @@ class AnthropicBackend:
             return None
 
         # Keep quoted text such as "[1,]" intact when removing trailing commas.
-        tokens = r'''("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|,\s*(?=[}\]])'''
+        trailing_comma = r",\s*(?=[}\]])"
+        tokens = r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|''' + trailing_comma
 
-        def repair(match: re.Match) -> str:
+        def repair(match: re.Match, *, single_quotes: bool = False) -> str:
             token = match[0]
             if token.startswith(","):
                 return ""
-            if token.startswith("'"):
+            # Inside quotes the comma can be literal. Escape its whitespace
+            # here and let the nested field's schema decide whether to remove it.
+            token = re.sub(trailing_comma, lambda m: json.dumps(m[0])[1:-1], token)
+            if single_quotes and token.startswith("'"):
                 # Keep existing escapes and quote any embedded JSON text.
                 body = re.sub(r'(\\.)|"', lambda m: m[1] or r'\"', token[1:-1])
                 return '"' + body.replace(r"\'", "'") + '"'
             return token
 
+        def nested_separators(match: re.Match) -> str:
+            # Mixed escaped delimiters can merge two nested items into one.
+            # Leave ordinary apostrophes and quoted commas alone.
+            token = match[0]
+            if r'\"' not in token or not token[1:].lstrip().startswith(("[", "{")):
+                return token
+            fixed = re.sub(r"(?<!\\)\\'(\s*[:,]\s*)\\'", r'\\"\1\\"', token)
+            if fixed == token:
+                return token
+            # Treat the marks as delimiters only if they form a container.
+            try:
+                inner = json.loads(re.sub(tokens, repair, '"' + fixed[1:-1] + '"'))
+                json.loads(re.sub(tokens, repair, inner))
+            except (ValueError, RecursionError):
+                return token
+            return fixed
+
         def candidates():
             yield s
             if "," in s:
-                yield re.sub(tokens, r"\1", s)
+                yield re.sub(tokens, repair, s)
             if "'" in s:
                 # Mismatched delimiters can span fields, e.g. {'a': 'x", "b": "y'}.
                 # Try matching them as JSON before treating each pair as one string.
                 quotes = {"'": '"', r"\'": "'"}
-                normalized = re.sub(r"\\.|'", lambda m: quotes.get(m[0], m[0]), s)
-                yield re.sub(tokens, r"\1", normalized)
-                yield re.sub(tokens, repair, s)
+                nested = re.sub(tokens, nested_separators, s) if r"\'" in s else s
+                normalized = re.sub(r"\\.|'", lambda m: quotes.get(m[0], m[0]), nested)
+                yield re.sub(tokens, repair, normalized)
+                yield re.sub(tokens, lambda m: repair(m, single_quotes=True), s)
 
         for candidate in candidates():
             try:
