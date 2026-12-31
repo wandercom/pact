@@ -41,3 +41,7 @@ Thumbs.db
 model_pricing.json
 .envrc
 .direnv/
+
+# Generated artifact metadata (keep matching directories visible)
+*.meta.json
+!*.meta.json/
