@@ -2,21 +2,150 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import socket
 from functools import partial
+from types import SimpleNamespace
+from typing import Annotated, Any
 from unittest.mock import patch
 
 import httpx
 import pytest
+from pydantic import BaseModel, Field, RootModel, WithJsonSchema
 
+from pact.agents.base import AgentBase
 from pact.backends.openai import _schemas
 from pact.budget import BudgetExceeded
 from pact.schemas import ComponentContract, InterviewResult
-from pact.schemas_shaping import Appetite, ShapingPitch
-from tests.test_gemini_reply_budget import _assess
+from pact.schemas_shaping import Appetite, Place, RegionMap, ShapingPitch
+from tests.test_gemini_reply_budget import MODEL, _assess, _reply
 from tests.test_gemini_reply_budget import budget as budget
+from tests.test_gemini_reply_budget import generate_content as generate_content
 from tests.test_structured_backend_boundaries import _accepts
+
+
+class Metadata(BaseModel):
+    extra: Annotated[dict[str, Any], WithJsonSchema({"type": "object"})]
+
+
+def _record_extra(budget, model):
+    with patch("pact.backends.gemini.os", environ={"GEMINI_API_KEY": "fake"}):
+        agent = AgentBase(budget=budget, model=MODEL, backend="gemini")
+        return asyncio.run(agent.assess(model, "Record an extra", ""))
+
+
+class TestSchemaSelection:
+    @pytest.fixture
+    def schema_client(self, generate_content, monkeypatch):
+        """Expose both config fields on the local reply-budget client."""
+        from google.genai import types
+
+        class Config(SimpleNamespace):
+            model_fields = {"response_schema": None, "response_json_schema": None}
+
+        monkeypatch.setattr(types, "GenerateContentConfig", Config)
+        return generate_content
+
+    @pytest.mark.parametrize("model, raw, field", [
+        (Metadata, '{"extra":{"blue":1}}', "response_json_schema"),
+        (Place, '{"name":"tray"}', "response_schema"),
+    ])
+    def test_agent_selects_schema_for_open_and_named_objects(
+        self, schema_client, budget, model, raw, field,
+    ):
+        schema_client.return_value = _reply(raw)
+        result, _, _ = _record_extra(budget, model)
+
+        schema_client.assert_awaited_once()
+        config = schema_client.await_args.kwargs["config"]
+        assert vars(config).keys() & config.model_fields.keys() == {field}
+        assert getattr(config, field) == model.model_json_schema()
+        assert result.model_dump(exclude_unset=True) == json.loads(raw)
+
+    @pytest.mark.parametrize("shape, field", [
+        ({"type": ["object", "null"]}, "response_json_schema"),
+        ({"type": ("null", "object")}, "response_json_schema"),
+        ({"anyOf": ({"type": "null"}, {"type": "object"})}, "response_json_schema"),
+        ({"type": "object", "properties": {}}, "response_json_schema"),
+        ({"type": "object", "additionalProperties": {}}, "response_json_schema"),
+        ({"type": "object", "additional_properties": {}}, "response_json_schema"),
+        ({"type": "object", "unevaluatedProperties": {}}, "response_json_schema"),
+        ({"patternProperties": {"^blue": {"type": "integer"}}}, "response_json_schema"),
+        ({"type": "object", "additionalProperties": False}, "response_schema"),
+        ({"type": "object", "additional_properties": False}, "response_schema"),
+        ({"type": "object", "unevaluatedProperties": False}, "response_schema"),
+        ({"type": "object", "properties": None}, "response_schema"),
+    ])
+    def test_open_and_closed_object_schemas(self, schema_client, budget, shape, field):
+        class Record(BaseModel):
+            extra: Annotated[dict[str, Any] | None, WithJsonSchema(shape)]
+
+        extra = {"blue": 1} if field == "response_json_schema" else {}
+        schema_client.return_value = _reply(json.dumps({"extra": extra}))
+        result, _, _ = _assess(budget, schema=Record)
+
+        config = schema_client.await_args.kwargs["config"]
+        assert getattr(config, field) == json.loads(json.dumps(Record.model_json_schema()))
+        assert result.extra == extra
+
+    def test_deep_examples_remain_literal_data(self, schema_client, budget):
+        example: Any = {"$ref": "literal", "default": 0}
+        for _ in range(550):
+            example = [example]
+        shape = {"type": "object", "examples": [{"levels": example}]}
+
+        class Record(BaseModel):
+            extra: Annotated[dict[str, Any], WithJsonSchema(shape)]
+
+        schema_client.return_value = _reply('{"extra":{}}')
+        result, _, _ = _assess(budget, schema=Record)
+
+        wire = schema_client.await_args.kwargs["config"].response_json_schema
+        assert wire["properties"]["extra"]["examples"] == [{"levels": example}]
+        assert result.extra == {}
+
+    def test_blocked_request_preserves_cached_schema(self, schema_client, budget):
+        cached = ShapingPitch.model_json_schema()
+        budget.per_project_cap = 0.00005
+        assert not budget.record_tokens(100, 20)
+        with (
+            patch.object(ShapingPitch, "model_json_schema", return_value=cached),
+            pytest.raises(BudgetExceeded),
+        ):
+            _assess(budget, schema=ShapingPitch)
+
+        schema_client.assert_not_awaited()
+        assert cached == ShapingPitch.model_json_schema()
+
+    @pytest.mark.parametrize("constraint", [
+        {"required": ["regions"]},
+        {"anyOf": [{"required": ["regions"]}, {"required": ["annotations"]}]},
+    ])
+    def test_referenced_map_preserves_field_constraints(
+        self, schema_client, budget, constraint,
+    ):
+        class Group(BaseModel):
+            places: RegionMap = Field(description="Named regions", json_schema_extra=constraint)
+
+        class Groups(RootModel[Group]):
+            pass
+
+        data = {"places": {"regions": {"north": ["tray"]}}}
+        schema_client.return_value = _reply(json.dumps(data))
+        result, _, _ = _assess(budget, schema=Groups)
+
+        schema = schema_client.await_args.kwargs["config"].response_json_schema
+        assert schema["title"] == "Groups"
+        assert any(node.get("description") == "Named regions" for node in _schemas(schema))
+        for node in _schemas(schema):
+            if "$ref" in node:
+                assert all(key.startswith("$") for key in node), node
+        assert _accepts(schema, data)
+        assert _accepts(schema, {"places": {"annotations": None}}) is ("anyOf" in constraint)
+        assert not _accepts(schema, {"places": {}})
+        assert not _accepts(schema, {"places": {"regions": {"north": [1]}}})
+        assert result.root.places.regions == {"north": ["tray"]}
 
 
 @pytest.fixture
@@ -84,6 +213,28 @@ def _schema(request, before=(0, 0)):
         if "$ref" in node:
             assert all(key.startswith("$") for key in node), node
     return schema
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "referenced"])
+def test_implicit_map_in_developer_request(developer_api, budget, nested):
+    class Record(BaseModel):
+        metadata: Metadata = Field(description="Extra values")
+
+    def payload(fields):
+        return {"metadata": fields} if nested else fields
+
+    replies, requests = developer_api
+    data = payload({"extra": {"blue": 1}})
+    replies.append(_response(data))
+
+    result, _, _ = _record_extra(budget, Record if nested else Metadata)
+
+    (request,) = requests
+    schema = _schema(request)
+    assert _accepts(schema, data)
+    assert not _accepts(schema, payload({}))
+    assert not _accepts(schema, payload({"extra": []}))
+    assert result.model_dump() == data
 
 
 def test_pitch_without_optional_region_map(developer_api, budget):

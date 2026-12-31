@@ -115,6 +115,44 @@ def _validate_json(schema: type[T], raw: str) -> T:
         return schema.model_validate(json.loads(raw))
 
 
+def _is_open_mapping(node: dict) -> bool:
+    """Recognize typed maps and bare object schemas without named fields."""
+    if node.get("patternProperties"):
+        return True
+    for key in ("additionalProperties", "additional_properties", "unevaluatedProperties"):
+        if key in node:
+            return node[key] is True or isinstance(node[key], dict)
+
+    if node.get("properties"):
+        return False
+    kind = node.get("type")
+    return "object" in kind if isinstance(kind, list) else kind == "object"
+
+
+def _mapping_schema(schema: dict) -> dict | None:
+    """Prepare a request copy only for schemas containing open maps."""
+    try:
+        # Copy cached schemas and visit custom tuples as the arrays sent on the wire.
+        wire: dict = json.loads(json.dumps(schema))
+        nodes = list(_schemas(wire))
+    except (AttributeError, TypeError, ValueError, RecursionError):
+        # Leave SDK-specific forms such as properties=None to response_schema.
+        return None
+    if not any(_is_open_mapping(node) for node in nodes):
+        return None
+
+    for node in nodes:
+        if "$ref" not in node:
+            continue
+        # Gemini allows only $-prefixed siblings of $ref. Keep descriptions
+        # and constraints on the field and isolate the reference in one branch.
+        node.pop("default", None)
+        if any(not key.startswith("$") for key in node):
+            keyword = "anyOf" if "anyOf" not in node else "allOf"
+            node.setdefault(keyword, []).append({"$ref": node.pop("$ref")})
+    return wire
+
+
 class GeminiBackend:
     """Backend using the Google Gemini API with Pydantic structured output."""
 
@@ -157,20 +195,11 @@ class GeminiBackend:
 
         # The Developer API rejects open mappings in response_schema, even in $defs.
         fields = getattr(types.GenerateContentConfig, "model_fields", None) or {}
-        if "response_json_schema" in fields and any(
-            node.get("additionalProperties") not in (None, False)
-            or node.get("additional_properties")
-            or node.get("patternProperties")
-            for node in _schemas(json_schema)
-        ):
-            # Gemini allows only $-prefixed siblings of $ref. Pydantic adds
-            # default annotations here, including inside referenced models.
-            for node in _schemas(json_schema):
-                if "$ref" in node:
-                    node.pop("default", None)
-            schema_args: dict = {"response_json_schema": json_schema}
-        else:
-            schema_args = {"response_schema": json_schema}
+        schema_args: dict = {"response_schema": json_schema}
+        if "response_json_schema" in fields:
+            mapping = _mapping_schema(json_schema)
+            if mapping is not None:
+                schema_args = {"response_json_schema": mapping}
 
         config = types.GenerateContentConfig(
             system_instruction=system,
