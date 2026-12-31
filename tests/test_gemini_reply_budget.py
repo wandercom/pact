@@ -12,6 +12,8 @@ import pytest
 from pydantic import ValidationError, model_validator
 
 from pact.adopt import adopt_codebase
+from pact.agents.base import AgentBase
+from pact.agents.code_author import author_code
 from pact.backends.gemini import GeminiBackend
 from pact.budget import (
     BudgetExceeded,
@@ -19,6 +21,13 @@ from pact.budget import (
     PhaseBudget,
     estimate_tokens,
     load_pricing_file,
+)
+from pact.schemas import (
+    ComponentContract,
+    ContractTestSuite,
+    InterviewResult,
+    PlanEvaluation,
+    ResearchReport,
 )
 from pact.schemas_shaping import Appetite, Place, ShapingPitch
 from pact.schemas_testgen import ToolIndex
@@ -58,6 +67,13 @@ def budget():
 
 def _reply(text, usage=None, parsed=None):
     return SimpleNamespace(text=text, parsed=parsed, usage_metadata=usage)
+
+
+def _sdk_parse(config, raw):
+    """A model class lets the SDK run its validators before returning a reply."""
+    if isinstance(config.response_schema, type):
+        return config.response_schema.model_validate_json(raw)
+    return json.loads(raw)
 
 
 def _assess(budget, prompt=PROMPT, system="", schema=Place):
@@ -103,6 +119,32 @@ def test_parsed_reply_excludes_persistence_metadata(generate_content, budget):
 
     assert result is parsed
     assert (in_tok, out_tok) == budget.project_tokens == (100, estimate_tokens(raw))
+
+
+@pytest.mark.parametrize("raw, audits", [
+    ("{}", 0),
+    ('{"questions":[]}', 0),
+    (
+        '{"questions":["Sort?"],"user_answers":{"Sort?":"yes"},'
+        '"audited_answers":[{"question_id":"q_007","answer":"yes",'
+        '"source":"user_interactive","confidence":1.0}]}',
+        2,
+    ),
+])
+def test_parsed_interview_counts_only_fields_before_binding(generate_content, budget, raw, audits):
+    def reply(*, model, contents, config):
+        return _reply(None, parsed=_sdk_parse(config, raw))
+
+    generate_content.side_effect = reply
+    result, in_tok, out_tok = _assess(budget, schema=InterviewResult)
+
+    generate_content.assert_awaited_once()
+    config = generate_content.await_args.kwargs["config"]
+    assert config.response_schema == InterviewResult.model_json_schema()
+    assert result.questions == json.loads(raw).get("questions", [])
+    assert len(result.audited_answers) == audits
+    assert (in_tok, out_tok) == budget.project_tokens == (100, estimate_tokens(raw))
+    assert budget.records == [(100, estimate_tokens(raw))]
 
 
 def test_prefer_parsed_result_but_charge_actual_text(generate_content, budget):
@@ -169,6 +211,62 @@ def test_over_budget_reply_stops_before_validation_or_retry(
     assert budget.records == [(100, output_tokens)]
     assert budget.project_tokens == (100, output_tokens)
     assert budget.project_spend == 0.0001
+
+
+@pytest.fixture
+def code_response():
+    """Get the code author's local CodeResponse schema through its agent call."""
+    agent = AsyncMock(spec=AgentBase)
+    agent.assess_cached.side_effect = [
+        (ResearchReport(task_summary="Sort jars"), 0, 0),
+        (PlanEvaluation(plan_summary="Sort by name"), 0, 0),
+        (SimpleNamespace(files={}), 0, 0),
+    ]
+    contract = ComponentContract(component_id="fern", name="Fern", description="Sort jars")
+    suite = ContractTestSuite(component_id="fern", contract_version=1)
+    asyncio.run(author_code(agent, contract, suite))
+    return agent.assess_cached.await_args.args[0]
+
+
+@pytest.mark.parametrize("over_cap", [True, False], ids=["refused", "retry"])
+def test_charge_malformed_code_before_validation(generate_content, budget, code_response, over_cap):
+    # CodeResponse's before-validator calls .get() even if the reply is an array.
+    valid = '{"files":{"fern.py":"pass"}}'
+    replies = iter(["[]", "[]", valid])
+
+    def reply(*, model, contents, config):
+        text = next(replies)
+        return _reply(text, parsed=_sdk_parse(config, text))
+
+    generate_content.side_effect = reply
+    if over_cap:
+        budget.per_project_cap = 0.00005
+        with pytest.raises(BudgetExceeded):
+            _assess(budget, schema=code_response)
+        generate_content.assert_awaited_once()
+        assert budget.records == [(100, 1)]
+    else:
+        result, in_tok, out_tok = _assess(budget, schema=code_response)
+        assert result.files == {"fern.py": "pass"}
+        assert (in_tok, out_tok) == (100, estimate_tokens(valid))
+        assert generate_content.await_count == 3
+        assert budget.records == [(100, 1), (100, 1), (100, estimate_tokens(valid))]
+
+
+def test_reported_usage_on_three_malformed_code_replies(generate_content, budget, code_response):
+    budget.per_project_cap = 0.002
+    usage = SimpleNamespace(prompt_token_count=1_000, candidates_token_count=10)
+
+    def reply(*, model, contents, config):
+        return _reply("[]", usage, parsed=_sdk_parse(config, "[]"))
+
+    generate_content.side_effect = reply
+    with pytest.raises(BudgetExceeded):
+        _assess(budget, schema=code_response)
+
+    assert generate_content.await_count == 3
+    assert budget.records == [(1_000, 10)] * 3
+    assert budget.project_tokens == (3_000, 30)
 
 
 def test_charge_each_reply_before_retry_and_return_only_success_counts(generate_content, budget):
@@ -317,6 +415,7 @@ def test_adoption_does_not_retry_after_sibling_exhausts_budget(tmp_path, generat
     with (
         patch("pact.tool_index.build_tool_index", return_value=ToolIndex()),
         patch("pact.backends.gemini.os", environ={"GEMINI_API_KEY": "fake"}),
+        patch("pact.budget.pricing_for_model", return_value=(0.30, 2.50)),
     ):
         adoption = adopt_codebase(
             tmp_path, budget=0.00005, model=MODEL, backend="gemini", workers=2,

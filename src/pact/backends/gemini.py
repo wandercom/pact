@@ -1,6 +1,6 @@
 """Google Gemini backend — structured output via response_schema.
 
-Uses the google-genai SDK with native Pydantic support.
+Charge replies before running Pydantic validators on the supplied data.
 """
 
 from __future__ import annotations
@@ -10,12 +10,11 @@ import logging
 import os
 from typing import TypeVar
 
-from pydantic import BaseModel, RootModel, ValidationError
+from pydantic import BaseModel, RootModel
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import to_jsonable_python
 
 from pact.budget import BudgetExceeded, BudgetTracker, estimate_tokens
-from pact.schemas import InterviewResult
 
 logger = logging.getLogger(__name__)
 
@@ -40,10 +39,6 @@ def _response_fields(value: object) -> object:
             if isinstance(field.validation_alias, str):
                 name = field.validation_alias
         result[name] = item
-
-    # Binding question IDs marks even the default empty list as supplied.
-    if isinstance(value, InterviewResult) and not value.questions:
-        result.pop("questions", None)
     return result
 
 
@@ -97,13 +92,16 @@ class GeminiBackend:
         system: str,
         max_tokens: int = 32768,
     ) -> tuple[T, int, int]:
-        """Call Gemini with Pydantic schema enforcement via response_schema."""
+        """Request structured JSON and validate the reply after recording usage."""
         from google.genai import types
 
         config = types.GenerateContentConfig(
             system_instruction=system,
             response_mime_type="application/json",
-            response_schema=schema,
+            # A model class lets the SDK run validators before returning usage.
+            # Keep the supplied fields intact until after charging, including
+            # empty questions and any audits that Pact will bind locally.
+            response_schema=schema.model_json_schema(),
             max_output_tokens=max_tokens,
         )
 
@@ -137,21 +135,19 @@ class GeminiBackend:
             if not self._budget.record_tokens(in_tok, out_tok):
                 raise BudgetExceeded(f"Budget exceeded after {in_tok}+{out_tok} tokens")
 
-            # Try parsed response first (native Pydantic support)
             if isinstance(parsed, schema):
                 return parsed, in_tok, out_tok
 
-            # Fall back to manual parsing from text
-            if not text:
+            if parsed is None and not text:
                 if attempt < 2:
                     continue
                 raise RuntimeError(f"Empty response for {schema.__name__}")
 
             try:
-                raw = json.loads(text)
-                parsed = schema.model_validate(raw)
-                return parsed, in_tok, out_tok
-            except (ValueError, ValidationError) as e:
+                raw = parsed if parsed is not None else json.loads(text)
+                return schema.model_validate(raw), in_tok, out_tok
+            except (AttributeError, TypeError, ValueError) as e:
+                # Before-validators may assume a mapping even for malformed JSON shapes.
                 if attempt < 2:
                     logger.warning("Parse error (attempt %d): %s", attempt + 1, e)
                     continue
