@@ -115,11 +115,11 @@ print_status() {
 # Keep one structured snapshot. Details may contain timestamps or whole log lines.
 read_log() {
     local log metadata
-    AUDIT_TS=""
+    AUDIT_TS="" DISPATCH_COUNT=""
     log=$("$PACT" log "$PROJECT" --json) || return 1
     # cmd_log reports an empty audit in plain text even with --json.
     if [[ "$log" == "No audit entries." ]]; then
-        LOG_COUNT=0 LOG="[]"
+        LOG_COUNT=0 DISPATCH_COUNT=0 LOG="[]"
         return 0
     fi
     metadata=$("$PYTHON_BIN" -BIS -c '
@@ -127,9 +127,10 @@ import json
 import sys
 
 entries = json.load(sys.stdin)
-print(len(entries), entries[-1].get("timestamp", "")[:19] if entries else "")
+dispatches = sum(entry.get("action") == "daemon_dispatch" for entry in entries)
+print(len(entries), dispatches, entries[-1].get("timestamp", "")[:19] if entries else "")
 ' <<< "$log") || return 1
-    read -r LOG_COUNT AUDIT_TS <<< "$metadata"
+    read -r LOG_COUNT DISPATCH_COUNT AUDIT_TS <<< "$metadata"
     LOG=$log
 }
 
@@ -151,11 +152,9 @@ for entry in json.load(sys.stdin)[-int(sys.argv[1]):]:
 }
 
 show_log_updates() {
-    local delta=0 noun=entries
+    local delta noun=entries
     read_log || return 1
-    if [[ -n "$SEEN_LOG_ENTRIES" ]]; then
-        delta=$(( LOG_COUNT - SEEN_LOG_ENTRIES ))
-    fi
+    delta=$(( LOG_COUNT - SEEN_LOG_ENTRIES ))
     if (( delta != 0 )); then
         # Multiple entries can have the same second-resolution timestamp.
         LAST_AUDIT_TS=""
@@ -188,9 +187,9 @@ iso_to_epoch() {
         || date -d "$1" '+%s' 2>/dev/null
 }
 
-# A replacement can finish while we wait. pact resume deliberately reopens
-# failed runs, so only resume the same active or paused state we observed.
-resume_run() {
+# The run may finish while we print components or wait for a replacement.
+# In particular, pact resume deliberately reopens failed runs.
+run_is_current() {
     if ! "$PYTHON_BIN" -BIS -c '
 import json
 import sys
@@ -201,20 +200,33 @@ try:
         state = json.load(stream)
 except (OSError, ValueError):
     sys.exit(1)
-if not isinstance(state, dict) or state.get("id") != run_id or state.get("status") != status:
+# RunState requires id and project_dir, and defaults an omitted status to active.
+if not isinstance(state, dict) or not isinstance(state.get("project_dir"), str):
+    sys.exit(1)
+if state.get("id") != run_id or state.get("status", "active") != status:
     sys.exit(1)
 ' "$PROJECT/.pact/state.json" "$RUN_ID" "$STATE"; then
         echo "[$(ts)] ⚠  run changed or unavailable — deferring to next status" >&2
-        return
+        return 1
     fi
+}
+
+resume_run() {
+    run_is_current || return
     "$PACT" resume "$PROJECT" || echo "[$(ts)] ⚠  pact resume failed" >&2
 }
 
 restart_daemon() {
+    run_is_current || return
+    if [[ "$DAEMON" == stopped ]]; then
+        echo "[$(ts)] ⚠  daemon dead — restarting..."
+    fi
     "$PACT" daemon "$PROJECT" &
     sleep 4
     resume_run
     RESTARTED=1
+    RESTART_RUN=$RUN_ID RESTART_STATE=$STATE RESTART_PHASE=$PHASE
+    RESTART_DISPATCHES=$DISPATCH_COUNT
     LAST_AUDIT_TS=""
 }
 
@@ -232,6 +244,10 @@ check_hang() {
         if [[ -n "$DPID" ]]; then
             [ "$DPID" -gt 0 ] && [ "$DPID" -le 2147483647 ] || return
         fi
+        # Confirm silence after component display without advancing the display cursor.
+        read_log || return
+        [[ "$LOG_COUNT" == "$SEEN_LOG_ENTRIES" && "$AUDIT_TS" == "$LAST_AUDIT_TS" ]] || return
+        run_is_current || return
         echo "[$(ts)] ⚠  SILENT HANG — no new entries for ${silent_secs}s — restarting"
         if [[ -n "$DPID" ]]; then
             kill "$DPID" 2>/dev/null || true
@@ -247,6 +263,7 @@ recover_run() {
     local approval
     if [[ "$STATE" == paused && "$REASON" == "Interview questions pending"* ]]; then
         LAST_AUDIT_TS=""
+        run_is_current || return
         echo "[$(ts)] → INTERVIEW PAUSE — running: pact approve"
         if ! approval=$("$PACT" approve "$PROJECT") || [[ "$approval" == "No interview found." ]]; then
             echo "[$(ts)] ⚠  pact approve failed — $approval" >&2
@@ -269,7 +286,6 @@ recover_run() {
 
     LAST_AUDIT_TS=""
     if [[ "$DAEMON" == stopped && "$RESTARTED" == 0 ]]; then
-        echo "[$(ts)] ⚠  daemon dead — restarting..."
         restart_daemon
     fi
 }
@@ -282,9 +298,9 @@ printf "  pact:     %s\n" "$PACT"
 printf "  interval: %ss   hang-timeout: %ss   (Ctrl+C to stop)\n" "$INTERVAL" "$STUCK_TIMEOUT"
 sep
 
-# Establish the starting point without hiding history in periodic or failure reports.
+# Only a successful initial read establishes history we can omit.
 LOG_COUNT=0
-SEEN_LOG_ENTRIES=""
+SEEN_LOG_ENTRIES=0
 LAST_AUDIT_TS=""
 if read_log; then
     SEEN_LOG_ENTRIES=$LOG_COUNT
@@ -295,7 +311,6 @@ fi
 
 POLL=0
 LAST_PHASE=""
-LAST_RUN_ID=""
 RESTARTED=0
 
 while true; do
@@ -328,17 +343,27 @@ while true; do
     esac
 
     (( POLL++ ))
-    # A repeated missing-daemon message is the same outage until we see recovery or a new run.
-    if [[ "$DAEMON" == running || "$RUN_ID" != "$LAST_RUN_ID" ]]; then
-        RESTARTED=0
-    fi
-    LAST_RUN_ID=$RUN_ID
 
     # ── periodic snapshots and incremental audit entries ───────
     if (( POLL % 5 == 0 )) || [[ -n "$PHASE" && -n "$LAST_PHASE" && "$PHASE" != "$LAST_PHASE" ]]; then
         show_log_updates tail
     else
         show_log_updates
+    fi
+
+    # A replacement can dispatch work, advance or pause, and die between polls.
+    # Keep suppressing duplicate starts only while the same outage persists.
+    if [[ "$RESTARTED" == 1 ]]; then
+        if [[ "$DAEMON" == running || "$RUN_ID" != "$RESTART_RUN" || "$STATE" != "$RESTART_STATE" ||
+              ( -n "$PHASE" && -n "$RESTART_PHASE" && "$PHASE" != "$RESTART_PHASE" ) ]]; then
+            RESTARTED=0
+        elif [[ -n "$DISPATCH_COUNT" ]]; then
+            # An unreadable log cannot establish a baseline or prove progress.
+            if [[ -n "$RESTART_DISPATCHES" ]] && (( DISPATCH_COUNT > RESTART_DISPATCHES )); then
+                RESTARTED=0
+            fi
+            RESTART_DISPATCHES=$DISPATCH_COUNT
+        fi
     fi
 
     print_components
