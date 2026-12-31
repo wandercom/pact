@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 from pact.readiness import ReadinessProfile
 
@@ -91,11 +91,23 @@ class ArchitectureLaws(BaseModel):
     laws: list[ArchitectureLaw] = Field(default_factory=list)
 
 
+def _validate_required_text(value: str) -> str:
+    # Import here because production_validation imports these schemas.
+    from pact.production_validation import _is_placeholder
+
+    if _is_placeholder(value):
+        raise ValueError("Text must not be blank or contain a placeholder.")
+    return value
+
+
+RequiredText = Annotated[str, AfterValidator(_validate_required_text)]
+
+
 class PreflightRule(BaseModel):
     """A pre-committed implementation constraint or fallback."""
 
-    id: str
-    rule: str
+    id: RequiredText
+    rule: RequiredText
     trigger: str = ""
     action: str = ""
 
@@ -120,9 +132,9 @@ class LiveValidationReport(BaseModel):
 class GateItem(BaseModel):
     """One falsifiable production-readiness gate item."""
 
-    id: str
-    category: str
-    description: str
+    id: RequiredText
+    category: RequiredText
+    description: RequiredText
     evidence_kind: EvidenceKind
     evidence_source: str = ""
     status: GateStatus = "pending"
@@ -135,7 +147,7 @@ class ProductionGate(BaseModel):
     """The machine-checkable production-readiness gate."""
 
     version: str = "1"
-    items: list[GateItem] = Field(default_factory=list)
+    items: list[GateItem] = Field(..., min_length=1)
 
 
 class NaRecord(BaseModel):
