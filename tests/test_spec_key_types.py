@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict, deque
+from dataclasses import dataclass
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -10,8 +12,10 @@ import re
 
 import pytest
 import yaml
+from pydantic import BaseModel
 
 from pact.cli import cmd_spec
+from pact.config import GlobalConfig, load_project_config, resolve_environment
 from pact.readiness import (
     BuildSpec,
     BuildSpecError,
@@ -182,3 +186,143 @@ def test_dump_normalizes_values_and_preserves_keys(project):
     apply_build_spec(project, spec)
     assert yaml.safe_load((project / "build_spec.yaml").read_bytes()) == dumped
     assert yaml.safe_load((project / "pact.yaml").read_bytes())["custom"] == dumped["config"]["custom"]
+
+
+@pytest.mark.parametrize("mapping", [dict, OrderedDict])
+def test_apply_programmatic_mapping_twice(project, mapping):
+    spec = BuildSpec(config={"custom": mapping([(1, "numeric"), ("1", "text")])})
+    shown = json.loads(spec.model_dump_json())["config"]["custom"]
+    assert shown == {"int:1": "numeric", "1": "text"}
+    snapshots = []
+    for _ in range(2):
+        apply_build_spec(project, spec)
+        config = (project / "pact.yaml").read_bytes()
+        tracked = (project / "build_spec.yaml").read_bytes()
+        snapshots.append((config, tracked))
+        assert yaml.safe_load(config)["budget"] == 10
+        _assert_keys(yaml.safe_load(config)["custom"], 1, "1")
+        _assert_keys(yaml.safe_load(tracked)["config"]["custom"], 1, "1")
+    assert snapshots[1] == snapshots[0]
+
+
+@pytest.mark.parametrize("token", ['"1.0e+3"', "1.0e+3"])
+def test_environment_exponent_key(project, token):
+    tracked = project / "build_spec.yaml"
+    tracked.write_text(
+        "config: {environment: {inherit_path: false, env_vars: {%s: alpha}}}\n" % token
+    )
+    spec = load_build_spec(tracked)
+    apply_build_spec(project, spec, source_path=tracked)
+    environment = resolve_environment(load_project_config(project), GlobalConfig())
+    assert environment.env_vars == {"1.0e+3": "alpha"}
+    assert environment.build_env("")["1.0e+3"] == "alpha"
+    assert spec.config["environment"]["env_vars"] == environment.env_vars
+
+
+def test_environment_distinct_spellings_and_merge(project):
+    tracked = project / "build_spec.yaml"
+    tracked.write_text(
+        "config:\n"
+        "  environment:\n"
+        "    env_vars: {<<: {1.0E+3: first, 1.0e+3: old}, 1.0e+3: second, -0.0e+9: third, 1.0e+999: huge}\n"
+    )
+    spec = load_build_spec(tracked)
+    apply_build_spec(project, spec, source_path=tracked)
+    environment = resolve_environment(load_project_config(project), GlobalConfig())
+    assert environment.env_vars == {
+        "1.0E+3": "first", "1.0e+3": "second", "-0.0e+9": "third", "1.0e+999": "huge",
+    }
+
+
+def test_environment_cannot_use_two_identical_names(project):
+    tracked = project / "build_spec.yaml"
+    tracked.write_text('config: {environment: {env_vars: {1.0e+3: alpha, "1.0e+3": beta}}}\n')
+    with pytest.raises(BuildSpecError) as error:
+        load_build_spec(tracked)
+    assert str(error.value).count("1.0e+3") >= 2
+
+
+def test_alias_uses_field_key_type(project):
+    tracked = project / "build_spec.yaml"
+    tracked.write_text(
+        "config:\n"
+        "  custom: &names {+1.0E+03: alpha}\n"
+        "  environment: {env_vars: *names}\n"
+        "  role_models: *names\n"
+        "  role_timeouts: {1.0e+3: 2.0e+2}\n"
+    )
+    spec = load_build_spec(tracked)
+    assert spec.config["custom"] == {1000.0: "alpha"}
+    assert spec.config["environment"]["env_vars"] == {"+1.0E+03": "alpha"}
+    assert spec.config["role_models"] == {"+1.0E+03": "alpha"}
+    assert spec.config["role_timeouts"] == {"1.0e+3": 200}
+
+
+def test_nested_programmatic_container(project):
+    items = deque([OrderedDict([(False, Path("example")), ("false", Decimal("1.20"))])])
+    spec = BuildSpec(config={"custom": items}, metadata={"items": items})
+    shown = json.loads(spec.model_dump_json())
+    assert shown["metadata"]["items"] == [{"bool:false": "example", "false": "1.20"}]
+    apply_build_spec(project, spec)
+    expected = [{False: "example", "false": "1.20"}]
+    assert yaml.safe_load((project / "pact.yaml").read_bytes())["custom"] == expected
+    assert load_build_spec(project / "build_spec.yaml").metadata["items"] == expected
+
+
+def test_programmatic_records_keep_nested_keys(project):
+    @dataclass
+    class Record:
+        data: dict
+
+    class Model(BaseModel):
+        data: dict
+
+    pair = {1: "numeric", "1": "text"}
+    spec = BuildSpec(config={"custom": [Record(pair), Model(data=pair)]})
+    assert json.loads(spec.model_dump_json())["config"]["custom"] == [
+        {"data": {"int:1": "numeric", "1": "text"}},
+        {"data": {"int:1": "numeric", "1": "text"}},
+    ]
+    apply_build_spec(project, spec)
+    expected = [{"data": pair}, {"data": pair}]
+    assert yaml.safe_load((project / "pact.yaml").read_bytes())["custom"] == expected
+    assert load_build_spec(project / "build_spec.yaml").config["custom"] == expected
+
+
+def test_environment_text_override_of_inherited_name(project):
+    tracked = project / "build_spec.yaml"
+    tracked.write_text(
+        'config: {environment: {env_vars: {<<: {1.0e+3: alpha}, "1.0e+3": beta}}}\n'
+    )
+    assert load_build_spec(tracked).config["environment"]["env_vars"] == {"1.0e+3": "beta"}
+
+
+def test_recursive_merge_keeps_one_explicit_entry(project):
+    tracked = project / "build_spec.yaml"
+    tracked.write_text("config: {custom: &k {<<: *k, a: ab}}\n")
+    spec = load_build_spec(tracked)
+    assert spec.config["custom"] == {"a": "ab"}
+    apply_build_spec(project, spec, source_path=tracked)
+    assert yaml.safe_load((project / "pact.yaml").read_bytes())["custom"] == {"a": "ab"}
+
+
+@pytest.mark.parametrize("mapping", [
+    "{<<: {&k foo: first, *k : second}}",
+    "{<<: {entry: {foo: first, foo: second}}, entry: override}",
+])
+def test_merge_source_rejects_hidden_duplicates(project, mapping):
+    tracked = project / "build_spec.yaml"
+    tracked.write_text("config: {custom: %s}\n" % mapping)
+    with pytest.raises(BuildSpecError) as error:
+        load_build_spec(tracked)
+    assert str(error.value).count("foo") >= 2
+
+
+def test_ordered_mapping_unrepresentable_keys_leave_project_unchanged(project):
+    custom = OrderedDict([(float("nan"), "first"), (float("nan"), "second")])
+    assert len(custom) == 2
+    with pytest.raises(BuildSpecError) as error:
+        apply_build_spec(project, BuildSpec(config={"custom": custom}))
+    assert str(error.value).lower().count("nan") >= 2
+    assert (project / "pact.yaml").read_bytes() == b"budget: 10\n"
+    assert not (project / "build_spec.yaml").exists()

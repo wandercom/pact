@@ -19,15 +19,17 @@ import math
 import os
 import re
 import tempfile
-from dataclasses import is_dataclass
+from collections import deque
+from collections.abc import Mapping
+from dataclasses import dataclass, is_dataclass
 from decimal import Decimal, InvalidOperation
-from enum import StrEnum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any, get_args, get_origin, get_type_hints
 
 import yaml
 from pydantic import (
-    BaseModel, ConfigDict, Field, PrivateAttr, field_serializer, field_validator, model_validator,
+    BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, field_serializer, field_validator, model_validator,
 )
 from pydantic_core import to_jsonable_python
 
@@ -249,9 +251,19 @@ def resolve_readiness_profile(
     return ReadinessProfile.model_validate(raw)
 
 
+def _spec_value(value: Any) -> Any:
+    """Expose record fields without converting the keys of nested mappings to JSON."""
+    if isinstance(value, BaseModel) or is_dataclass(value):
+        return TypeAdapter(Any).dump_python(value)
+    if isinstance(value, Enum):
+        return value.value
+    return value
+
+
 def _json_spec_keys(value: Any) -> Any:
     """Keep text keys verbatim and qualify other keys only on JSON name conflicts."""
-    if isinstance(value, dict):
+    value = _spec_value(value)
+    if isinstance(value, Mapping):
         reserved = {key for key in value if isinstance(key, str)}
         result = {}
         for key, item in value.items():
@@ -265,7 +277,7 @@ def _json_spec_keys(value: Any) -> Any:
                 reserved.add(name)
             result[name] = _json_spec_keys(item)
         return result
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, (list, tuple, deque)):
         return [_json_spec_keys(item) for item in value]
     return value
 
@@ -325,12 +337,50 @@ class _ImplicitFloat(_Exponent):
     """An exponent YAML would normally resolve to a float."""
 
 
+@dataclass(eq=False)
+class _YamlKey:
+    """Keep each occurrence separate until its field's key type is known."""
+
+    value: Any
+    spelling: str
+    source: yaml.MappingNode
+
+
+def _yaml_mapping(entries: dict[_YamlKey, Any], key_type: Any, *, text_only: bool = False) -> dict:
+    # A quoted twin makes the numeric intent explicit. Environment variable
+    # names, however, must always be strings for subprocess execution.
+    strings = {k.value for k in entries if type(k.value) is str}
+    originals = {}
+    result = {}
+    for entry, item in entries.items():
+        key = entry.value
+        if isinstance(key, _ImplicitFloat):
+            if key_type is str and (text_only or key not in strings):
+                key = str(key)
+            else:
+                key = float(key.replace("_", ""))
+        elif isinstance(key, _Exponent):
+            key = str(key)
+        previous = originals.get(key)
+        if previous is not None:
+            original, first = previous
+            if first.source is entry.source or type(original) is not type(key):
+                raise BuildSpecError(
+                    f"Conflicting mapping keys {first.spelling!r} ({type(original).__name__}) "
+                    f"and {entry.spelling!r} ({type(key).__name__})"
+                )
+        originals[key] = (key, entry)
+        result[key] = item
+    return result
+
+
 class _SpecLoader(yaml.SafeLoader):
     """Keep ambiguous YAML scalars distinguishable from quoted strings."""
 
     def __init__(self, stream):
         super().__init__(stream)
-        self._entries = {}
+        self._keys = {}
+        self._flattened = set()
 
     def resolve(self, kind, value, implicit):
         tag = super().resolve(kind, value, implicit)
@@ -352,51 +402,47 @@ class _SpecLoader(yaml.SafeLoader):
         return value
 
     def flatten_mapping(self, node):
-        # PyYAML flattens each merge source in place, prepending inherited
-        # pairs in precedence order. Check each source once, including aliases.
-        if node in self._entries:
+        # PyYAML prepends inherited pairs in precedence order. Remember the
+        # mapping each pair came from to distinguish duplicates from overrides.
+        if node in self._flattened:
             return
-        entries = self._entries[node] = []
-        merges = sum(k.tag == "tag:yaml.org,2002:merge" for k, _ in node.value)
-        if merges > 1:
+        self._flattened.add(node)
+        explicit = [pair for pair in node.value if pair[0].tag != "tag:yaml.org,2002:merge"]
+        if len(node.value) - len(explicit) > 1:
             raise BuildSpecError("Conflicting mapping keys '<<' and '<<'")
-        explicit_count = len(node.value) - merges
         super().flatten_mapping(node)
-        inherited_count = len(node.value) - explicit_count
-        originals = {}
-        for index, (key_node, value_node) in enumerate(node.value):
+        # A merge may discard a repeated alias or override a whole subtree.
+        # Check explicit duplicates here, before field-specific resolution.
+        seen = {}
+        for pair in explicit:
+            key_node = pair[0]
             key = self.construct_object(key_node)
-            # Resolve keys by YAML type, even in fields annotated dict[str, ...].
-            # An alias used as a value still needs field-aware resolution.
-            if isinstance(key, _ImplicitFloat):
-                key = self.construct_yaml_float(key_node)
-            elif isinstance(key, _Exponent):
-                key = str(key)
             try:
-                previous = originals.get(key)
+                first = seen.setdefault((isinstance(key, _ImplicitFloat), key), pair)
             except TypeError as exc:
                 raise yaml.constructor.ConstructorError(
                     "while constructing a mapping", node.start_mark,
                     "found unhashable key", key_node.start_mark,
                 ) from exc
-            if previous is not None:
-                original, spelling, inherited = previous
-                if not inherited or type(original) is not type(key):
-                    raise BuildSpecError(
-                        f"Conflicting mapping keys {spelling!r} ({type(original).__name__}) "
-                        f"and {key_node.value!r} ({type(key).__name__})"
-                    )
-            originals[key] = (key, key_node.value, index < inherited_count)
-            entries.append((key, value_node))
+            if first is not pair:
+                raise BuildSpecError(
+                    f"Conflicting mapping keys {first[0].value!r} and {key_node.value!r}"
+                )
+            self._keys[id(pair)] = _YamlKey(key, key_node.value, node)
 
     def construct_mapping(self, node, deep=False):
         if not isinstance(node, yaml.MappingNode):
             return super().construct_mapping(node, deep=deep)
         self.flatten_mapping(node)
-        return {
-            key: self.construct_object(value_node, deep=deep)
-            for key, value_node in self._entries[node]
-        }
+        entries = {}
+        for pair in node.value:
+            # A repeated merge can contribute the very same pair twice.
+            entry = self._keys[id(pair)]
+            entries.pop(entry, None)
+            entries[entry] = self.construct_object(pair[1], deep=deep)
+        if node.tag == "tag:yaml.org,2002:set":
+            return _yaml_mapping(entries, Any)
+        return entries
 
 
 _SpecLoader.add_constructor("!implicit-float", lambda loader, node: _ImplicitFloat(node.value))
@@ -407,9 +453,9 @@ def _resolve_exponents(data: Any, *, is_json: bool) -> Any:
     """Resolve ambiguous scalars by field while retaining YAML aliases."""
     from pact.config import EnvironmentSpec, ProjectConfig
 
-    memo: dict[tuple[int, Any], Any] = {}
+    memo: dict[tuple[int, Any, bool], Any] = {}
 
-    def resolve(value: Any, annotation: Any) -> Any:
+    def resolve(value: Any, annotation: Any, *, text_only: bool = False) -> Any:
         if type(None) in get_args(annotation):
             annotation = get_args(annotation)[0]
         if isinstance(value, _Exponent):
@@ -434,7 +480,7 @@ def _resolve_exponents(data: Any, *, is_json: bool) -> Any:
         if not isinstance(value, (dict, list, tuple, set)):
             return value
 
-        key = (id(value), annotation)
+        key = (id(value), annotation, text_only)
         if key in memo:
             return memo[key]
         args = get_args(annotation)
@@ -449,8 +495,14 @@ def _resolve_exponents(data: Any, *, is_json: bool) -> Any:
             key_type, item_type = args if get_origin(annotation) is dict else (Any, Any)
             result = {}
             memo[key] = result
+            if not is_json:
+                value = _yaml_mapping(value, key_type, text_only=text_only)
             for name, item in value.items():
-                result[resolve(name, key_type)] = resolve(item, fields.get(name, item_type))
+                result[resolve(name, key_type)] = resolve(
+                    item, fields.get(name, item_type),
+                    text_only=(annotation is EnvironmentSpec and name == "env_vars")
+                    or (annotation is BuildSpec and name == "metadata"),
+                )
             return result
         if isinstance(value, list):
             item_type = args[0] if get_origin(annotation) is list else Any
@@ -515,10 +567,32 @@ class _SpecDumper(yaml.SafeDumper):
         for key in mapping:
             if type(key) not in self.yaml_representers:
                 raise yaml.representer.RepresenterError("cannot represent mapping key", key)
-        return super().represent_mapping(tag, mapping, flow_style)
+        node = super().represent_mapping(tag, mapping, flow_style)
+        # Distinct Python keys (for example two NaNs) can emit the same YAML scalar.
+        seen = set()
+        for key_node, _ in node.value:
+            if not isinstance(key_node, yaml.ScalarNode):
+                raise yaml.representer.RepresenterError("cannot represent mapping key", key_node)
+            signature = (key_node.tag, key_node.value)
+            if signature in seen:
+                raise BuildSpecError(f"Conflicting mapping keys {key_node.value!r} and {key_node.value!r}")
+            seen.add(signature)
+        return node
+
+    def represent_other(self, value):
+        if isinstance(value, Mapping):
+            return self.represent_dict(value)
+        if isinstance(value, (list, tuple, deque, frozenset)):
+            return self.represent_list(value)
+        normalized = _spec_value(value)
+        if normalized is value:
+            normalized = to_jsonable_python(value)
+            if isinstance(normalized, (dict, list)):
+                raise yaml.representer.RepresenterError("cannot safely convert container", type(value))
+        return self.represent_data(normalized)
 
 
-_SpecDumper.add_representer(None, lambda dumper, value: dumper.represent_data(to_jsonable_python(value)))
+_SpecDumper.add_representer(None, _SpecDumper.represent_other)
 
 
 def dump_build_spec(spec: BuildSpec) -> str:
