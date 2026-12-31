@@ -6,11 +6,11 @@ Handles HUMAN_GATE responses and soak requirements.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
-from contextlib import closing
+from contextlib import closing, suppress
+from threading import Thread
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -36,24 +36,41 @@ def resolve_arbiter_endpoint(config_endpoint: str = "") -> str:
     return config_endpoint or os.environ.get("ARBITER_ENDPOINT", "")
 
 
-def _post(req: Request) -> dict:
-    with urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode())
-
-
 def _read_error_body(error: HTTPError) -> dict:
-    """Keep a readable HTTP error body even if closing the stream fails."""
-    data = None
+    """Bound the read and keep any decoded response even if closing stalls."""
+    data: dict = {}
+
+    def read() -> None:
+        nonlocal data
+        try:
+            with closing(error):
+                body = error.read(_MAX_ERROR_BODY_BYTES + 1)
+                if len(body) > _MAX_ERROR_BODY_BYTES:
+                    logger.debug("Arbiter error response exceeds %d bytes", _MAX_ERROR_BODY_BYTES)
+                    return
+                decoded = json.loads(body)
+                if isinstance(decoded, dict):
+                    data = decoded
+        except Exception as e:
+            logger.debug("Could not read or close Arbiter error response: %s", e)
+
+    # An open response must not queue behind other users of the default pool.
+    # The reader owns the stream even if the caller stops waiting for it.
+    reader = Thread(target=read, daemon=True)
     try:
-        with closing(error):
-            body = error.read(_MAX_ERROR_BODY_BYTES + 1)
-            if len(body) > _MAX_ERROR_BODY_BYTES:
-                logger.debug("Arbiter error response exceeds %d bytes", _MAX_ERROR_BODY_BYTES)
-                return {}
-            data = json.loads(body)
-    except Exception as e:
-        logger.debug("Could not read or close Arbiter error response: %s", e)
-    return data if isinstance(data, dict) else {}
+        reader.start()
+    except RuntimeError as e:
+        logger.debug("Could not start Arbiter error reader: %s", e)
+        with suppress(Exception):
+            error.close()
+        return {}
+
+    # Bound the wait without yielding to another run_once, which could
+    # otherwise save stale active state over the pending pause.
+    reader.join(timeout=_ERROR_BODY_TIMEOUT)
+    if reader.is_alive():
+        logger.debug("Timed out reading or closing Arbiter error response")
+    return data
 
 
 async def register_with_arbiter(
@@ -70,16 +87,11 @@ async def register_with_arbiter(
 
     failure = None
     try:
-        data = await asyncio.to_thread(_post, req)
+        with urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode())
     except URLError as e:
         failure = str(e)
-        data = {}
-        if isinstance(e, HTTPError):
-            try:
-                async with asyncio.timeout(_ERROR_BODY_TIMEOUT):
-                    data = await asyncio.to_thread(_read_error_body, e)
-            except TimeoutError:
-                logger.debug("Timed out reading Arbiter error response")
+        data = _read_error_body(e) if isinstance(e, HTTPError) else {}
     except Exception as e:
         logger.error("Arbiter registration error: %s", e)
         return ArbiterResponse(raw={"error": str(e)})
