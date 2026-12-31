@@ -243,7 +243,8 @@ def _resolve(root: dict, ref: str) -> dict:
     """Resolve a local JSON pointer against the document, not the current object."""
     node = root
     for part in ref.split("/")[1:]:
-        node = node[part.replace("~1", "/").replace("~0", "~")]
+        key = part.replace("~1", "/").replace("~0", "~")
+        node = node[int(key)] if isinstance(node, list) else node[key]
     return node
 
 
@@ -283,7 +284,7 @@ def _prepare_strict_schema(schema: dict) -> None:
         if node.get("type") != "object" and "properties" not in node:
             continue
         properties = node.get("properties", {})
-        required = node.get("required", properties)
+        required = node.get("required", ())
         for name, prop in properties.items():
             # Default factories omit the default keyword from Pydantic's schema.
             if isinstance(prop, dict) and ("default" in prop or name not in required):
@@ -320,13 +321,29 @@ def _make_nullable(prop: dict, root: dict) -> None:
     """Keep all sibling constraints together on the non-null branch."""
     if _accepts_null(prop, root):
         # Overlapping anyOf branches can already match null more than once.
-        matches = [
-            i for i, variant in enumerate(prop.get("anyOf", []))
-            if _accepts_null(variant, root)
-        ]
-        for index in matches[1:]:
-            variant = prop["anyOf"][index]
-            prop["anyOf"][index] = {"allOf": [variant, {"not": {"type": "null"}}]}
+        variants = prop.get("anyOf", [])
+        matches = [i for i, v in enumerate(variants) if _accepts_null(v, root)]
+        if len(matches) < 2:
+            return
+        # Prefer a nullable reference over a redundant literal null.
+        keep = next((
+            i for i in matches
+            if variants[i] is True or variants[i].get("type") != "null"
+        ), matches[0])
+        for index in reversed(matches):
+            if index == keep:
+                continue
+            # Constrain this use only, leaving shared definitions intact.
+            variant = variants[index] if variants[index] is not True else {}
+            types = variant.get("type", ["string", "number", "boolean", "object", "array"])
+            non_null = [] if types == "null" else [kind for kind in types if kind != "null"]
+            if non_null:
+                variants[index] = {**variant, "type": non_null}
+            else:
+                del variants[index]
+        return
+    if prop.get("type") == "object" and _accepts_null({**prop, "type": "null"}, root):
+        prop["type"] = ["object", "null"]
         return
     if "anyOf" in prop and set(prop) <= {"anyOf", "default", "title", "description"}:
         prop["anyOf"].append({"type": "null"})
@@ -337,15 +354,15 @@ def _make_nullable(prop: dict, root: dict) -> None:
     prop["anyOf"] = [original, {"type": "null"}]
 
 
-def _default_paths(value: object, node: dict | bool, root: dict) -> set[tuple] | None:
+def _default_paths(value: object, node: dict | bool, root: dict) -> dict[tuple, object] | None:
     """Find nulls to omit before validation, or None for an incompatible variant.
 
     Inspect the untouched response. Only omit a path if every plausible union
-    variant agrees it has a default. Leave final validation to Pydantic.
+    variant agrees on the default. Leave final validation to Pydantic.
     """
     if isinstance(node, bool):
-        return set() if node else None
-    paths: set[tuple] = set()
+        return {} if node else None
+    paths: dict[tuple, object] = {}
     if "const" in node and value != node["const"]:
         return None
     if "enum" in node and value not in node["enum"]:
@@ -357,6 +374,8 @@ def _default_paths(value: object, node: dict | bool, root: dict) -> set[tuple] |
             dict: "object", list: "array", str: "string", bool: "boolean",
             int: "integer", float: "number", type(None): "null",
         }[type(value)]
+        if isinstance(value, float) and value.is_integer():
+            kind = "integer"
         if kind not in kinds and not (kind == "integer" and "number" in kinds):
             return None
 
@@ -374,27 +393,32 @@ def _default_paths(value: object, node: dict | bool, root: dict) -> set[tuple] |
             candidates = [match for match in matches if match is not None]
             if not candidates:
                 return None
-            paths.update(set.intersection(*candidates))
+            for path, default in candidates[0].items():
+                if all(path in other and other[path] == default for other in candidates[1:]):
+                    paths[path] = default
 
     if isinstance(value, dict) and "properties" in node:
         properties = node["properties"]
-        required = node.get("required", properties)
-        if node.get("additionalProperties") is False and value.keys() - properties.keys():
-            return None
-        if not all(name in value for name in required):
+        required = node.get("required", ())
+        # The transmitted object requires every property and forbids extras,
+        # even when the original model would silently ignore unknown keys.
+        if value.keys() != properties.keys():
             return None
         for name, child in properties.items():
-            if name not in value:
-                continue
             if value[name] is None and isinstance(child, dict) and (
                 "default" in child or name not in required
             ):
-                paths.add((name,))
+                # Factories have no comparable schema value. Never assume two
+                # different factories agree, or call one during selection.
+                if "default" in child:
+                    paths[(name,)] = json.dumps(child["default"], sort_keys=True)
+                else:
+                    paths[(name,)] = id(child)
                 continue
             found = _default_paths(value[name], child, root)
             if found is None:
                 return None
-            paths.update((name, *path) for path in found)
+            paths.update({(name, *path): default for path, default in found.items()})
     elif isinstance(value, list):
         prefix = node.get("prefixItems", [])
         for index, item in enumerate(value):
@@ -402,5 +426,5 @@ def _default_paths(value: object, node: dict | bool, root: dict) -> set[tuple] |
             found = _default_paths(item, child, root)
             if found is None:
                 return None
-            paths.update((index, *path) for path in found)
+            paths.update({(index, *path): default for path, default in found.items()})
     return paths

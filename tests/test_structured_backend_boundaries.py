@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from copy import deepcopy
+from enum import Enum
 from typing import Annotated, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -90,22 +91,32 @@ def _accepts(schema, value, root=None):
     if "$ref" in schema:
         target = root
         for key in schema["$ref"].split("/")[1:]:
-            target = target[key]
+            key = key.replace("~1", "/").replace("~0", "~")
+            target = target[int(key)] if isinstance(target, list) else target[key]
         if not _accepts(target, value, root):
             return False
+    if "not" in schema and _accepts(schema["not"], value, root):
+        return False
     if "type" in schema:
         types = schema["type"]
+        kinds = types if isinstance(types, list) else [types]
         kind = {
+            float: "number", bool: "boolean",
             str: "string", int: "integer", type(None): "null",
             dict: "object", list: "array",
         }[type(value)]
-        if kind not in (types if isinstance(types, list) else [types]):
+        if type(value) in (int, float):
+            if "number" in kinds:
+                kind = "number"
+            elif value == int(value):
+                kind = "integer"
+        if kind not in kinds:
             return False
     if "enum" in schema and value not in schema["enum"]:
         return False
     if "const" in schema and value != schema["const"]:
         return False
-    if isinstance(value, int) and "minimum" in schema and value < schema["minimum"]:
+    if type(value) in (int, float) and "minimum" in schema and value < schema["minimum"]:
         return False
     if isinstance(value, dict):
         props = schema.get("properties", {})
@@ -374,3 +385,103 @@ def test_list_defaults_belong_to_selected_variant(reverse, discriminated, mixed)
     result, request = _request(Response, data)
     assert _accepts(_strict(request), data)
     assert result.model_dump() == expected
+
+
+def test_strict_keys_exclude_shorter_variant():
+    class Short(BaseModel):
+        note: str | None
+
+    class Full(BaseModel):
+        note: str = "untitled"
+        detail: str
+
+    class Response(BaseModel):
+        x: Short | Full
+
+    data = {"x": {"note": None, "detail": "keep"}}
+    result, request = _request(Response, data)
+    assert _accepts(_strict(request), data)
+    assert isinstance(result.x, Full)
+    assert result.x.model_dump() == {"note": "untitled", "detail": "keep"}
+
+
+def test_conflicting_defaults_preserve_valid_null():
+    class First(BaseModel):
+        note: str = "first"
+
+    class Second(BaseModel):
+        note: str | None = "second"
+
+    class Response(BaseModel):
+        x: First | Second
+
+    data = {"x": {"note": None}}
+    result, request = _request(Response, data)
+    assert _accepts(_strict(request), data)
+    assert isinstance(result.x, Second)
+    assert result.model_dump() == data
+
+
+def test_nullable_enum_union_uses_supported_keywords():
+    class Color(Enum):
+        BLUE = "blue"
+        EMPTY = None
+
+    class Response(BaseModel):
+        x: Color | None = Color.BLUE
+
+    result, request = _request(Response, {"x": None})
+    assert result.x is Color.BLUE
+    schema = _strict(request)
+    _assert_single_null(schema)
+    assert _accepts(schema, {"x": "blue"})
+    assert not _accepts(schema, {"x": "orange"})
+    assert '"allOf"' not in json.dumps(schema)
+    assert '"not"' not in json.dumps(schema)
+
+
+def test_integer_wire_value_with_default():
+    class Response(BaseModel):
+        count: int
+        label: str = "untitled"
+
+    data = {"count": 1.0, "label": None}
+    result, request = _request(Response, data)
+    schema = _strict(request)
+    assert _accepts(schema, data)
+    assert not _accepts(schema, dict(data, count=1.5))
+    assert result.model_dump() == {"count": 1, "label": "untitled"}
+
+
+def test_validator_checks_negated_integer():
+    schema = {"not": {"type": "integer"}}
+    assert not _accepts(schema, 1.0)
+    assert _accepts(schema, 1.5)
+
+
+def test_all_default_factory():
+    class Response(BaseModel):
+        label: str | None = Field(default_factory=lambda: "generated")
+        count: int = Field(default_factory=lambda: 4)
+
+    data = {"label": None, "count": None}
+    result, request = _request(Response, data)
+    assert _accepts(_strict(request), data)
+    assert result.model_dump() == {"label": "generated", "count": 4}
+
+
+def test_reference_into_union_array():
+    class Response(BaseModel):
+        x: str | int
+        y: str = "a"
+
+    schema = Response.model_json_schema()
+    schema["properties"]["y"] = {"$ref": "#/properties/x/anyOf/0", "default": "a"}
+    data = {"x": 2, "y": None}
+    with patch.object(Response, "model_json_schema", return_value=schema):
+        result, request = _request(Response, data)
+    prepared = _strict(request)
+    assert _accepts(prepared, data)
+    assert _accepts(prepared, dict(data, y="b"))
+    assert not _accepts(prepared, dict(data, y=2))
+    assert result.y == "a"
