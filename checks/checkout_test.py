@@ -27,10 +27,13 @@ def _checkout(tmp_path: Path, name: str) -> Path:
     return root
 
 
-def _run(root: Path, *command: str) -> subprocess.CompletedProcess[str]:
+def _run(root: Path, *command: str, **environment: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        command, cwd=root, text=True, capture_output=True,
+        command, cwd=root, capture_output=True,
+        # Make can echo non-UTF-8 recipe bytes alongside the install command.
+        encoding="utf-8", errors="surrogateescape",
         env={
+            **environment,
             "HOME": str(root),
             "PATH": str(root / ".venv/bin") + os.pathsep + os.defpath,
             "PYTHONPATH": os.pathsep.join(sys.path),
@@ -44,7 +47,8 @@ def _run(root: Path, *command: str) -> subprocess.CompletedProcess[str]:
 
 def _dependencies(root: Path, *specs: str) -> set[str]:
     """Expand local extras, including extras that refer to other Pact extras."""
-    project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+    manifest = (root / "pyproject.toml").read_text(encoding="utf-8")
+    project = tomllib.loads(manifest)["project"]
     package = canonicalize_name(project["name"])
     optional = project["optional-dependencies"]
     pending = list(specs)
@@ -113,6 +117,21 @@ def test_make_dev_selects_backend_clients(tmp_path, client):
 ])
 def test_make_dev_selects_suite_dependencies(tmp_path, dependency):
     assert dependency in _make_dependencies(_checkout(tmp_path, "cove"), "dev")
+
+
+@pytest.mark.parametrize("filename, encoding", [
+    ("pyproject.toml", "utf-8"),
+    ("Makefile", "utf-8"),
+    ("Makefile", "latin-1"),
+])
+def test_make_dev_with_non_ascii_text(tmp_path, filename, encoding):
+    root = _checkout(tmp_path, "cove")
+    with (root / filename).open("a", encoding=encoding) as stream:
+        if filename == "Makefile":
+            stream.write("\ndev: greeting\ngreeting:\n\t@echo Café\n")
+        else:
+            stream.write("\n# Café\n")
+    assert "anthropic" in _make_dependencies(root, "dev")
 
 
 def _prepared_checkout(tmp_path: Path, name: str) -> Path:
@@ -219,11 +238,12 @@ def test_default_discovery_and_make_collect_both_suites_once(tmp_path, command):
 
 def _suite_command(source: str) -> list[str]:
     if source == "CI":
-        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+        workflow_path = ROOT / ".github/workflows/ci.yml"
+        workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
         steps = workflow["jobs"]["test"]["steps"]
         body = "\n".join(step.get("run", "") for step in steps)
     else:
-        docs = (ROOT / "CLAUDE.md").read_text()
+        docs = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
         section = docs.split(f"## {source}\n", 1)[1].split("\n## ", 1)[0]
         body = section.replace("`", "\n")
 
@@ -248,3 +268,19 @@ def _suite_command(source: str) -> list[str]:
 def test_ci_and_documented_commands_run_both_suites(tmp_path, source):
     root = _prepared_checkout(tmp_path, "pine")
     _assert_both_suites(root, _suite_command(source), "tests/test_pine.py", "checks/pine_test.py")
+
+
+@pytest.mark.parametrize("locale_name, utf8", [
+    ("en_US.US-ASCII", "0"),
+    ("en_US.UTF-8", "1"),
+])
+def test_checkout_commands_across_locales(tmp_path, locale_name, utf8):
+    # Python chooses its default encoding at startup. Keep the ASCII case
+    # effective even on hosts that fall back to the C locale.
+    result = _run(
+        tmp_path, sys.executable, "-m", "pytest",
+        f"{__file__}::test_ci_and_documented_commands_run_both_suites",
+        f"{__file__}::test_make_dev_with_non_ascii_text",
+        LC_ALL=locale_name, PYTHONUTF8=utf8, PYTHONCOERCECLOCALE="0",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
