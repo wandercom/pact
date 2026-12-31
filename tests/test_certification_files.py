@@ -11,7 +11,7 @@ import pytest
 from pydantic import TypeAdapter
 
 from pact.certification_files import build_certification_inventory
-from pact.project import ProjectManager
+from pact.project import ImplementationChanged, ProjectManager
 from pact.schemas import ContractTestSuite
 from tests.test_archive_artifact_sequences import _snapshot
 from tests.test_attempt_diff import _OPEN, _intercept, _write
@@ -132,6 +132,93 @@ def test_source_digest_uses_file_bytes(project):
         _check_hash(_inventory(project, "cedar"), "src/cedar/east/color.py", data)
 
 
+def test_imported_source_inside_pycache_tracks_edits(tmp_path):
+    project = ProjectManager(tmp_path)
+    src = project.impl_src_dir("cedar")
+    color = b"from palette.__pycache__.sample import shade\n"
+    _write(src, "color.py", color)
+    _write(src, "palette/__init__.py", b"")
+    name = "palette/__pycache__/sample.py"
+    gold = b'shade = "gold"\n'
+    ash = b'shade = "ash"\n'
+    sample = _write(src, name, gold)
+    _save_suites(
+        project, "cedar",
+        "from color import shade\n\ndef test_count():\n    assert len(shade) == 4\n",
+        'from color import shade\n\ndef test_sample():\n    assert shade == "gold"\n',
+    )
+
+    before = _inventory(project, "cedar")
+    sample.write_bytes(ash)
+    after = _inventory(project, "cedar")
+
+    _check_hash(before, f"src/cedar/{name}", gold, owner="code")
+    _check_hash(after, f"src/cedar/{name}", ash, owner="code")
+    for records in (before, after):
+        _check_hash(records, "src/cedar/color.py", color, owner="code")
+        _check_hash(records, "src/cedar/palette/__init__.py", b"", owner="code")
+        assert not any(row[0] == "missing" for row in records)
+        assert sum(row[0] == "audit" for row in records) == 2
+    assert {row for row in before if row[0] == "audit"} == {
+        row for row in after if row[0] == "audit"
+    }
+
+
+def test_bytecode_alone_is_not_an_implementation(project):
+    src = project.impl_src_dir("maple")
+    _save_suites(project, "maple")
+    before = build_certification_inventory(project, ["cedar", "maple"])
+    assert before["missing"] == {"maple": ["implementation"]}
+
+    _write(src, "palette/__pycache__/sample.cpython-312.pyc", b"cached")
+    _write(src, "sample.pyo", b"optimized")
+    _write(src, "other.PYC", b"compiled")
+
+    assert build_certification_inventory(project, ["cedar", "maple"]) == before
+
+
+def test_source_in_pycache_still_excludes_linked_files_and_directories(project):
+    src = project.impl_src_dir("cedar")
+    cache = project.impl_src_dir("maple") / "__pycache__"
+    cache.mkdir()
+    (cache / "alias.py").symlink_to(src / "east/color.py")
+    (cache / "subpackage").symlink_to(src / "west", target_is_directory=True)
+    _save_suites(project, "maple")
+
+    linked = build_certification_inventory(project, ["maple"])
+    assert linked["code"] == {}
+    assert linked["missing"] == {"maple": ["implementation"]}
+
+    source = b"export const shade = 'ash';\n"
+    _write(cache, "sample.ts", source)
+    complete = build_certification_inventory(project, ["maple"])
+    assert complete["missing"] == {}
+    assert complete["code"] == {
+        "src/maple/__pycache__/sample.ts": hashlib.sha256(source).hexdigest(),
+    }
+
+
+def test_empty_gitkeep_does_not_hide_a_missing_implementation(project):
+    src = project.impl_src_dir("maple")
+    _save_suites(project, "maple")
+    _write(src, ".gitkeep", b"")
+    incomplete = build_certification_inventory(project, ["cedar", "maple"])
+
+    assert incomplete["missing"] == {"maple": ["implementation"]}
+    assert "src/maple/.gitkeep" not in incomplete["code"]
+
+    _write(src, "nested/.GitKeep", b"")
+    assert build_certification_inventory(project, ["cedar", "maple"]) == incomplete
+
+    _write(src, "palette/__init__.py", b"")
+    complete = build_certification_inventory(project, ["cedar", "maple"])
+    assert complete["missing"] == {}
+    assert complete["code"]["src/maple/palette/__init__.py"] == hashlib.sha256(b"").hexdigest()
+
+    _write(src, ".gitkeep", b"data")
+    _check_hash(_inventory(project, "maple"), "src/maple/.gitkeep", b"data", owner="code")
+
+
 def test_visible_executable_changes_independently_of_suite_metadata(project):
     path = project.test_code_path("cedar")
     suite = path.with_name("contract_test_suite.json")
@@ -205,6 +292,24 @@ def test_rust_executables_track_independent_edits(project):
     _check_hash(final, hidden, green, owner="audit")
 
 
+@pytest.mark.parametrize("language", [
+    "[python]", "[rust]", "{name: rust}", "!!set {typescript: null}",
+    "null", "TypeScript", "javascript",
+])
+def test_language_fallback_matches_project_test_paths(project, language):
+    project.config_path.write_text(f"language: {language}\n")
+    visible = project.test_code_path("cedar").relative_to(project.audit_root)
+    hidden = project.goodhart_test_code_path("cedar").relative_to(project.audit_root)
+
+    inventory = build_certification_inventory(project, ["cedar"])
+
+    assert inventory["missing"] == {}
+    assert inventory["audit"] == {
+        visible.as_posix(): hashlib.sha256(VISIBLE.encode()).hexdigest(),
+        hidden.as_posix(): hashlib.sha256(HIDDEN.encode()).hexdigest(),
+    }
+
+
 def test_language_is_read_once_for_all_components(project, monkeypatch):
     config = _write(project.project_dir, "pact.yaml", b"language: python\n")
     replacement = _write(project.project_dir, "next.yaml", b"language: rust\n")
@@ -249,6 +354,46 @@ def test_config_replaced_by_link_on_open_is_rejected(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         build_certification_inventory(project, ["cedar"])
     assert config.is_symlink()
+
+
+def test_inventory_rejects_old_source_paths_with_new_test_digests(project, monkeypatch):
+    src = project.impl_src_dir("cedar")
+    old = src / "east/color.py"
+    moved = src / "north/color.py"
+    moved.parent.mkdir()
+    visible = project.test_code_path("cedar")
+    hidden = project.goodhart_test_code_path("cedar")
+    green = HIDDEN.replace("blue", "green").encode()
+
+    def update(path):
+        if path == visible and old.exists():
+            old.rename(moved)
+            hidden.write_bytes(green)
+
+    _intercept(monkeypatch, _OPEN, update)
+    with pytest.raises(ImplementationChanged):
+        build_certification_inventory(project, ["cedar"])
+
+    refreshed = _inventory(project, "cedar")
+    _check_hash(refreshed, "src/cedar/north/color.py", b"gold", owner="code")
+    _check_hash(refreshed, "tests/cedar/goodhart/goodhart_test.py", green, owner="audit")
+    assert all("src/cedar/east/color.py" not in row for row in refreshed)
+
+
+@pytest.mark.parametrize("name", ["src/cedar/extra.py", "tests/cedar/contract_test.py"])
+def test_inventory_rechecks_earlier_components_after_hashing(project, monkeypatch, name):
+    _save_suites(project, "maple")
+    last = project.goodhart_test_code_path("maple")
+    target = project.project_dir / name
+
+    def edit(path):
+        if path == last:
+            target.write_bytes(b"changed\n")
+
+    _intercept(monkeypatch, _OPEN, edit)
+    with pytest.raises(ImplementationChanged):
+        build_certification_inventory(project, ["cedar", "maple"])
+    assert target.read_bytes() == b"changed\n"
 
 
 def test_split_roots_use_audit_tests_and_code_implementation(tmp_path):

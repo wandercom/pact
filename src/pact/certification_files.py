@@ -15,6 +15,7 @@ import yaml
 from pact.project import (
     FileFingerprint,
     ImplementationChanged,
+    ImplementationFiles,
     ProjectManager,
     _fingerprint,
     implementation_files,
@@ -59,9 +60,13 @@ def _open_input(root: Path, path: Path, expected: FileFingerprint) -> Iterator[B
             verify()
 
 
-def _digest(root: Path, path: Path, expected: FileFingerprint) -> str:
-    with _open_input(root, path, expected) as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
+def _hash_files(root: Path, files: ImplementationFiles) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for path, expected in sorted(files.items()):
+        with _open_input(root, path, expected) as source:
+            relative = path.relative_to(root).as_posix()
+            hashes[relative] = hashlib.file_digest(source, "sha256").hexdigest()
+    return hashes
 
 
 def _test_extension(project: ProjectManager) -> str:
@@ -75,26 +80,33 @@ def _test_extension(project: ProjectManager) -> str:
         raise ValueError("pact.yaml must be a regular file inside the project directory")
     with _open_input(project.project_dir, config, _fingerprint(info)) as source:
         raw = yaml.safe_load(source) or {}
-    return {"typescript": ".test.ts", "rust": ".rs"}.get(raw.get("language"), ".py")
+    language = raw.get("language")
+    if language == "typescript":
+        return ".test.ts"
+    if language == "rust":
+        return ".rs"
+    return ".py"
 
 
-def _implementation_hashes(root: Path, component: Path) -> dict[str, str]:
+def _implementation_inputs(root: Path, component: Path) -> ImplementationFiles:
     # impl_src_dir() would create a missing implementation directory.
     src = root / "src" / component
     if not src.is_dir():
         return {}
 
-    hashes: dict[str, str] = {}
-    for name, expected in sorted(implementation_files(src, root).items()):
-        # Running a Python suite can itself populate these caches.
-        if "__pycache__" in name.parts or name.suffix.lower() in (".pyc", ".pyo"):
+    files: ImplementationFiles = {}
+    for relative, expected in implementation_files(src, root).items():
+        # A __pycache__ directory can also contain importable source.
+        if relative.suffix.lower() in (".pyc", ".pyo"):
             continue
-        path = src / name
-        hashes[path.relative_to(root).as_posix()] = _digest(root, path, expected)
-    return hashes
+        _, _, size, _, _ = expected
+        if size == 0 and relative.name.lower() == ".gitkeep":
+            continue
+        files[src / relative] = expected
+    return files
 
 
-def _test_digest(root: Path, path: Path) -> str | None:
+def _test_fingerprint(path: Path) -> FileFingerprint | None:
     """Accept only regular files, with no links in the audit path."""
     try:
         if not path.parent.is_dir() or path.parent.resolve() != path.parent:
@@ -104,31 +116,15 @@ def _test_digest(root: Path, path: Path) -> str | None:
         return None
     if not stat.S_ISREG(info.st_mode):
         return None
-    return _digest(root, path, _fingerprint(info))
+    return _fingerprint(info)
 
 
-def build_certification_inventory(
-    project: ProjectManager,
-    component_ids: Iterable[str],
-) -> CertificationInventory:
-    """Hash implementation files and the canonical visible and Goodhart tests.
-
-    The code map covers regular implementation files except Python bytecode
-    and its cache directories. The audit map uses canonical test paths even
-    when a synced copy or suite metadata is present in the code repository.
-
-    Only incomplete components appear in ``missing``, with one or more of
-    ``implementation``, ``visible`` and ``goodhart``. Read errors propagate so
-    callers cannot mistake a partial scan for complete evidence.
-    """
-    code: dict[str, str] = {}
-    audit: dict[str, str] = {}
+def _index_inputs(
+    project: ProjectManager, planned: list[str], test_ext: str,
+) -> tuple[ImplementationFiles, ImplementationFiles, dict[str, list[str]]]:
+    code: ImplementationFiles = {}
+    audit: ImplementationFiles = {}
     missing: dict[str, list[str]] = {}
-    if isinstance(component_ids, str):
-        component_ids = (component_ids,)
-
-    planned = sorted(set(component_ids))
-    test_ext = _test_extension(project) if planned else ""
     for cid in planned:
         component = Path(cid)
         if (
@@ -138,7 +134,7 @@ def build_certification_inventory(
             raise ValueError(f"Invalid component ID: {cid!r}")
 
         absent: list[str] = []
-        sources = _implementation_hashes(project.project_dir, component)
+        sources = _implementation_inputs(project.project_dir, component)
         code.update(sources)
         if not sources:
             absent.append("implementation")
@@ -148,14 +144,46 @@ def build_certification_inventory(
             ("visible", tests / f"contract_test{test_ext}"),
             ("goodhart", tests / "goodhart" / f"goodhart_test{test_ext}"),
         ):
-            relative = path.relative_to(project.audit_root)
-            digest = _test_digest(project.audit_root, path)
-            if digest is None:
+            expected = _test_fingerprint(path)
+            if expected is None:
                 absent.append(kind)
             else:
-                audit[relative.as_posix()] = digest
+                audit[path] = expected
 
         if absent:
             missing[cid] = absent
 
-    return {"code": code, "audit": audit, "missing": missing}
+    return code, audit, missing
+
+
+def build_certification_inventory(
+    project: ProjectManager,
+    component_ids: Iterable[str],
+) -> CertificationInventory:
+    """Hash implementation files and the canonical visible and Goodhart tests.
+
+    The code map excludes Python bytecode and empty .gitkeep placeholders.
+    The audit map uses canonical test paths even when a synced copy or suite
+    metadata is present in the code repository.
+
+    Only incomplete components appear in ``missing``, with one or more of
+    ``implementation``, ``visible`` and ``goodhart``. Read errors propagate.
+    A mismatch between the indexes taken before and after hashing raises
+    ``ImplementationChanged`` so callers can retry.
+    """
+    if isinstance(component_ids, str):
+        component_ids = (component_ids,)
+
+    planned = sorted(set(component_ids))
+    test_ext = _test_extension(project) if planned else ""
+    code, audit, missing = _index_inputs(project, planned, test_ext)
+    inventory: CertificationInventory = {
+        "code": _hash_files(project.project_dir, code),
+        "audit": _hash_files(project.audit_root, audit),
+        "missing": missing,
+    }
+
+    # Descriptor checks alone miss additions and changes after a file was read.
+    if _index_inputs(project, planned, test_ext) != (code, audit, missing):
+        raise ImplementationChanged("Certification inputs changed during scan")
+    return inventory
