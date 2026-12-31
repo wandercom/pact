@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import unicodedata
 from pathlib import Path
 
 from pact.schemas_testgen import (
@@ -393,7 +394,16 @@ _CLASS_DEF_TYPES = {
 _IMPL_TYPES = {"impl_item"}
 
 
-def _python_external_names(class_node) -> set[str]:
+def _python_binding_name(name: str, class_name: str) -> str:
+    """Normalize and mangle Python identifiers without changing symbol spelling."""
+    name = unicodedata.normalize("NFKC", name)
+    if not name.startswith("__") or name.endswith("__"):
+        return name
+    prefix = unicodedata.normalize("NFKC", class_name).lstrip("_")
+    return f"_{prefix}{name}" if prefix else name
+
+
+def _python_external_names(class_node, class_name: str) -> set[str]:
     """Collect global and nonlocal names across branches in this class scope."""
     names: set[str] = set()
     pending = list(class_node.children)
@@ -402,7 +412,8 @@ def _python_external_names(class_node) -> set[str]:
         if node.type in ("global_statement", "nonlocal_statement"):
             for child in node.children:
                 if child.type == "identifier" and child.text:
-                    names.add(child.text.decode("utf-8", errors="replace"))
+                    name = child.text.decode("utf-8", errors="replace")
+                    names.add(_python_binding_name(name, class_name))
         elif node.type not in _FUNC_DEF_TYPES and node.type not in _CLASS_DEF_TYPES:
             pending.extend(node.children)
     return names
@@ -447,7 +458,8 @@ def _walk_tree_sitter(
 
             if node.type == "function_definition" and python_scope is not None:
                 class_name, external_names = python_scope
-                if class_name and name not in external_names:
+                binding = _python_binding_name(name, class_name)
+                if class_name and binding not in external_names:
                     parent_name = class_name
                     parent_kind = "class"
             elif node.type == "method_definition":
@@ -489,7 +501,7 @@ def _walk_tree_sitter(
                 break
 
         if node.type == "class_definition":
-            python_scope = (name, _python_external_names(node))
+            python_scope = (name, _python_external_names(node, name))
 
         if name:
             symbols.append(TreeSitterSymbol(

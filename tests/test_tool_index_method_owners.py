@@ -168,6 +168,49 @@ def test_nonlocal_function_binds_in_enclosing_function(conditional):
     ]
 
 
+@pytest.mark.parametrize("keyword", ["global", "nonlocal"])
+@pytest.mark.parametrize("class_name, declared, defined, binding", [
+    ("Shelf", "\N{KELVIN SIGN}", "K", "K"),
+    ("Shelf", "K", "\N{FULLWIDTH LATIN CAPITAL LETTER K}", "K"),
+    ("Shelf", "__stack", "_Shelf__stack", "_Shelf__stack"),
+    ("__\N{FULLWIDTH LATIN CAPITAL LETTER S}helf", "_Shelf__stack", "__stack", "_Shelf__stack"),
+])
+def test_external_names_use_python_bindings(keyword, class_name, declared, defined, binding):
+    outer = _Node("expression_statement", text=f"{binding} = None", line=2)
+    shelf = _python_class(
+        class_name, 3,
+        _if_true(4, _declaration(keyword, 5, declared)),
+        _function(defined, 7, decorator="staticmethod"),
+        _function("__stackable", 9),
+    )
+    factory = _function("make_shelf", 1, outer, shelf)
+
+    symbols = _symbols("shelf.py", _Node("module", factory))
+
+    assert _function_owners(symbols) == [
+        ("make_shelf", "", ""),
+        (defined, "", ""),
+        ("__stackable", class_name, "class"),
+    ]
+
+
+@pytest.mark.parametrize("class_name, declared, defined", [
+    ("Shelf", "K", "k"),
+    ("Shelf", "_Shelf__stack__", "__stack__"),
+    ("___", "___stack", "__stack"),
+])
+def test_distinct_python_bindings_keep_their_owner(class_name, declared, defined):
+    shelf = _python_class(
+        class_name, 1,
+        _declaration("global", 2, declared),
+        _function(defined, 3),
+    )
+
+    symbols = _symbols("shelf.py", _Node("module", shelf))
+
+    assert _function_owners(symbols) == [(defined, class_name, "class")]
+
+
 def test_ordinary_method_in_exception_handler_belongs_to_class():
     attempt = _Node(
         "try_statement",
