@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from pact import budget as budget_module
 from pact.agents.base import AgentBase
 from pact.backends.gemini import GeminiBackend
 from pact.budget import BudgetExceeded, BudgetTracker, estimate_tokens
@@ -174,12 +175,20 @@ def test_parsed_pitch_fits_budget_for_only_the_supplied_fields(gemini):
     generate.assert_awaited_once()
 
 
+@pytest.mark.parametrize("rates", [
+    pytest.param((0.30, 2.50), id="default"),
+    pytest.param((0.25, 2.50), id="input-override"),
+    pytest.param((0.30, 5.00), id="output-override"),
+])
 @pytest.mark.parametrize("with_text", [True, False], ids=["with-text", "parsed-only"])
-def test_interview_budget_excludes_local_question_rows(gemini, with_text):
+def test_interview_budget_excludes_local_question_rows(gemini, with_text, rates, monkeypatch):
+    # An earlier load_global_config() may have overridden the process-wide rates.
+    monkeypatch.setitem(budget_module._active_pricing, "gemini-2.5-flash", rates)
     backend, generate, budget = gemini
     agent = AgentBase.__new__(AgentBase)
     agent._backend = backend
-    budget.set_model_pricing("gemini-2.5-flash")
+    budget.input_cost_per_million = 0.30
+    budget.output_cost_per_million = 2.50
     budget.per_project_cap = 0.00049
     text = '{"questions":["Which jars?"]}'
     generate.return_value = _make_mock_response(
