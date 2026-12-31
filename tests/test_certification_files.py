@@ -12,7 +12,7 @@ from pydantic import TypeAdapter
 
 from pact.certification_files import build_certification_inventory
 from pact.project import ImplementationChanged, ProjectManager
-from pact.schemas import ContractTestSuite
+from pact.schemas import ComponentContract, ContractTestSuite, DecompositionTree
 from tests.test_archive_artifact_sequences import _snapshot
 from tests.test_attempt_diff import _OPEN, _intercept, _write
 
@@ -175,6 +175,88 @@ def test_bytecode_alone_is_not_an_implementation(project):
     _write(src, "other.PYC", b"compiled")
 
     assert build_certification_inventory(project, ["cedar", "maple"]) == before
+
+
+@pytest.mark.parametrize("name, contents", [
+    (".agent_output.json", b"worker failed\n__CF_AGENT_DONE__\n"),
+    ("DONE.txt", b"PASSED"),
+])
+def test_worker_output_is_not_an_implementation(tmp_path, name, contents):
+    project = ProjectManager(tmp_path)
+    src = project.impl_src_dir("maple")
+    _save_suites(project, "maple")
+    output = _write(src, name, contents)
+
+    inventory = build_certification_inventory(project, ["maple"])
+
+    assert inventory["missing"] == {"maple": ["implementation"]}
+    assert inventory["code"] == {}
+    assert inventory["audit"] == {
+        "tests/maple/contract_test.py": hashlib.sha256(VISIBLE.encode()).hexdigest(),
+        "tests/maple/goodhart/goodhart_test.py": hashlib.sha256(HIDDEN.encode()).hexdigest(),
+    }
+    assert output.read_bytes() == contents
+    output.unlink()
+    assert build_certification_inventory(project, ["maple"]) == inventory
+
+
+def test_implementation_with_json_data_is_recorded(project):
+    src = project.impl_src_dir("maple")
+    _save_suites(project, "maple")
+    _write(src, "color.py", b"gold")
+    _write(src, "palette.json", b'["gold"]')
+
+    inventory = build_certification_inventory(project, ["maple"])
+
+    assert inventory["missing"] == {}
+    assert inventory["code"] == {
+        "src/maple/color.py": hashlib.sha256(b"gold").hexdigest(),
+        "src/maple/palette.json": hashlib.sha256(b'["gold"]').hexdigest(),
+    }
+
+
+def test_partial_worker_output_does_not_change_source_evidence(project):
+    src = project.impl_src_dir("cedar")
+    _write(src, "fixtures/.agent_output.json", b"example")
+    _write(src, "fixtures/DONE.txt", b"example")
+    before = build_certification_inventory(project, ["cedar"])
+    for name in ("fixtures/.agent_output.json", "fixtures/DONE.txt"):
+        assert before["code"][f"src/cedar/{name}"] == hashlib.sha256(b"example").hexdigest()
+
+    log = _write(src, ".agent_output.json", b"")
+    assert build_certification_inventory(project, ["cedar"]) == before
+    log.write_bytes(b"worker starting")
+    _write(src, "DONE.txt", b"PASSED\n")
+    assert build_certification_inventory(project, ["cedar"]) == before
+
+
+def test_worker_output_respects_filesystem_case_rules(project):
+    src = project.impl_src_dir("maple")
+    _save_suites(project, "maple")
+    _write(src, ".Agent_Output.JSON", b"example")
+
+    inventory = build_certification_inventory(project, ["maple"])
+
+    if (src / ".agent_output.json").exists():
+        assert inventory["code"] == {}
+        assert inventory["missing"] == {"maple": ["implementation"]}
+    else:
+        assert inventory["code"] == {
+            "src/maple/.Agent_Output.JSON": hashlib.sha256(b"example").hexdigest(),
+        }
+
+
+def test_nested_component_worker_output_does_not_count_for_its_parent(project):
+    _save_suites(project, "maple")
+    _save_suites(project, "maple/sap")
+    _write(project.impl_src_dir("maple/sap"), ".agent_output.json", b"worker failed")
+
+    inventory = build_certification_inventory(project, ["maple/sap", "maple", "maple"])
+
+    assert inventory["code"] == {}
+    assert inventory["missing"] == {
+        "maple": ["implementation"], "maple/sap": ["implementation"],
+    }
 
 
 def test_source_in_pycache_still_excludes_linked_files_and_directories(project):
@@ -356,6 +438,87 @@ def test_config_replaced_by_link_on_open_is_rejected(tmp_path, monkeypatch):
     assert config.is_symlink()
 
 
+@pytest.mark.parametrize("absolute", [False, True])
+def test_existing_config_link_inside_project_selects_canonical_tests(project, absolute):
+    target = _write(project.project_dir, "settings/language.yaml", b"language: typescript\n")
+    project.config_path.symlink_to(target if absolute else target.relative_to(project.project_dir))
+    _save_suites(project, "cedar", "count", "sample")
+
+    inventory = build_certification_inventory(project, ["cedar"])
+
+    assert inventory["missing"] == {}
+    assert inventory["audit"] == {
+        "tests/cedar/contract_test.test.ts": hashlib.sha256(b"count").hexdigest(),
+        "tests/cedar/goodhart/goodhart_test.test.ts": hashlib.sha256(b"sample").hexdigest(),
+    }
+
+
+@pytest.mark.parametrize("target", ["missing.yaml", "settings.yaml/child", "pact.yaml"])
+def test_unresolved_config_link_uses_project_default(project, target):
+    before = build_certification_inventory(project, ["cedar"])
+    _write(project.project_dir, "settings.yaml", b"language: rust\n")
+    project.config_path.symlink_to(target)
+
+    assert project.language == "python"
+    assert build_certification_inventory(project, ["cedar"]) == before
+
+
+def test_absolute_config_link_respects_filesystem_case_rules(tmp_path):
+    project = ProjectManager(tmp_path / "code")
+    _save_suites(project, "cedar")
+    _write(project.project_dir, "settings.yaml", b"language: typescript\n")
+    alias = tmp_path / "CODE"
+    alias.mkdir(exist_ok=True)
+    project.config_path.symlink_to(alias / "settings.yaml")
+    if alias.samefile(project.project_dir):
+        _save_suites(project, "cedar", "count", "sample")
+        inventory = build_certification_inventory(project, ["cedar"])
+        assert set(inventory["audit"]) == {
+            "tests/cedar/contract_test.test.ts", "tests/cedar/goodhart/goodhart_test.test.ts",
+        }
+    else:
+        _write(alias, "settings.yaml", b"language: rust\n")
+        with pytest.raises(ValueError):
+            build_certification_inventory(project, ["cedar"])
+
+
+def test_config_link_outside_code_root_is_rejected(tmp_path, monkeypatch):
+    project = ProjectManager(tmp_path / "code", audit_dir=tmp_path / "audit")
+    other = _write(project.audit_root, "settings.yaml", b"language: rust\n")
+    project.project_dir.mkdir()
+    project.config_path.symlink_to(other)
+    opened = []
+    _intercept(monkeypatch, _OPEN, opened.append)
+
+    with pytest.raises(ValueError):
+        build_certification_inventory(project, ["cedar"])
+    assert opened == []
+
+
+def test_linked_config_cannot_be_redirected_during_open(tmp_path, monkeypatch):
+    project = ProjectManager(tmp_path / "code", audit_dir=tmp_path / "audit")
+    target = _write(project.project_dir, "settings/language.yaml", b"language: python\n")
+    project.config_path.symlink_to("settings/language.yaml")
+    _write(project.audit_root, "language.yaml", b"language: rust\n")
+    _save_suites(project, "maple")
+    before = build_certification_inventory(project, ["maple"])
+    original = project.project_dir / "original"
+
+    def redirect(path):
+        if path == target:
+            target.parent.rename(original)
+            target.parent.symlink_to(project.audit_root, target_is_directory=True)
+
+    with monkeypatch.context() as patch:
+        _intercept(patch, _OPEN, redirect)
+        with pytest.raises(OSError):
+            build_certification_inventory(project, ["maple"])
+    assert target.parent.is_symlink()
+    target.parent.unlink()
+    original.rename(target.parent)
+    assert build_certification_inventory(project, ["maple"]) == before
+
+
 def test_inventory_rejects_old_source_paths_with_new_test_digests(project, monkeypatch):
     src = project.impl_src_dir("cedar")
     old = src / "east/color.py"
@@ -410,6 +573,89 @@ def test_split_roots_use_audit_tests_and_code_implementation(tmp_path):
     _check_hash(records, "src/cedar/color.py", b"gold", owner="code")
     _check_hash(records, "tests/cedar/contract_test.py", VISIBLE.encode(), owner="audit")
     _check_hash(records, "tests/cedar/goodhart/goodhart_test.py", HIDDEN.encode(), owner="audit")
+
+
+@pytest.mark.parametrize("audit_dir", ["src/maple/audit", "src/maple"])
+def test_nested_audit_repo_cannot_supply_an_implementation(tmp_path, audit_dir):
+    project = ProjectManager(tmp_path, audit_dir=tmp_path / audit_dir)
+    _save_suites(project, "maple")
+    _save_suites(project, "cedar")
+    if audit_dir == "src/maple/audit":
+        _write(project.audit_root, "src/maple/color.py", b"ash")
+
+    inventory = build_certification_inventory(project, ["maple"])
+
+    assert inventory["code"] == {}
+    assert inventory["missing"] == {"maple": ["implementation"]}
+    assert inventory["audit"] == {
+        "tests/maple/contract_test.py": hashlib.sha256(VISIBLE.encode()).hexdigest(),
+        "tests/maple/goodhart/goodhart_test.py": hashlib.sha256(HIDDEN.encode()).hexdigest(),
+    }
+
+    project.save_contract(ComponentContract(
+        component_id="cedar", name="Cedar", description="Tree",
+    ))
+    project.save_tree(DecompositionTree(root_id="maple"))
+    project.analysis_path.write_text("{}")
+    _write(project.audit_root, "certification/certification.json", b"{}")
+    assert build_certification_inventory(project, ["maple"]) == inventory
+
+    _write(project.impl_src_dir("maple"), "audit-extra/color.py", b"gold")
+    complete = build_certification_inventory(project, ["maple"])
+    assert complete["missing"] == {}
+    assert complete["code"] == {
+        "src/maple/audit-extra/color.py": hashlib.sha256(b"gold").hexdigest(),
+    }
+    assert complete["audit"] == inventory["audit"]
+
+
+@pytest.mark.parametrize("configured, stored", [("audit", "Audit"), ("aúdit", "au\u0301dit")])
+def test_nested_audit_repo_respects_filesystem_aliases(tmp_path, configured, stored):
+    project = ProjectManager(tmp_path, audit_dir=tmp_path / "src/maple" / configured)
+    other = project.impl_src_dir("maple") / stored
+    _write(other, "color.py", b"gold")
+    _save_suites(project, "maple")
+
+    inventory = build_certification_inventory(project, ["maple"])
+
+    if other.samefile(project.audit_root):
+        assert inventory["code"] == {}
+        assert inventory["missing"] == {"maple": ["implementation"]}
+    else:
+        assert inventory["code"] == {
+            f"src/maple/{stored}/color.py": hashlib.sha256(b"gold").hexdigest(),
+        }
+        assert inventory["missing"] == {}
+
+
+def test_shared_audit_directory_preserves_distinct_source_paths(tmp_path):
+    project = ProjectManager(tmp_path, audit_dir=tmp_path / "src/maple")
+    _save_suites(project, "maple")
+    src = project.impl_src_dir("maple")
+    project.analysis_path.write_bytes(b"{}")
+    (src / "example.py").hardlink_to(project.analysis_path)
+    _write(src, "design.json/color.py", b"gold")
+
+    inventory = build_certification_inventory(project, ["maple"])
+
+    assert inventory["missing"] == {}
+    assert inventory["code"] == {
+        "src/maple/example.py": hashlib.sha256(b"{}").hexdigest(),
+        "src/maple/design.json/color.py": hashlib.sha256(b"gold").hexdigest(),
+    }
+
+
+@pytest.mark.parametrize("cid", ["tests", "tests/cedar"])
+def test_component_inside_audit_tests_cannot_claim_them(tmp_path, cid):
+    project = ProjectManager(tmp_path, audit_dir=tmp_path / "src")
+    _save_suites(project, "cedar")
+    _save_suites(project, cid)
+
+    inventory = build_certification_inventory(project, [cid])
+
+    assert inventory["code"] == {}
+    assert inventory["missing"] == {cid: ["implementation"]}
+    assert len(inventory["audit"]) == 2
 
 
 def test_only_supplied_components_contribute_files(project):
