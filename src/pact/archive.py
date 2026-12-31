@@ -19,9 +19,11 @@ suffixes handle collisions.
 
 from __future__ import annotations
 
+import fcntl
 import os
 import re
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -119,6 +121,34 @@ def _unique_dir(parent: Path, slug: str) -> Path:
             parent.mkdir(parents=True, exist_ok=True)
 
 
+@contextmanager
+def _exclude_cleanup(archive_base: Path) -> Iterator[None]:
+    """Share the project state lock with writers, excluding clear_state()."""
+    state_dir = archive_base.parent
+    if state_dir.name.casefold() != ".pact":
+        yield
+        return
+
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock = state_dir / ".state.lock"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    while True:
+        fd = os.open(lock, flags, 0o666)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            # Like ProjectManager._file_lock, retry if cleanup detached a
+            # hardlinked sidecar while we waited for the lock.
+            try:
+                current = lock.lstat()
+            except FileNotFoundError:
+                continue
+            if os.path.samestat(os.fstat(fd), current):
+                yield
+                return
+        finally:
+            os.close(fd)
+
+
 def archive_artifacts(
     directory: Path,
     artifact_names: list[str],
@@ -161,23 +191,26 @@ def archive_artifacts(
         mtime = max(p.stat().st_mtime for p in existing)
         slug = datetime.fromtimestamp(mtime).strftime("%Y%m%d-%H%M%S")
 
-    archive_base.mkdir(parents=True, exist_ok=True)
-    subdir = _unique_dir(archive_base, slug)
-    reservation = subdir.lstat()
-
-    archived: list[tuple[Path, Path]] = []
-    for path in existing:
-        dest = subdir / path.name
+    with _exclude_cleanup(archive_base):
+        archive_base.mkdir(parents=True, exist_ok=True)
+        subdir = _unique_dir(archive_base, slug)
+        # Pin the destination even for standalone archives without a state
+        # lock. A replacement at the same path must never receive our moves.
+        fd = os.open(subdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        archived: list[tuple[Path, Path]] = []
         try:
-            path.rename(dest)
+            for path in existing:
+                os.rename(path, path.name, dst_dir_fd=fd)
+                archived.append((path, subdir / path.name))
         except OSError:
             if not archived:
                 # Never remove populated sessions or mask the move error.
                 with suppress(OSError):
-                    if os.path.samestat(reservation, subdir.lstat()):
+                    if os.path.samestat(os.fstat(fd), subdir.lstat()):
                         subdir.rmdir()
             raise
-        archived.append((path, dest))
+        finally:
+            os.close(fd)
 
     return subdir, archived
 

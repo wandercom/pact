@@ -273,9 +273,7 @@ def test_archive_tree_disappears_before_listing(reservation, monkeypatch):
     assert not base.exists()
 
 
-def test_clear_state_after_archive_child_discovery(tmp_path, monkeypatch):
-    project = ProjectManager(tmp_path)
-    project.task_path.write_bytes(b"# Grid\nBody A\n")
+def _clear_after_archive_child_discovery(project, monkeypatch, archive):
     base = project.archive_dir
     mkdir, scandir, rename = os.mkdir, os.scandir, os.rename
     discovered = threading.Event()
@@ -339,13 +337,125 @@ def test_clear_state_after_archive_child_discovery(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "rename", move)
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
-            moves = project.archive_existing()
+            moves = archive()
         finally:
             renamed.set()
         cleanup[0].result()
     assert scanned.is_set()
+    return moves
+
+
+def test_clear_state_after_archive_child_discovery(tmp_path, monkeypatch):
+    project = ProjectManager(tmp_path)
+    project.task_path.write_bytes(b"# Grid\nBody A\n")
+    base = project.archive_dir
+    moves = _clear_after_archive_child_discovery(project, monkeypatch, project.archive_existing)
     assert moves == [(project.task_path, base / "grid/task.md")]
     assert not base.exists()
+
+
+def test_clear_state_during_first_move_rollback(tmp_path, monkeypatch):
+    project = ProjectManager(tmp_path)
+    project.task_path.write_bytes(b"# Grid\nBody A\n")
+    rename = os.rename
+
+    def lose_source(source, destination, *args, **kwargs):
+        if Path(source) == project.task_path:
+            project.task_path.unlink()
+        return rename(source, destination, *args, **kwargs)
+
+    def archive():
+        with pytest.raises(FileNotFoundError):
+            project.archive_existing()
+
+    monkeypatch.setattr(os, "rename", lose_source)
+    _clear_after_archive_child_discovery(project, monkeypatch, archive)
+    assert not project.archive_dir.exists()
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_cleanup_and_reclaim_during_archive(tmp_path, monkeypatch, rollback):
+    project = ProjectManager(tmp_path)
+    base = project.archive_dir
+    project.task_path.write_bytes(b"# Grid\nBody A\n")
+    other = tmp_path / "other/task.md"
+    other.parent.mkdir()
+    other.write_bytes(b"# Grid\nBody B\n")
+    ready = threading.Event()
+    finished = threading.Event()
+    writer = threading.current_thread()
+    mkdir, flock = os.mkdir, fcntl.flock
+    cleanup = []
+
+    def lock(fd, operation):
+        if operation == fcntl.LOCK_EX and threading.current_thread() is not writer:
+            try:
+                return flock(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # Cleanup is excluded until the first writer finishes.
+                ready.set()
+        return flock(fd, operation)
+
+    def reclaim():
+        try:
+            project.clear_state()
+            return archive_artifacts(other.parent, ["task.md"], base)
+        finally:
+            ready.set()
+
+    def create(path, *args, **kwargs):
+        result = mkdir(path, *args, **kwargs)
+        if Path(path) == base / "grid":
+            if threading.current_thread() is writer:
+                if rollback:
+                    project.task_path.unlink()
+                cleanup.append(pool.submit(reclaim))
+                ready.wait()
+            elif rollback:
+                # Leave the replacement empty until the first writer rolls back.
+                ready.set()
+                finished.wait()
+        return result
+
+    monkeypatch.setattr(fcntl, "flock", lock)
+    monkeypatch.setattr(os, "mkdir", create)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            if rollback:
+                with pytest.raises(FileNotFoundError):
+                    project.archive_existing()
+            else:
+                assert project.archive_existing() == [(project.task_path, base / "grid/task.md")]
+        finally:
+            finished.set()
+        assert cleanup[0].result() == (base / "grid", [(other, base / "grid/task.md")])
+    assert not other.exists()
+    assert _snapshot(base) == {Path("grid"): None, Path("grid/task.md"): b"# Grid\nBody B\n"}
+
+
+def test_standalone_move_cannot_follow_reclaimed_name(tmp_path, monkeypatch):
+    base = tmp_path / "archive"
+    source = tmp_path / "task.md"
+    source.write_bytes(b"# Grid\nBody A\n")
+    other = tmp_path / "other/task.md"
+    other.parent.mkdir()
+    other.write_bytes(b"# Grid\nBody B\n")
+    rename = os.rename
+
+    def move(path, destination, *args, **kwargs):
+        if Path(path) == source:
+            (base / "grid").rmdir()
+            assert archive_artifacts(other.parent, ["task.md"], base) == (
+                base / "grid", [(other, base / "grid/task.md")],
+            )
+        return rename(path, destination, *args, **kwargs)
+
+    monkeypatch.setattr(os, "rename", move)
+    with pytest.raises(FileNotFoundError):
+        archive_artifacts(tmp_path, ["task.md"], base)
+    assert source.read_bytes() == b"# Grid\nBody A\n"
+    assert not other.exists()
+    assert _snapshot(base) == {Path("grid"): None, Path("grid/task.md"): b"# Grid\nBody B\n"}
 
 
 _STALE = ("dispatch", "daemon.pid", "shutdown")
