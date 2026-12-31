@@ -11,7 +11,7 @@ import logging
 import math
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from pathlib import Path
@@ -136,9 +136,14 @@ class _PreciseFloat(float):
         return type(self), (self.exact,)
 
 
+class _DefaultAmount(float):
+    """Distinguish omitted arguments from an explicit cap or a zero price."""
+
+
 # PyYAML dispatches on exact types and otherwise treats float subclasses as objects.
-yaml.SafeDumper.add_multi_representer(_PreciseFloat, yaml.SafeDumper.represent_float)
-yaml.Dumper.add_multi_representer(_PreciseFloat, yaml.Dumper.represent_float)
+for _amount_type in (_PreciseFloat, _DefaultAmount):
+    yaml.SafeDumper.add_multi_representer(_amount_type, yaml.SafeDumper.represent_float)
+    yaml.Dumper.add_multi_representer(_amount_type, yaml.Dumper.represent_float)
 
 
 def _exact(value: _Amount) -> _Amount:
@@ -226,10 +231,11 @@ class _ProjectSpend(_PreciseFloat):
 class BudgetTracker:
     """Tracks per-project spend in dollars."""
 
-    per_project_cap: float = 10.00
+    per_project_cap: float = _DefaultAmount(10.00)
     daily_cap: float = 50.00
-    input_cost_per_million: float = 0.0
-    output_cost_per_million: float = 0.0
+    input_cost_per_million: float = _DefaultAmount(0.0)
+    output_cost_per_million: float = _DefaultAmount(0.0)
+    max_usd: InitVar[float | str | None] = field(default=None, kw_only=True)
 
     _project_spend: float = 0.0
     _project_tokens_in: int = 0
@@ -239,10 +245,27 @@ class BudgetTracker:
     _cache_creation_tokens: int = 0
     _cache_read_tokens: int = 0
 
+    def __post_init__(self, max_usd: float | str | None) -> None:
+        # An explicit per_project_cap takes precedence over the audit alias.
+        if isinstance(self.per_project_cap, _DefaultAmount):
+            if isinstance(max_usd, str):
+                max_usd = _read_rate(max_usd)
+            self.per_project_cap = max_usd if max_usd is not None else float(self.per_project_cap)
+
+    def ensure_model_pricing(self, model: str) -> None:
+        """Use the active model rates only if neither rate was supplied."""
+        with _spend_lock:
+            if (
+                isinstance(self.input_cost_per_million, _DefaultAmount)
+                and isinstance(self.output_cost_per_million, _DefaultAmount)
+            ):
+                self.set_model_pricing(model)
+
     def set_model_pricing(self, model: str) -> None:
         inp, out = pricing_for_model(model)
-        self.input_cost_per_million = inp
-        self.output_cost_per_million = out
+        with _spend_lock:
+            self.input_cost_per_million = inp
+            self.output_cost_per_million = out
 
     def tokens_to_dollars(self, input_tokens: int, output_tokens: int) -> float:
         input_cost = _exact(input_tokens) * _exact(self.input_cost_per_million)
