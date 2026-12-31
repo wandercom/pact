@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,10 @@ from pact.ci import generate_ci_workflow
 
 def _run_verification(project: Path) -> subprocess.CompletedProcess[str]:
     generate_ci_workflow(project)
+    return _run_workflow(project)
+
+
+def _run_workflow(project: Path) -> subprocess.CompletedProcess[str]:
     workflow = yaml.safe_load((project / ".github/workflows/pact-verify.yml").read_text())
     steps = workflow["jobs"]["verify-contracts"]["steps"]
     step = next(s for s in steps if s.get("name") == "Run contract tests")
@@ -127,3 +132,72 @@ def test_failing_overview_fails_verification(tmp_path):
     assert "ERROR collecting" not in result.stdout
     assert "1 failed" in result.stdout
     assert (tmp_path / "tests/test_overview.runs").read_text() == "start\n"
+
+
+def test_component_config_cannot_hide_a_failing_contract(tmp_path):
+    _write_birds(tmp_path, rook_size=5)
+    _write_test(tmp_path / "tests/test_overview.py", "True")
+    (tmp_path / "tests/rook/pytest.ini").write_text("[pytest]\npython_files = test_*.py\n")
+
+    result = _run_verification(tmp_path)
+    assert result.returncode == 1, result.stdout
+    assert "1 failed" in result.stdout
+    assert (tmp_path / "tests/rook/contract_test.runs").read_text() == "start\n"
+    assert (tmp_path / "tests/wren/contract_test.runs").read_text() == "start\npass\n"
+
+
+@pytest.mark.parametrize("path, config", [
+    ("pytest.ini", "[pytest]\nnorecursedirs = rook\n"),
+    ("tests/conftest.py", 'collect_ignore = ["rook"]\n'),
+    (
+        "tests/conftest.py",
+        "def pytest_ignore_collect(collection_path):\n"
+        "    return collection_path.name == 'rook'\n",
+    ),
+], ids=["norecursedirs", "collect_ignore", "pytest_ignore_collect"])
+def test_recursive_discovery_respects_excluded_components(tmp_path, path, config):
+    _write_birds(tmp_path, rook_size=5)
+    _write_test(tmp_path / "tests/test_overview.py", "True")
+    (tmp_path / path).write_text(config)
+
+    result = _run_verification(tmp_path)
+    assert result.returncode == 0, result.stdout
+    assert not (tmp_path / "tests/rook/contract_test.runs").exists()
+    assert (tmp_path / "tests/wren/contract_test.runs").read_text() == "start\npass\n"
+    assert (tmp_path / "tests/test_overview.runs").read_text() == "start\npass\n"
+
+
+def test_generated_workflow_discovers_renamed_components(tmp_path):
+    _write_helpers(tmp_path)
+    generate_ci_workflow(tmp_path)
+    for folder in ("src", "tests"):
+        (tmp_path / folder / "cord").rename(tmp_path / folder / "reed")
+    _write_test(
+        tmp_path / "tests/test_overview.py", "size() == 3", "from reed.helper import size",
+    )
+
+    result = _run_workflow(tmp_path)
+    assert result.returncode == 0, result.stdout
+    assert (tmp_path / "tests/reed/contract_test.runs").read_text() == "start\npass\n"
+    assert (tmp_path / "tests/bead/contract_test.runs").read_text() == "start\npass\n"
+    assert (tmp_path / "tests/test_overview.runs").read_text() == "start\npass\n"
+
+
+def test_junit_reports_keep_earlier_failures(tmp_path):
+    _write_birds(tmp_path, rook_size=5)
+    _write_test(tmp_path / "tests/test_overview.py", "True")
+    (tmp_path / "pytest.ini").write_text("[pytest]\naddopts = --junitxml=reports/tests.xml\n")
+
+    result = _run_verification(tmp_path)
+    assert result.returncode == 1, result.stdout
+    cases = [
+        case
+        for report in (tmp_path / "reports").glob("*.xml")
+        for case in ET.parse(report).iter("testcase")
+    ]
+    assert len(cases) == 3, result.stdout
+    assert sorted(case.attrib["classname"] for case in cases) == [
+        "tests.rook.contract_test", "tests.test_overview", "tests.wren.contract_test",
+    ]
+    failures = [case for case in cases if case.find("failure") is not None]
+    assert [case.attrib["classname"] for case in failures] == ["tests.rook.contract_test"]

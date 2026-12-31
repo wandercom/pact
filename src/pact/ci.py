@@ -135,76 +135,108 @@ def generate_python_workflow(project_dir: Path, test_dirs: list[str]) -> dict:
 
 
 def _python_test_step(project_dir: Path, test_dirs: list[str]) -> str:
-    """Give each component its own pytest process and implementation imports."""
-    def shell_args(paths: list[str]) -> str:
-        # Actions evaluates expressions before the shell runs. Split a literal
-        # expression marker in a filename across adjacent shell quotes.
-        return shlex.join(paths).replace("${{", "$''{{")
+    """Discover components with pytest, then run each in a fresh interpreter."""
+    # A caller may pass the full discovery result or an explicit subset.
+    if test_dirs != ["tests/"] and sorted(test_dirs) == _find_test_dirs(project_dir):
+        test_dirs = ["tests/"]
 
-    roots = {project_dir / d: d for d in test_dirs}
-    components = set()
-    for test in (project_dir / "tests").glob("*/contract_test.py"):
-        if test.parent.name in ("__pycache__", "node_modules"):
-            continue
-        if test.is_file() and (
-            not roots or any(parent in roots for parent in test.parents)
-        ):
-            components.add(test.parent)
+    # Actions evaluates expressions before the shell runs. Keep literal markers
+    # in caller-supplied paths split across adjacent shell quotes.
+    paths = shlex.join(test_dirs).replace("${{", "$''{{")
+    return f"python - {paths} <<'PY'\n" + """\
+import os
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-    if not components:
-        return f"python -m pytest {shell_args(test_dirs)} -v --tb=short"
+import pytest
 
-    # Keep imports local to one interpreter. Pytest's exit 5 only applies to
-    # the whole step if every group is empty.
-    runner = """\
-run_component() {
-    python - "$1" <<'PY'
+tests = Path.cwd() / "tests"
+sys.path.insert(0, str(Path.cwd() / "src"))
+
+# Even for an explicit subset, start at tests/ so pytest applies its exclusions.
+requested = [Path(arg).absolute() for arg in sys.argv[1:]]
+roots = dict.fromkeys(str(tests if p.parent == tests else p) for p in requested)
+
+
+class Components:
+    def __init__(self):
+        self.paths = set()
+
+    def pytest_configure(self, config):
+        self.xmlpath = config.getoption("--junitxml", default=None)
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_ignore_collect(self, collection_path):
+        # Defer only components that pytest would actually collect.
+        ignored = yield
+        if ignored or collection_path.parent != tests:
+            return ignored
+        if requested and not any(collection_path.is_relative_to(p) for p in requested):
+            return True
+        if (collection_path / "contract_test.py").is_file():
+            self.paths.add(collection_path)
+            return True
+        return ignored
+
+
+components = Components()
+options = ["-v", "--tb=short"]
+result = pytest.main([*roots, *options], plugins=[components])
+if not components.paths:
+    sys.exit(result)
+sys.stdout.flush()
+
+# Keep the same collection root and configuration in every process. Only
+# the component under test should be visible to the recursive collector.
+runner = '''
 import sys
 from pathlib import Path
 
 import pytest
 
-target = Path(sys.argv[1])
+component = Path(sys.argv[1])
 src = Path.cwd() / "src"
-sys.path[:0] = [str(src / target.name), str(src)]
-paths = [str(target)]
-# Pytest interprets '[' and '::' in explicit paths as node selectors.
-if target.is_dir() and ("[" in target.name or "::" in target.name):
-    paths = [str(target.parent)]
-    paths.extend(f"--ignore={p}" for p in target.parent.iterdir() if p != target)
-sys.exit(pytest.main([*paths, "-v", "--tb=short"]))
-PY
-}
+sys.path[:0] = [str(src / component.name), str(src)]
 
-result=5
-run_suite() {
-    code=0
-    "$@" || code=$?
-    case $code in
-        5) ;;
-        0) if [ "$result" -eq 5 ]; then result=0; fi ;;
-        *) result=$code ;;
-    esac
-}"""
-    commands = [runner]
-    targets = [d.relative_to(project_dir) for d in sorted(components)]
-    for target in targets:
-        commands.append(f"run_suite run_component {shell_args([str(target)])}")
 
-    # A top-level test makes _find_test_dirs return just tests/. Avoid collecting
-    # the component trees a second time in that remaining pytest invocation.
-    remaining = [
-        directory
-        for path, directory in roots.items()
-        if path not in components and components.isdisjoint(path.parents)
-    ]
-    if remaining or not roots:
-        remaining.extend(f"--ignore={target}" for target in targets)
-        commands.append(
-            f"run_suite python -m pytest {shell_args(remaining)} -v --tb=short"
-        )
-    commands.append('exit "$result"')
-    return "\n".join(commands)
+@pytest.hookimpl(wrapper=True)
+def pytest_ignore_collect(collection_path):
+    ignored = yield
+    if collection_path.parent == component.parent and collection_path != component:
+        return True
+    return ignored
+
+
+sys.exit(pytest.main(sys.argv[2:], plugins=[sys.modules[__name__]]))
+'''
+
+# Keep the configured JUnit report and append each component's testsuite.
+if components.xmlpath:
+    report = Path(os.path.expandvars(components.xmlpath)).expanduser()
+    suites = ET.parse(report)
+
+with TemporaryDirectory() as tmp:
+    for index, component in enumerate(sorted(components.paths)):
+        args = [sys.executable, "-c", runner, str(component), "tests/", *options]
+        if components.xmlpath:
+            part = Path(tmp) / f"{index}.xml"
+            args.append(f"--junitxml={part}")
+
+        code = subprocess.run(args).returncode
+        # An empty group is only an error when the entire suite is empty.
+        if code != pytest.ExitCode.NO_TESTS_COLLECTED:
+            if code or result == pytest.ExitCode.NO_TESTS_COLLECTED:
+                result = code
+        if components.xmlpath and part.is_file():
+            suites.getroot().extend(ET.parse(part).getroot())
+
+if components.xmlpath:
+    suites.write(report, encoding="utf-8", xml_declaration=True)
+sys.exit(result)
+PY"""
 
 
 def _python_install_step(project_dir: Path) -> str:
@@ -314,7 +346,8 @@ def generate_ci_workflow(
     project_dir = Path(project_dir).resolve()
 
     language = detect_language(project_dir)
-    test_dirs = _find_test_dirs(project_dir)
+    # Python discovers the current component tree at verification time.
+    test_dirs = ["tests/"] if language == "python" else _find_test_dirs(project_dir)
 
     if language == "rust":
         workflow = generate_rust_workflow(project_dir, test_dirs)
