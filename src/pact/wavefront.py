@@ -101,7 +101,8 @@ class WavefrontScheduler:
         """Return list of (component_id, phase) pairs ready to execute.
 
         A component is ready for its next phase when:
-          - CONTRACT: component is PENDING (leaves can start immediately)
+          - CONTRACT: component is PENDING and all registered in-tree
+                      dependencies have completed CONTRACT
           - TEST: component's CONTRACT phase is complete
           - IMPLEMENT: component's TEST phase is complete AND
                        all dependencies have completed IMPLEMENT
@@ -210,8 +211,13 @@ class WavefrontScheduler:
         state = self.states[component_id]
 
         if target_phase == ComponentPhase.CONTRACT:
-            # Any PENDING component can start contracting
-            return state.current_phase == ComponentPhase.PENDING
+            if state.current_phase != ComponentPhase.PENDING:
+                return False
+            for dep_id in state.dependencies:
+                dep = self.states.get(dep_id)
+                if dep and dep.current_phase == ComponentPhase.PENDING:
+                    return False
+            return True
 
         if target_phase == ComponentPhase.TEST:
             # Must have completed CONTRACT
