@@ -53,6 +53,8 @@ def _check_artifact_match(
         (suite_path, suite),
     ):
         if artifact is not None and artifact.component_id != node_id:
+            # ASCII literals keep a declared ID from adding text the report's
+            # writer cannot encode, and tell look-alike spellings apart.
             findings.append(AnalysisFinding(
                 id=_next_id(counter),
                 severity=FindingSeverity.error,
@@ -60,7 +62,7 @@ def _check_artifact_match(
                 component_id=node_id,
                 description=(
                     f"component_id mismatch in {path} "
-                    f"(expected {node_id!r}, actual {artifact.component_id!r})"
+                    f"(expected {node_id!a}, actual {artifact.component_id!a})"
                 ),
                 suggestion="Restore the artifact for the planned component",
                 artifacts=[path],

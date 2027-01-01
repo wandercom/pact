@@ -5,7 +5,13 @@ Callers must keep inputs stable during analysis and may replace entries between 
 
 from __future__ import annotations
 
+import ast
+import json
+import os
 import re
+import subprocess
+import sys
+from pathlib import Path
 from threading import Lock
 
 import pytest
@@ -284,6 +290,131 @@ def test_analyze_reopens_saved_project(tmp_project: ProjectManager, monkeypatch,
         assert "## ERRORS (1)" in output
         assert f"[oak] [consistency] {saved.errors[0].description}" in output
         assert "[pine]" not in output
+
+
+def _analyze_in_limited_locale(project: ProjectManager) -> AnalysisReport:
+    # A child process keeps the locale away from pytest. Hosts without this locale use ASCII.
+    env = {name: value for name, value in os.environ.items() if name != "PYTHONIOENCODING"}
+    source = str(Path(__file__).resolve().parents[1] / "src")
+    env.update({
+        "LC_ALL": "en_US.ISO8859-1",
+        "PYTHONCOERCECLOCALE": "0",
+        "PYTHONUTF8": "0",
+        "PYTHONPATH": os.pathsep.join(filter(None, [source, os.environ.get("PYTHONPATH")])),
+    })
+    result = subprocess.run(
+        [sys.executable, "-B", "-m", "pact.cli", "analyze", str(project.project_dir), "--json"],
+        env=env, capture_output=True, stdin=subprocess.DEVNULL,
+    )
+    assert result.returncode == 0, result.stderr
+    saved = AnalysisReport.model_validate_json(project.analysis_path.read_bytes())
+    assert AnalysisReport.model_validate_json(result.stdout).model_dump() == saved.model_dump()
+    return saved
+
+
+def _declared_ids(finding: AnalysisFinding, path: str) -> list[str]:
+    details = finding.description.replace(path, "")
+    assert details.isascii(), details
+    return [ast.literal_eval(literal) for literal in re.findall(r"'[^']*'", details)]
+
+
+@pytest.mark.parametrize(
+    "declared", ["fern", "moss", "\u677e"], ids=["matching", "ascii", "unencodable"],
+)
+def test_missing_contract_report_is_saved_in_a_limited_locale(
+    tmp_project: ProjectManager, declared,
+):
+    tree = _tree("fern")
+    tmp_project.save_tree(tree)
+    tmp_project.save_analysis(analyze_project(tree, {}, {}))
+    path = "tests/fern/contract_test_suite.json"
+    suite = tmp_project.project_dir / path
+    suite.parent.mkdir(parents=True)
+    payload = json.dumps({
+        "component_id": declared,
+        "contract_version": 4,
+        "test_cases": [
+            {"id": "t1", "description": "Test", "function": "count", "category": "happy_path"},
+        ],
+    }, separators=(",", ":")).encode("ascii")
+    suite.write_bytes(payload)
+
+    report = _analyze_in_limited_locale(tmp_project)
+    retry = _analyze_in_limited_locale(tmp_project)
+
+    assert retry.findings == report.findings
+    assert retry.summary == report.summary
+    assert suite.read_bytes() == payload
+    gap, = [f for f in report.errors if f.category == FindingCategory.coverage_gap]
+    assert gap.description == "Component 'Fern' (fern) has no contract"
+    assert gap.component_id == "fern"
+    if declared == "fern":
+        assert report.findings == [gap]
+        return
+    assert len(report.findings) == 2
+    assert report.summary == "2 error(s), 0 warning(s), 0 info(s)"
+    error, = [f for f in report.errors if f.category == FindingCategory.consistency]
+    assert error.component_id == "fern"
+    assert error.artifacts == [path]
+    assert path in error.description
+    assert "component_id" in error.description
+    assert "contract_version" not in error.description
+    assert _declared_ids(error, path) == ["fern", declared]
+
+
+@pytest.mark.parametrize("side", ["contract", "suite"])
+@pytest.mark.parametrize("declared", [
+    "Fern", "\u677e", "caf\u00e9", "cafe\u0301", "fern\u200b", "\U0001f332", "fern\u2028",
+], ids=["case", "cjk", "composed", "combining", "zero-width", "astral", "line-separator"])
+def test_declared_id_is_reported_in_ascii(side, declared):
+    contract_id, suite_id = (declared, "fern") if side == "contract" else ("fern", declared)
+    path = "contracts/fern/interface.json" if side == "contract" else (
+        "tests/fern/contract_test_suite.json"
+    )
+    report = analyze_project(
+        _tree("fern"), {"fern": _contract(contract_id, 2, "count", "reset")},
+        {"fern": _visible(suite_id, 2, "count")},
+    )
+
+    error, = report.findings
+    assert error.severity == FindingSeverity.error
+    assert error.category == FindingCategory.consistency
+    assert error.component_id == "fern"
+    assert error.artifacts == [path]
+    assert path in error.description
+    assert _declared_ids(error, path) == ["fern", declared]
+    saved = report.model_dump_json(indent=2)
+    assert saved.isascii()
+    assert AnalysisReport.model_validate_json(saved.encode("ascii")) == report
+
+
+def test_ascii_ids_keep_their_plain_spelling():
+    report = analyze_project(
+        _tree("reed"), {"reed": _contract("reed", 2, "count")},
+        {"reed": _visible("moss", 2, "count")},
+    )
+    error, = report.findings
+    assert error.description == (
+        "component_id mismatch in tests/reed/contract_test_suite.json "
+        "(expected 'reed', actual 'moss')"
+    )
+
+
+def test_equivalent_spellings_of_a_planned_name_are_told_apart():
+    planned, declared = "caf\u00e9", "cafe\u0301"
+    path = f"contracts/{planned}/interface.json"
+    report = analyze_project(
+        _tree(planned), {planned: _contract(declared, 2, "count", "reset")},
+        {planned: _visible(planned, 2, "count")},
+    )
+
+    error, = report.findings
+    assert error.component_id == planned
+    assert error.artifacts == [path]
+    assert path in error.description
+    assert _declared_ids(error, path) == [planned, declared]
+    assert error.description.count(planned) == 1
+    assert declared not in error.description
 
 
 class _RecordingSuite(ContractTestSuite):
