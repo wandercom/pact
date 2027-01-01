@@ -9,7 +9,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
+from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +35,7 @@ class LinearClient:
         team_id: str = "",
         parent_id: str = "",
         labels: list[str] | None = None,
+        issue_id: str = "",
     ) -> dict:
         """Create a Linear issue. Returns {id, identifier, url}."""
         if not self.configured:
@@ -63,6 +67,8 @@ class LinearClient:
                 "description": description,
             }
         }
+        if issue_id:
+            variables["input"]["id"] = issue_id
         if team_id:
             variables["input"]["teamId"] = team_id
         if parent_id:
@@ -79,12 +85,68 @@ class LinearClient:
             )
             data = resp.json()
 
-        result = data.get("data", {}).get("issueCreate", {}).get("issue", {})
+        creation = ((data or {}).get("data") or {}).get("issueCreate") or {}
+        result = creation.get("issue") or {}
+        # A field error can hide the ID of an already committed mutation.
+        errors = (data or {}).get("errors") or []
+        refused = creation.get("success") is False or (
+            errors and not creation and all(
+                not error.get("path") or ("data" not in data and error["path"] == ["issueCreate"])
+                for error in errors
+            )
+        )
+        if not result.get("id") and not refused:
+            raise ValueError("Issue creation returned no confirmation")
         return {
             "id": result.get("id", ""),
             "identifier": result.get("identifier", ""),
             "url": result.get("url", ""),
         }
+
+    async def find_issue_id(
+        self, title: str, parent_id: str, team_id: str, issue_id: str,
+    ) -> str:
+        """Return the matching ID or an empty string on confirmed absence."""
+        if not self.configured:
+            raise ValueError("Issue lookup requires a configured client")
+
+        import httpx
+
+        query = """
+        query FindIssue($filter: IssueFilter!) {
+            issues(filter: $filter, first: 1) {
+                nodes { id }
+            }
+        }
+        """
+        filters: dict = {
+            "id": {"eq": issue_id},
+            "title": {"eq": title},
+            "parent": {"id": {"eq": parent_id}} if parent_id else {"null": True},
+        }
+        if team_id:
+            filters["team"] = {"id": {"eq": team_id}}
+
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                self._base_url,
+                json={"query": query, "variables": {"filter": filters}},
+                headers={
+                    "Authorization": self._api_key,
+                    "Content-Type": "application/json",
+                },
+            )
+            data = resp.json()
+
+        if data.get("errors"):
+            raise ValueError("Issue lookup failed")
+        matches = data["data"]["issues"]["nodes"]
+        if matches == []:
+            return ""
+        issue_id = matches[0]["id"]
+        if not issue_id:
+            raise ValueError("Issue lookup returned an empty ID")
+        return issue_id
 
     async def get_issue(self, issue_id: str) -> dict:
         """Get a Linear issue by ID. Returns {id, title, description, state, comments}."""
@@ -338,24 +400,28 @@ class LinearClient:
         """
 
         # Note: status must be a state ID in Linear's API
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(
-                self._base_url,
-                json={
-                    "query": mutation,
-                    "variables": {
-                        "id": issue_id,
-                        "input": {"stateId": status},
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    self._base_url,
+                    json={
+                        "query": mutation,
+                        "variables": {
+                            "id": issue_id,
+                            "input": {"stateId": status},
+                        },
                     },
-                },
-                headers={
-                    "Authorization": self._api_key,
-                    "Content-Type": "application/json",
-                },
-            )
-            data = resp.json()
-
-        return data.get("data", {}).get("issueUpdate", {}).get("success", False)
+                    headers={
+                        "Authorization": self._api_key,
+                        "Content-Type": "application/json",
+                    },
+                )
+                data = resp.json()
+            update = (data.get("data") or {}).get("issueUpdate") or {}
+            return update.get("success") is True
+        except Exception:
+            logger.debug("Failed to update issue %s", issue_id)
+            return False
 
 
 async def sync_tree_to_linear(
@@ -375,23 +441,122 @@ async def sync_tree_to_linear(
     nodes = tree_data.get("nodes", {})
     issue_map: dict[str, str] = {}
 
-    # Create issues in topological order (roots first)
     root_id = tree_data.get("root_id", "")
+    if not root_id:
+        return {}
 
-    async def create_subtree(node_id: str, parent_issue_id: str = "") -> None:
-        node = nodes.get(node_id, {})
-        result = await client.create_issue(
-            title=f"[CF] {node.get('name', node_id)}",
-            description=node.get("description", ""),
-            team_id=team_id,
-            parent_id=parent_issue_id,
+    # Discover reachable nodes independently of creation. A cross-edge can
+    # precede the edge from the recorded parent, or be the only path in.
+    listed_parents: dict[str, str] = {}
+    discovered_from = {root_id: ""}
+    pending = [root_id]
+    while pending:
+        node_id = pending.pop()
+        for child_id in nodes.get(node_id, {}).get("children", []):
+            listed_parents.setdefault(child_id, node_id)
+            # Follow recorded ancestors even when a child list omits them.
+            while child_id not in discovered_from:
+                discovered_from[child_id] = node_id
+                pending.append(child_id)
+                parent = nodes.get(child_id, {}).get("parent_id")
+                if not parent:
+                    break
+                child_id = parent
+
+    # An ancestor discovered through a cross-edge may be listed later.
+    children: dict[str, list[str]] = {}
+    for child_id, origin in discovered_from.items():
+        if child_id == root_id:
+            continue
+        parent = nodes.get(child_id, {}).get("parent_id") or listed_parents.get(child_id, origin)
+        children.setdefault(parent, []).append(child_id)
+
+    # Commit the proposed issue UUID before sending the mutation. A new
+    # caller can then reconcile an interrupted write under the same parent.
+    journal = tree_path.with_suffix(".issues.sqlite3")
+    with closing(sqlite3.connect(journal)) as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS issues ("
+            "scope TEXT PRIMARY KEY, proposed TEXT NOT NULL, confirmed TEXT)"
         )
-        issue_map[node_id] = result["id"]
 
-        for child_id in node.get("children", []):
-            await create_subtree(child_id, result["id"])
+    uncertain: set[str] = set()
 
-    if root_id:
-        await create_subtree(root_id)
+    async def create(
+        node_id: str, parent_issue_id: str, proposed: str, reconcile: bool,
+    ) -> str | None:
+        """Return an ID, an empty string for refusal, or None if uncertain."""
+        node = nodes[node_id]
+        title = f"[CF] {node.get('name', node_id)}"
 
+        async def lookup() -> str | None:
+            uncertain.add(node_id)
+            try:
+                return await client.find_issue_id(title, parent_issue_id, team_id, proposed)
+            except Exception:
+                logger.warning("Could not verify issue for component %s", node_id)
+                return None
+
+        if reconcile:
+            recovered = await lookup()
+            if recovered != "":
+                return recovered
+
+        try:
+            result = await client.create_issue(
+                title=title,
+                description=node.get("description", ""),
+                team_id=team_id,
+                parent_id=parent_issue_id,
+                issue_id=proposed,
+            )
+            if result and result.get("id"):
+                return result["id"]
+            if node_id not in uncertain and result and ("id" in result or result.get("errors")):
+                return ""
+        except Exception:
+            logger.debug("Lost creation response for %s", node_id)
+
+        # A retry refusal may mean that the first attempt just committed.
+        return await lookup()
+
+    # Defer refusals until all other ready nodes have had their first try.
+    # A recovered parent unlocks fresh children with their own retry budget.
+    retries: dict[str, str] = {}
+    ready = [(root_id, "", False)]
+    while ready or retries:
+        if not ready:
+            ready = [(child, parent, True) for child, parent in reversed(retries.items())]
+            retries.clear()
+        node_id, parent_issue_id, retry = ready.pop()
+        if node_id not in nodes:
+            continue
+        scope = json.dumps([team_id, root_id, node_id, parent_issue_id])
+        with closing(sqlite3.connect(journal)) as db, db:
+            inserted = db.execute(
+                "INSERT OR IGNORE INTO issues (scope, proposed) VALUES (?, ?)",
+                (scope, str(uuid4())),
+            ).rowcount
+            proposed, confirmed = db.execute(
+                "SELECT proposed, confirmed FROM issues WHERE scope = ?", (scope,),
+            ).fetchone()
+        issue_id = confirmed or await create(
+            node_id, parent_issue_id, proposed, reconcile=not inserted and not retry,
+        )
+        if issue_id and not confirmed:
+            with closing(sqlite3.connect(journal)) as db, db:
+                db.execute(
+                    "UPDATE issues SET confirmed = ? WHERE scope = ? AND confirmed IS NULL",
+                    (issue_id, scope),
+                )
+        if issue_id:
+            issue_map[node_id] = issue_id
+            for child_id in reversed(children.get(node_id, [])):
+                ready.append((child_id, issue_id, False))
+        elif issue_id == "" and not retry:
+            retries[node_id] = parent_issue_id
+
+    for node_id in discovered_from:
+        if node_id not in issue_map:
+            logger.warning("Missing issue for component %s", node_id)
     return issue_map
