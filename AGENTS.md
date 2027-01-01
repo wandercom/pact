@@ -4,7 +4,6 @@ Read `CLAUDE.md` for the architecture and command reference.
 
 ## Working Defaults
 
-- Source `~/.profile` before project commands when feasible.
 - Use Kindex at session start, before important decisions, and at session end.
 - Default Pact runs are plan-only: Pact produces decomposition, contracts, and
   tests; the active Claude or Codex agent implements.
