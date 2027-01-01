@@ -18,9 +18,13 @@ import json
 import logging
 import os
 import re
+from bisect import bisect_left
+from collections import Counter
+from enum import EnumType
 from typing import TypeVar
 
 from pydantic import BaseModel, ValidationError
+from pydantic_core import SchemaValidator
 
 from pact.budget import BudgetExceeded, BudgetTracker
 
@@ -135,7 +139,7 @@ class AnthropicBackend:
                 )
             missed_tool_call = False
 
-            raw_input = self._coerce_fields(raw_input)
+            raw_input = self._coerce_fields(raw_input, schema)
 
             try:
                 parsed = schema.model_validate(raw_input)
@@ -197,50 +201,617 @@ class AnthropicBackend:
         return "\n".join(lines)
 
     @classmethod
-    def _coerce_fields(cls, data):
-        """Recursively parse string fields that look like JSON.
+    def _coerce_fields(cls, data, schema: type[BaseModel]):
+        """Decode containers according to the requested model, before validation.
 
-        LLMs sometimes return structured fields (lists, dicts) as JSON
-        strings instead of native objects.  This walks the entire tree
-        so nested structures are also fixed.
+        Read Pydantic's validation schema because the JSON sent to the tool
+        can omit accepted aliases and union members. Never mutate the schema
+        or run a caller's validators to guess which branch to use.
         """
-        if isinstance(data, dict):
-            return {k: cls._coerce_fields(v) for k, v in data.items()}
-        if isinstance(data, list):
-            return [cls._coerce_fields(item) for item in data]
-        if isinstance(data, str):
-            stripped = data.strip()
-            if stripped and stripped[0] in ("[", "{"):
+        definitions = {}
+        array_types = {
+            "list", "tuple", "tuple-positional", "tuple-variable", "set", "frozenset",
+            "deque", "generator",
+        }
+        mapping_types = {"dict", "ordered-dict", "counter"}
+        object_types = mapping_types | {"model-fields", "typed-dict", "dataclass-args"}
+        # Strict Python validation requires an instance of each of these types.
+        instance_types = (array_types | object_types) - {
+            "list", "generator", "dict", "typed-dict", "model-fields",
+        }
+        scalar_types = {
+            "str", "bytes", "literal", "enum", "lax-or-strict", "int", "float", "bool",
+            "decimal", "date", "time", "datetime", "timedelta", "uuid", "none",
+        }
+
+        def alias_container(value, key):
+            # A validation path can itself pass through encoded objects or
+            # arrays. Decode only the ancestors needed to reach that path.
+            if isinstance(value, str):
+                array = isinstance(key, int)
+                text = value.strip()
+                if text.startswith("[" if array else "{"):
+                    return decode(text, [({"type": "list" if array else "dict"}, {})])
+            return value
+
+        def lookup(value, alias, *, encoded=True):
+            # Field aliases and discriminators both accept a key, a path, or
+            # ordered alternative paths. Never index into a string as a list.
+            if isinstance(alias, str):
+                if isinstance(value, dict) and alias in value:
+                    return (alias,), value[alias]
+            elif isinstance(alias, list) and alias:
+                paths = alias if isinstance(alias[0], list) else [alias]
+                for path in paths:
+                    item = value
+                    for key in path:
+                        if encoded:
+                            item = alias_container(item, key)
+                        if not isinstance(item, (dict, list)):
+                            break
+                        try:
+                            item = item[key]
+                        except (IndexError, KeyError, TypeError):
+                            break
+                    else:
+                        return tuple(path), item
+            return (), None
+
+        def alternatives(node, value, config):
+            kind = node["type"]
+            config = node.get("config", config)
+            if kind == "definitions":
+                definitions.update((d["ref"], d) for d in node["definitions"])
+                yield from alternatives(node["schema"], value, config)
+            elif kind == "definition-ref":
+                yield from alternatives(definitions[node["schema_ref"]], value, config)
+            elif kind in ("union", "tagged-union"):
+                choices = node["choices"]
+                if kind == "tagged-union":
+                    _, key = lookup(value, node["discriminator"])
+                    if isinstance(key, (str, int)) and key in choices:
+                        choices = [choices[key]]
+                    else:
+                        choices = choices.values()
+                for child in choices:
+                    # A union choice can carry a label for validation errors.
+                    if isinstance(child, tuple):
+                        child = child[0]
+                    yield from alternatives(child, value, config)
+            elif kind == "named-tuple" or (kind == "call" and hasattr(node["function"], "_fields")):
+                # Pydantic accepts both positional and named inputs for a named tuple.
+                if kind == "named-tuple":
+                    fields = node["fields"]
+                else:
+                    fields = node["arguments_schema"]["arguments_schema"]
+                yield {
+                    "type": "tuple", "strict": False,
+                    "items_schema": [f["schema"] for f in fields],
+                }, config
+                yield {
+                    "type": "typed-dict",
+                    "fields": {f["name"]: {**f, "type": "typed-dict-field"} for f in fields},
+                }, config
+            elif kind == "json-or-python":
+                yield from alternatives(node["json_schema"], value, config)
+            elif kind == "lax-or-strict":
+                # Older Pydantic versions express an enum as a conversion
+                # from a scalar. Its underlying str schema is too permissive.
+                strict = node["strict_schema"]
+                if isinstance(strict.get("python_schema", strict).get("cls"), EnumType):
+                    yield node, config
+                elif node.get("strict", config.get("strict")):
+                    yield from alternatives(strict, value, config)
+                else:
+                    yield from alternatives(node["lax_schema"], value, config)
+            elif kind == "nullable" and value is None:
+                yield node, config
+            elif "json_schema_input_schema" in node:
+                yield from alternatives(node["json_schema_input_schema"], value, config)
+            elif "schema" in node and kind != "json":
+                # Models, defaults, nullable fields and validator wrappers.
+                yield from alternatives(node["schema"], value, config)
+            else:
+                yield node, config
+
+        def item_schema(node, index, length):
+            items = node.get("items_schema")
+            if isinstance(items, list):  # Positional or variadic tuple.
+                repeat = node.get("variadic_item_index")
+                if repeat is not None and index >= repeat:
+                    index = max(repeat, index + len(items) - length)
+                return items[index] if index < len(items) else node.get("extras_schema")
+            return items
+
+        def is_required(field):
+            return field.get("required", field["schema"]["type"] != "default")
+
+        def object_fields(node, value, config, *, check, encoded=True):
+            if node["type"] in mapping_types:
+                return [((key,), node.get("values_schema")) for key in value]
+
+            by_alias = config.get("validate_by_alias", True)
+            by_name = config.get("validate_by_name", config.get("populate_by_name", False))
+            fields = []
+            declared = node["fields"]
+            if isinstance(declared, list):  # Dataclass arguments.
+                declared = {f["name"]: f for f in declared}
+            for name, field in declared.items():
+                alias = field.get("validation_alias") if by_alias else None
+                path, _ = lookup(value, alias if alias is not None else name, encoded=encoded)
+                if not path and by_name and alias is not None:
+                    path, _ = lookup(value, name)
+                if path:
+                    fields.append((path, field))
+                elif check and is_required(field):
+                    return None
+
+            extra = node.get("extra_behavior", config.get("extra_fields_behavior"))
+            if extra == "allow" or (check and extra == "forbid"):
+                used = {path[0] for path, _ in fields}
+                if extra == "forbid" and len(used) != len(value):
+                    return None
+                extras = node.get("extras_schema")
+                fields.extend(((key,), extras) for key in value if key not in used)
+            return fields
+
+        def decode(text, nodes):
+            def check(candidate, keys, checks=None):
+                return matches_any(candidate, nodes, keys, checks)
+
+            return cls._repair_json(text, check)
+
+        def matches_any(value, nodes, keys, checks, path=(), encoded=True):
+            # A rejected alternative must not leave required sibling offsets
+            # or string checks behind for the next one.
+            if len(nodes) == 1:
+                node, config = nodes[0]
+                return matches(value, node, config, keys, path, checks, encoded)
+            for node, config in nodes:
+                branch_keys = {}
+                branch_checks = {} if checks is not None else None
+                if matches(value, node, config, branch_keys, path, branch_checks, encoded):
+                    keys.update(branch_keys)
+                    if checks is not None:
+                        checks.update(branch_checks)
+                    return True
+            return False
+
+        def accepts_scalar(value, node, config):
+            # Check built-in constraints only, never a caller's model or field validators.
+            kind = node["type"]
+            if kind in scalar_types:
+                return SchemaValidator(node, config).isinstance_python(value)
+            if kind == "json":
+                if not isinstance(value, str):
+                    return False
                 try:
-                    parsed = json.loads(stripped)
-                    return cls._coerce_fields(parsed)
-                except (json.JSONDecodeError, ValueError):
-                    pass
-                # Common LLM JSON malformations: trailing commas, control chars
-                repaired = cls._repair_json(stripped)
-                if repaired is not None:
-                    return cls._coerce_fields(repaired)
-        return data
+                    parsed = json.loads(value)
+                except (ValueError, RecursionError):
+                    return False
+                return matches(parsed, node.get("schema"), config, {}, encoded=False)
+            return kind == "any" or not isinstance(value, (dict, list))
+
+        def fits_container(value, node, config):
+            kind = node["type"]
+            if not isinstance(value, dict if kind in object_types else list):
+                return False
+            minimum = node.get("min_length") or 0
+            maximum = node.get("max_length")
+            # Limits apply after coercing keys or set items and removing
+            # duplicates. Leave nested values and caller validators alone.
+            if kind in mapping_types:
+                key = node.get("keys_schema")
+                if key and key["type"] in scalar_types:
+                    shape = {**node, "type": "dict", "values_schema": {"type": "any"}}
+                    return SchemaValidator(shape, config).isinstance_python(value)
+                if key and not all(matches(k, key, config, {}) for k in value):
+                    return False
+            if kind in ("set", "frozenset") and (minimum or maximum is not None):
+                items = node.get("items_schema")
+                if items is None or items["type"] in scalar_types:
+                    return SchemaValidator(node, config).isinstance_python(value)
+            return minimum <= len(value) and (maximum is None or len(value) <= maximum)
+
+        def matches(value, node, config, keys, path=(), checks=None, encoded=True):
+            """Check structure and scalar constraints without running caller validators."""
+            if node is None:
+                return True
+            if checks is not None:
+                # A longer quoted token may have swallowed a sibling. Test
+                # that token against the same schema as the shorter one.
+                checks[path] = lambda token: matches(token, node, config, {})
+            options = list(alternatives(node, value, config))
+            if len(options) > 1 and isinstance(value, (dict, list)):
+                return matches_any(value, options, keys, checks, path, encoded)
+            for option, settings in options:
+                kind = option["type"]
+                if kind not in object_types and kind not in array_types:
+                    if accepts_scalar(value, option, settings):
+                        return True
+                    continue
+                if kind in instance_types and option.get("strict", settings.get("strict")):
+                    continue
+                if isinstance(value, str) and encoded:
+                    text = value.strip()
+                    if text.startswith("{" if kind in object_types else "["):
+                        parsed = decode(text, [(option, settings)])
+                        if parsed is not None and matches(parsed, option, settings, {}):
+                            return True
+                    continue
+
+                if not fits_container(value, option, settings):
+                    continue
+                minimum = option.get("min_length") or 0
+                if kind in object_types:
+                    fields = object_fields(option, value, settings, check=True, encoded=encoded)
+                    if fields is None:
+                        continue
+                    # Keep collecting sibling checks even when a caller's
+                    # before-validator still needs to convert an earlier value.
+                    valid = True
+                    for parts, child in fields:
+                        item = value
+                        location = path
+                        for part in parts:
+                            item = alias_container(item, part)
+                            if isinstance(item, list) and part < 0:
+                                part += len(item)
+                            location += (part,)
+                            item = item[part]
+                        if minimum == len(value) or (
+                            child is not None
+                            and child["type"] in (
+                                "model-field", "typed-dict-field", "dataclass-field",
+                            )
+                            and is_required(child)
+                        ):
+                            keys[location] = "required"
+                        elif kind in mapping_types:
+                            keys[location] = "entry"
+                        else:
+                            keys[location] = "optional"
+                        if not matches(item, child, settings, keys, location, checks, encoded):
+                            valid = False
+                            if checks is None:
+                                break
+                    if valid:
+                        return True
+                else:
+                    items = option.get("items_schema")
+                    if isinstance(items, list):
+                        required = sum(item["type"] != "default" for item in items)
+                        if option.get("variadic_item_index") is not None:
+                            required -= 1
+                        elif len(value) > len(items) and "extras_schema" not in option:
+                            continue
+                        minimum = max(minimum, required)
+                        if len(value) < minimum:
+                            continue
+                    if len(value) == minimum:
+                        for i in range(1, minimum):
+                            keys[path + (i,)] = "required"
+                    valid = True
+                    for i, item in enumerate(value):
+                        child = item_schema(option, i, len(value))
+                        if not matches(item, child, settings, keys, path + (i,), checks, encoded):
+                            valid = False
+                            if checks is None:
+                                break
+                    if valid:
+                        return True
+            return False
+
+        def walk_paths(value, paths, prepared=()):
+            # Resolve a parent before any aliases into its children, regardless
+            # of field order. Negative indices can refer to the same list item.
+            grouped = {}
+            for path, nodes in paths.items():
+                key = path[0]
+                if isinstance(value, list) and key < 0:
+                    key += len(value)
+                grouped.setdefault(key, {}).setdefault(path[1:], []).extend(nodes)
+
+            result = value.copy()
+            for key, children in grouped.items():
+                direct = children.pop((), ())
+                item = value[key]
+                if direct and key not in prepared:
+                    item = walk(item, direct)
+                if direct and children:
+                    # A required alias can force a container even if the
+                    # parent also permits text. Optional paths cannot.
+                    children = {
+                        path: nodes for path, nodes in children.items()
+                        if lookup(
+                            item, list(path), encoded=any(is_required(n) for n, _ in nodes),
+                        )[0]
+                    }
+                if children:
+                    container = alias_container(item, next(iter(children))[0])
+                    if isinstance(container, (list, dict)):
+                        nested = walk_paths(container, children)
+                        # An optional alias cannot invalidate a declared field.
+                        if not direct or any(
+                            matches(nested, n, c, {}, encoded=False) for n, c in direct
+                        ):
+                            item = nested
+                result[key] = item
+            return result
+
+        def walk_container(value, options):
+            if isinstance(value, list):
+                return [
+                    walk(item, [(item_schema(n, i, len(value)), c) for n, c in options])
+                    for i, item in enumerate(value)
+                ]
+
+            def collect(row):
+                fields = {}
+                for node, config in options:
+                    for path, child in object_fields(node, row, config, check=False):
+                        fields.setdefault(path, []).append((child, config))
+                return fields
+
+            fields = collect(value)
+            # A typed parent can resolve ambiguous delimiters differently
+            # from a bare dict. Choose aliases using its actual field names.
+            parents = {p[0] for p in fields if len(p) > 1 and (p[0],) in fields}
+            if parents:
+                value = value.copy()
+                for key in parents:
+                    value[key] = walk(value[key], fields[(key,)])
+                fields = collect(value)
+            return walk_paths(value, fields, parents)
+
+        def walk(value, nodes):
+            if not isinstance(value, (str, list, dict)) or any(n is None for n, _ in nodes):
+                return value
+            options = [
+                opt for node, config in nodes for opt in alternatives(node, value, config)
+            ]
+            if any(n["type"] == "any" for n, _ in options):
+                return value
+
+            if isinstance(value, str):
+                text = value.strip()
+                if not text.startswith(("[", "{")):
+                    return value
+                kinds = array_types if text.startswith("[") else object_types
+                if not any(n["type"] in kinds for n, _ in options):
+                    return value
+                for node, config in options:
+                    if node["type"] in scalar_types or node["type"] == "json":
+                        if accepts_scalar(value, node, config):
+                            return value
+                parsed = decode(text, nodes)
+                return walk(parsed, nodes) if parsed is not None else value
+
+            kinds = array_types if isinstance(value, list) else object_types
+            containers = [(n, c) for n, c in options if n["type"] in kinds]
+            if not containers:
+                return value
+            if len(containers) == 1:
+                return walk_container(value, containers)
+
+            # Preserve text across viable alternatives, but don't combine
+            # permissions from branches that disagree on which child is text.
+            viable = [(n, c) for n, c in containers if matches(value, n, c, {})]
+            result = walk_container(value, viable or containers)
+            if len(viable) > 1 and not any(
+                matches(result, n, c, {}, encoded=False) for n, c in viable
+            ):
+                return walk_container(value, viable[:1])
+            return result
+
+        result = walk(data, [(schema.__pydantic_core_schema__, {})])
+        # run_decomposition declares bare component dicts but passes children
+        # directly to DecompositionNode. Only that caller requires a list here.
+        if (schema.__module__, schema.__name__) == ("pact.decomposer", "DecomposeResponse"):
+            from pydantic import TypeAdapter
+
+            from pact.schemas import DecompositionNode
+
+            components = result.get("components") if isinstance(result, dict) else None
+            if isinstance(components, list):
+                children = TypeAdapter(DecompositionNode.model_fields["children"].annotation)
+                for row in components:
+                    if isinstance(row, dict) and "children" in row:
+                        row["children"] = walk(row["children"], [(children.core_schema, {})])
+        return result
 
     @staticmethod
-    def _repair_json(s: str):
-        """Attempt common repairs on malformed JSON from LLMs."""
-        # Remove trailing commas before ] or }
-        fixed = re.sub(r",\s*([}\]])", r"\1", s)
-        # Replace unescaped control characters (tabs, newlines inside strings)
-        # by walking through and escaping bare control chars
+    def _repair_json(s: str, matches):
+        """Parse a container, tolerating trailing commas and mixed delimiters."""
         try:
-            parsed = json.loads(fixed)
-            return parsed
-        except (json.JSONDecodeError, ValueError):
+            return json.loads(s)
+        except RecursionError:
+            return None
+        except ValueError:
             pass
-        # Try replacing single quotes with double quotes (only outer-level)
-        try:
-            parsed = json.loads(fixed.replace("'", '"'))
-            return parsed
-        except (json.JSONDecodeError, ValueError):
-            pass
-        return None
+
+        # In a mixed-quote reply, match each key up to its own colon, even
+        # when the model containing it is nested inside a dictionary.
+        # Raw control characters can separate tokens but cannot occur in JSON strings.
+        double = r'"(?:\\.|[^"\\\x00-\x1f])*"'
+        single = r"'(?:\\.|[^'\\\x00-\x1f])*'"
+        mixed = r"""["'](?:\\.|[^"'\\\x00-\x1f])*["']"""
+        key = re.compile(f"(?:{mixed}|{double}|{single})" + r"(?=\s*:)")
+        whole_key = re.compile(f"(?:{double}|{single})" + r"(?=\s*:)")
+        mismatched = r'''"(?:\\.|[^"\\\x00-\x1f])*?'|'(?:\\.|[^'\\\x00-\x1f])*?"'''
+        punctuation = re.compile(r"""[{}\[\],:'"]""")
+        trailing = re.compile(r",\s*(?=[}\]])")
+
+        def escape(match):
+            # A word-internal apostrophe is literal. In a stringified
+            # child, \' can stand for \" around a key. Keep its escape.
+            if match[0] == r"\'":
+                start, end = match.span()
+                text = match.string
+                if not text.lstrip().startswith(("{", "[")):
+                    return "'"
+                if text[start - 1:start].isalnum() and text[end:end + 1].isalnum():
+                    return "'"
+                return r'\"'
+            return r'\"' if match[0] == '"' else match[0]
+
+        def normalize(quoted):
+            return '"' + re.sub(r'\\.|"', escape, quoted[0][1:-1]) + '"'
+
+        # A provisional parse gives each key its own colon. Keep the
+        # offsets of required fields so a balanced value cannot consume
+        # a sibling key or the next object in a collection.
+        short = re.compile(f"(?:{mixed}|{double}|{single}|{mismatched})" + r"(?=\s*[,}\]])")
+        balanced = re.compile(f"(?:{double}|{single}|{mixed}|{mismatched})" + r"(?=\s*[,}\]])")
+
+        def repair(pattern, literal_keys, positions, select):
+            parts = []
+            json_key = False
+            # An integer is an array index, None means the next object key.
+            stack = []
+            pos = 0
+            while match := punctuation.search(s, pos):
+                start = match.start()
+                parts.append(s[pos:start])
+                pos = match.end()
+                token = match[0]
+                if token in ("'", '"'):
+                    expect_key = bool(stack) and stack[-1] is None
+                    quoted = (key if expect_key else pattern).match(s, start)
+                    if quoted is None:
+                        return None
+                    if expect_key and quoted[0][-1] != token:
+                        whole = whole_key.match(s, start)
+                        if whole and (
+                            literal_keys is None
+                            or (*stack[:-1], json.loads(normalize(whole))) in literal_keys
+                        ):
+                            quoted = whole
+                    elif not expect_key and select is not None:
+                        quoted = select(quoted, tuple(stack), json_key)
+                    token = normalize(quoted)
+                    if expect_key:
+                        json_key = quoted[0][0] == quoted[0][-1] == '"'
+                        stack[-1] = json.loads(token)
+                        if positions is not None:
+                            positions.append((tuple(stack), start))
+                    pos = quoted.end()
+                elif token in "{[":
+                    stack.append(None if token == "{" else 0)
+                elif token in "}]":
+                    if not stack:
+                        return None
+                    stack.pop()
+                elif token == ",":
+                    if trailing.match(s, start):
+                        continue
+                    if stack and isinstance(stack[-1], int):
+                        stack[-1] += 1
+                        if positions is not None:
+                            positions.append((tuple(stack), start))
+                    elif stack:
+                        stack[-1] = None
+                parts.append(token)
+            parts.append(s[pos:])
+            return json.loads("".join(parts))
+
+        def candidate(pattern, literal_keys, positions=None, select=None):
+            try:
+                return repair(pattern, literal_keys, positions, select)
+            except (ValueError, RecursionError):
+                return None
+
+        def choose(literal_keys):
+            positions = []
+            fields = {}
+            checks = {}
+            split = candidate(short, literal_keys, positions)
+            complete = split is not None and matches(split, fields, checks)
+            # Offsets arrive in source order. Look for siblings at the same
+            # depth, excluding quoted punctuation inside nested containers.
+            counts = Counter(path for path, _ in positions)
+            boundaries = {}
+            for path, offset in positions:
+                unique = counts[path] == 1
+                if not unique or path in fields:
+                    boundaries.setdefault(len(path), []).append((offset, unique, fields.get(path)))
+
+            def select(quoted, path, json_key):
+                shorter = short.match(s, quoted.start())
+                if shorter.end() >= quoted.end():
+                    return quoted
+                offsets = boundaries.get(len(path), ())
+                left = bisect_left(offsets, (quoted.start(),))
+                right = bisect_left(offsets, (quoted.end(),))
+                crossed = offsets[left:right]
+                # Protect literals from apparent duplicate keys. For a
+                # repeated entry, only the type check below can justify
+                # splitting it and keeping the last value.
+                if any(not unique for _, unique, _ in crossed):
+                    if not complete or (fields.get(path) != "entry" and counts[path] == 1):
+                        return quoted
+                elif any(role == "required" for _, _, role in crossed):
+                    return shorter
+                elif crossed:
+                    # Keep a complete JSON key/value pair intact. A broken
+                    # delimiter can otherwise join two separate entries.
+                    if fields.get(path) == "entry" and not (json_key and quoted[0][0] == '"'):
+                        return shorter
+                    if fields.get(path) == "required" and quoted[0][0] == "'":
+                        return shorter
+                check = checks.get(path)
+                if check and not check(json.loads(normalize(quoted))):
+                    if complete or check(json.loads(normalize(shorter))):
+                        return shorter
+                return quoted
+
+            result = candidate(balanced, literal_keys, select=select)
+            if result is not None and matches(result, {}):
+                return result, True
+            if complete and len(counts) == len(positions):
+                return split, True
+            return result, False
+
+        # Try trailing commas alone first. Keep literal mapping keys and
+        # aliases, but don't let a trailing comma mask joined model keys.
+        keys = {}
+        if trailing.search(s):
+            fixed = re.sub(f"({double})|{trailing.pattern}", r"\1", s)
+            try:
+                parsed = json.loads(fixed)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                if not re.search(r"'\s*:", s):
+                    return parsed
+                matches(parsed, keys)
+                positions = []
+                result = candidate(balanced, keys, positions)
+                recognized = {}
+                if result is None or not matches(result, recognized):
+                    return parsed
+                counts = Counter(path for path, _ in positions)
+                for path, start in positions:
+                    quoted = key.match(s, start)
+                    if quoted and quoted[0][0] != quoted[0][-1]:
+                        if counts[path] > 1 or path not in recognized:
+                            return parsed
+                return result
+
+        result, valid = choose(keys)
+        if valid:
+            return result
+
+        # A mapping key or alias may itself contain a colon. Use a parse
+        # with whole keys only to identify the paths accepted by the schema.
+        whole = candidate(balanced, None)
+        if whole is not None:
+            matches(whole, keys)
+            if keys:
+                alternate, valid = choose(keys)
+                if valid:
+                    return alternate
+        return result
 
     async def _call_llm(
         self,
@@ -555,7 +1126,7 @@ class AnthropicBackend:
                 )
             missed_tool_call = False
 
-            raw_input = self._coerce_fields(raw_input)
+            raw_input = self._coerce_fields(raw_input, schema)
 
             try:
                 parsed = schema.model_validate(raw_input)
