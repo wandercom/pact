@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import fcntl
+import io
+import json
 import os
 import re
+import sys
+import tokenize
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -12,8 +16,10 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ValidationError
 
+from pact.certification import verify_certification
 from pact.production_static import run_static_checks
 from pact.project import ProjectManager
+from pact.schemas import CertificationArtifact
 from pact.schemas_production import (
     ArchitectureLaws,
     ControlMatrix,
@@ -138,7 +144,110 @@ def _latest_review_report(project: ProjectManager) -> list[str]:
     return [str(candidates[-1])] if candidates else []
 
 
-def _derived_evidence(project: ProjectManager, root: Path, report: ProductionValidationReport) -> dict[str, list[str]]:
+def _decode_test_code(raw: bytes, language: str) -> str:
+    encoding = "utf-8"
+    # ProjectManager also uses .py for JavaScript and Rust. Unknown project
+    # languages can still produce Python tests via the default test author.
+    if language not in ("javascript", "typescript", "rust"):
+        # detect_encoding expects UTF-8 lines even when a comment beside the
+        # encoding cookie uses the declared codec. Only repair the preview.
+        with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8", errors="replace") as header:
+            encoding, _ = tokenize.detect_encoding(lambda: header.readline().encode("utf-8"))
+    try:
+        return raw.decode(encoding)
+    except UnicodeDecodeError:
+        if language in ("", "python") or encoding != "utf-8":
+            raise
+        # Pact saves generated tests with Path.write_text's default encoding.
+        with io.TextIOWrapper(
+            io.BytesIO(raw), encoding=io.text_encoding(None), newline="",
+        ) as source:
+            return source.read()
+
+
+def _component_evidence(
+    project: ProjectManager, source: str, component_id: str, language: str,
+) -> Path | None:
+    if source == "contracts":
+        path = project.audit_root / "contracts" / component_id / "interface.json"
+    elif source == "contract_tests":
+        path = project.test_code_path(component_id)
+    else:
+        path = project.goodhart_test_code_path(component_id)
+
+    try:
+        if not path.resolve().is_relative_to(project.audit_root) or not path.is_file():
+            return None
+        if source == "contracts":
+            contract = project.load_contract(component_id)
+            if contract is None or contract.component_id != component_id:
+                return None
+        else:
+            raw = path.read_bytes()
+            try:
+                code = _decode_test_code(raw, language)
+            except (LookupError, SyntaxError, UnicodeError):
+                # Adoption can set only the suite language. Trust that hint
+                # only when the suite still describes this file.
+                suite = (
+                    project.load_test_suite(component_id)
+                    if source == "contract_tests"
+                    else project.load_goodhart_suite(component_id)
+                )
+                if suite is None or suite.component_id != component_id:
+                    return None
+                suite_language = suite.test_language.strip().lower()
+                if suite_language == language:
+                    return None
+                code = _decode_test_code(raw, suite_language)
+                if code != suite.generated_code:
+                    return None
+            # ECMAScript treats U+FEFF as whitespace even after a newline.
+            if re.search(r"[^\s\ufeff]", code) is None:
+                return None
+    except (LookupError, OSError, RuntimeError, SyntaxError, ValueError):
+        return None
+    return path
+
+
+def _certification_evidence(project: ProjectManager) -> tuple[list[str], str]:
+    # ProjectManager.certification_dir creates the directory, even on reads.
+    path = project.audit_root / "certification" / "certification.json"
+    try:
+        if not path.resolve().is_relative_to(project.audit_root) or not path.is_file():
+            return [], ""
+        # Match the encoding used by ProjectManager.save_certification and load_certification.
+        cert = CertificationArtifact.model_validate_json(path.read_text())
+        valid, _ = verify_certification(cert)
+    except (OSError, RuntimeError, ValueError):
+        return [], "Invalid or unreadable certification.json."
+    if not valid:
+        reason = "Self-hash mismatch." if cert.self_hash else "No self_hash present."
+        return [], f"Certification verification failed. {reason}"
+    if cert.verdict != "pass":
+        return [], f"Certification verdict is '{cert.verdict}', expected 'pass'."
+    return [str(path)], ""
+
+
+def _component_label(component_id: str) -> str:
+    # The CLI prints findings directly in both text and JSON modes.
+    label = repr(component_id)
+    encoding = getattr(sys.stdout, "encoding", None)
+    if isinstance(encoding, str):
+        try:
+            label.encode(encoding)
+        except (LookupError, UnicodeEncodeError):
+            return ascii(component_id)
+    return label
+
+
+def _derived_evidence(
+    project: ProjectManager,
+    root: Path,
+    report: ProductionValidationReport,
+) -> tuple[dict[str, list[str]], dict[str, str]]:
+    # Collect each source once, but report its failures only to gates requesting it.
+    errors: dict[str, str] = {}
     evidence: dict[str, list[str]] = {
         "project_config": [str(project.config_path)] if project.config_path.exists() else [],
         "constrain_bundle": [],
@@ -148,9 +257,7 @@ def _derived_evidence(project: ProjectManager, root: Path, report: ProductionVal
         "analysis": [str(project.analysis_path)] if project.analysis_path.is_file() else [],
         "checklist": [str(project.checklist_path)] if project.checklist_path.is_file() else [],
         "review": _latest_review_report(project),
-        "certification": [str(project.audit_root / "certification" / "certification.json")]
-        if (project.audit_root / "certification" / "certification.json").exists()
-        else [],
+        "certification": [],
         "stub_scan": [],
         "static_checks": [],
     }
@@ -164,18 +271,35 @@ def _derived_evidence(project: ProjectManager, root: Path, report: ProductionVal
     if all(path.exists() for path in constrain_files):
         evidence["constrain_bundle"] = [str(path) for path in constrain_files]
 
-    tree = project.load_tree()
+    evidence["certification"], errors["certification"] = _certification_evidence(project)
+    component_sources = ("contracts", "contract_tests", "goodhart_tests")
+    try:
+        tree = project.load_tree()
+    except (OSError, RuntimeError, ValueError):
+        tree = None
+        for source in component_sources:
+            errors[source] = f"Cannot verify '{source}' without a readable decomposition tree."
     if tree:
-        for component_id in tree.nodes:
-            contract = project.audit_root / "contracts" / component_id / "interface.json"
-            if contract.exists():
-                evidence["contracts"].append(str(contract))
-            test = project.test_code_path(component_id)
-            if test.exists():
-                evidence["contract_tests"].append(str(test))
-            goodhart = project.goodhart_test_code_path(component_id)
-            if goodhart.exists():
-                evidence["goodhart_tests"].append(str(goodhart))
+        language = project.language
+        test_language = language.strip().lower() if isinstance(language, str) else "python"
+        # Contract validation uses the index keys, while certification uses the node IDs.
+        node_ids = (node.component_id for node in tree.nodes.values())
+        component_ids = dict.fromkeys([*tree.nodes, *node_ids])
+        for source in component_sources:
+            missing = []
+            paths = []
+            for component_id in component_ids:
+                path = _component_evidence(project, source, component_id, test_language)
+                if path is None:
+                    missing.append(_component_label(component_id))
+                else:
+                    paths.append(str(path))
+            if missing:
+                errors[source] = (
+                    f"Missing or invalid '{source}' evidence for components {', '.join(missing)}."
+                )
+            else:
+                evidence[source] = paths
 
     src_dir = project.project_dir / "src"
     if src_dir.exists():
@@ -202,7 +326,7 @@ def _derived_evidence(project: ProjectManager, root: Path, report: ProductionVal
             )
     else:
         evidence["static_checks"] = [check.check_id for check in static_checks]
-    return evidence
+    return evidence, errors
 
 
 def _validate_status(
@@ -216,6 +340,7 @@ def _validate_status(
     justification: str,
     review_ref: str,
     derived_source: str = "",
+    derived_error: str = "",
 ) -> None:
     if evidence_kind == "derived":
         if status == "not_applicable":
@@ -239,7 +364,7 @@ def _validate_status(
             _add_finding(
                 report,
                 "error",
-                f"Derived evidence source '{derived_source}' produced no evidence.",
+                derived_error or f"Derived evidence source '{derived_source}' produced no evidence.",
                 artifact_id=artifact_id,
                 item_id=item_id,
             )
@@ -299,7 +424,12 @@ def _validate_status(
             )
 
 
-def _validate_gate(report: ProductionValidationReport, gate: ProductionGate, na_register: NaRegister) -> None:
+def _validate_gate(
+    report: ProductionValidationReport,
+    gate: ProductionGate,
+    na_register: NaRegister,
+    derived_errors: dict[str, str],
+) -> None:
     na_ids = {item.item_id for item in na_register.items}
     for item in gate.items:
         _validate_status(
@@ -312,6 +442,7 @@ def _validate_gate(report: ProductionValidationReport, gate: ProductionGate, na_
             justification=item.justification,
             review_ref=item.review_ref,
             derived_source=item.evidence_source,
+            derived_error=derived_errors.get(item.evidence_source, ""),
         )
         if item.status == "not_applicable" and item.id not in na_ids:
             _add_finding(
@@ -377,7 +508,11 @@ def _validate_assertion_like_items(
         )
 
 
-def _validate_parsed_artifacts(report: ProductionValidationReport, parsed: dict[str, BaseModel]) -> None:
+def _validate_parsed_artifacts(
+    report: ProductionValidationReport,
+    parsed: dict[str, BaseModel],
+    derived_errors: dict[str, str],
+) -> None:
     na_register = parsed.get("na_register")
     na_ids = {item.item_id for item in na_register.items} if isinstance(na_register, NaRegister) else set()
 
@@ -491,7 +626,7 @@ def _validate_parsed_artifacts(report: ProductionValidationReport, parsed: dict[
         na_register = parsed["na_register"]
         assert isinstance(gate, ProductionGate)
         assert isinstance(na_register, NaRegister)
-        _validate_gate(report, gate, na_register)
+        _validate_gate(report, gate, na_register, derived_errors)
 
 
 def validate_production_pack(project_dir: str | Path) -> ProductionValidationReport:
@@ -506,7 +641,7 @@ def validate_production_pack(project_dir: str | Path) -> ProductionValidationRep
             for message in unsafe:
                 _add_finding(report, "error", message, artifact_id="manifest")
             return report
-        report.derived_evidence = _derived_evidence(project, root, report)
+        report.derived_evidence, derived_errors = _derived_evidence(project, root, report)
     except (OSError, RuntimeError, ValueError, yaml.YAMLError) as exc:
         _add_finding(report, "error", str(exc), artifact_id="manifest")
         return report
@@ -628,7 +763,7 @@ def validate_production_pack(project_dir: str | Path) -> ProductionValidationRep
         except (ArtifactReadError, ValidationError, yaml.YAMLError, RecursionError) as exc:
             _add_finding(report, "error", f"Invalid {artifact_id}: {exc}", artifact_id=artifact_id)
 
-    _validate_parsed_artifacts(report, parsed)
+    _validate_parsed_artifacts(report, parsed, derived_errors)
     report.passed = report.error_count == 0
     return report
 
@@ -663,7 +798,8 @@ def _write_production_report(report: ProductionValidationReport, project: Projec
     except (OSError, RuntimeError, ValueError, yaml.YAMLError):
         path = _report_path(project.project_dir, fallback)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(report.model_dump_json(indent=2))
+    # JSON escapes keep the report readable by both UTF-8 and locale-default readers.
+    path.write_text(json.dumps(report.model_dump(mode="json"), indent=2), encoding="utf-8")
     return path
 
 
