@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import yaml
 
@@ -152,6 +154,229 @@ def _operations(spec: dict[str, Any]) -> list[dict[str, Any]]:
     return operations
 
 
+def _schema_children(node: dict[str, Any], *, include_defs: bool = False) -> Iterator[Any]:
+    """Yield schema positions, with None for malformed branches. Never descend into literals."""
+    for key, value in node.items():
+        if key in {"allOf", "anyOf", "oneOf", "prefixItems"}:
+            if not isinstance(value, list) or not value:
+                yield None
+            else:
+                yield from value
+        elif key in {"properties", "patternProperties", "dependentSchemas", "dependencies"}:
+            if not isinstance(value, dict):
+                yield None
+                continue
+            for child in value.values():
+                if key == "dependencies" and isinstance(child, list):
+                    if not all(isinstance(name, str) for name in child):
+                        yield None
+                    continue
+                yield child
+        elif key in {
+            "items", "not", "if", "then", "else", "contains", "propertyNames",
+            "additionalItems", "additionalProperties", "unevaluatedItems",
+            "unevaluatedProperties", "contentSchema",
+        }:
+            if key in {"additionalItems", "additionalProperties"} and isinstance(value, bool):
+                continue
+            yield value
+        elif include_defs and key in {"$defs", "definitions"} and isinstance(value, dict):
+            yield from value.values()
+
+
+def _document_schemas(spec: dict[str, Any]) -> Iterator[Any]:
+    """Find schema roots for document anchors, excluding examples and extensions."""
+    components = spec.get("components")
+    pending: list[Any] = [spec]
+    seen: set[int] = set()
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, (dict, list)) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, list):
+            pending.extend(node)
+            continue
+        for key, value in node.items():
+            if key in {"example", "examples"} or str(key).startswith("x-"):
+                continue
+            if node is components and key == "schemas" and isinstance(value, dict):
+                yield from value.values()
+            elif key in {"schema", "itemSchema"}:
+                yield value
+            elif isinstance(value, dict) and (
+                node is components or key in {
+                    "headers", "content", "encoding", "webhooks", "callbacks",
+                    "additionalOperations",
+                }
+            ):
+                # Map entries can be named "example" or "schema" without being keywords.
+                pending.extend(value.values())
+            else:
+                pending.append(value)
+
+
+def _schema_anchors(root: dict[str, Any], cache: dict[int, dict[str, Any]]) -> dict[str, Any]:
+    """Index one resource without applying unused definitions or entering nested resources."""
+    if id(root) in cache:
+        return cache[id(root)]
+    pending = [root] if "$id" in root else list(_document_schemas(root))
+    seen: set[int] = set()
+    anchors: dict[str, Any] = {}
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict) or id(node) in seen:
+            continue
+        if node is not root and "$id" in node:
+            continue
+        seen.add(id(node))
+        for key in ("$anchor", "$dynamicAnchor"):
+            name = node.get(key)
+            if isinstance(name, str):
+                # A duplicate name in the same resource is ambiguous.
+                anchors[name] = node if name not in anchors else None
+        pending.extend(_schema_children(node, include_defs=True))
+    cache[id(root)] = anchors
+    return anchors
+
+
+def _local_ref(
+    root: dict[str, Any], ref: object, *, anchors: dict[int, dict[str, Any]] | None = None,
+    dynamic_scope: tuple[dict[str, Any], ...] = (),
+) -> tuple[Any, dict[str, Any]]:
+    """Return the target and its fragment base without loading another document."""
+    if not isinstance(ref, str) or not ref.startswith("#"):
+        return None, root
+    if re.search(r"%(?![0-9a-fA-F]{2})", ref):
+        return None, root
+    node: Any = root
+    try:
+        pointer = unquote(ref[1:], errors="strict")
+        if anchors is not None and re.fullmatch(r"[A-Za-z_][A-Za-z0-9._-]*", pointer):
+            target = _schema_anchors(root, anchors).get(pointer)
+            # Only a matching local dynamic anchor can be rebound by an outer resource.
+            if target is not None and target.get("$dynamicAnchor") == pointer:
+                for resource in dynamic_scope:
+                    outer = _schema_anchors(resource, anchors).get(pointer)
+                    if outer is not None and outer.get("$dynamicAnchor") == pointer:
+                        return outer, resource
+            return target, root
+        if not pointer.startswith("/") or re.search(r"~(?![01])", pointer):
+            return None, root
+        for part in pointer[1:].split("/"):
+            key = part.replace("~1", "/").replace("~0", "~")
+            if isinstance(node, dict) and key in node:
+                node = node[key]
+            elif isinstance(node, list) and re.fullmatch(r"0|[1-9][0-9]*", key):
+                node = node[int(key)]
+            elif isinstance(node, dict) and re.match(r"-?[0-9]", key):
+                # Compare numeric YAML keys as text so 429 and 429.0 stay distinct.
+                node = next(
+                    (v for k, v in node.items() if type(k) in (int, float) and str(k) == key),
+                    None,
+                )
+            else:
+                return None, root
+            # A pointer can enter a resource below its $id, e.g. directly into $defs.
+            if anchors is not None and isinstance(node, dict) and isinstance(node.get("$id"), str):
+                root = node
+    except (IndexError, ValueError):
+        return None, root
+    return node, root
+
+
+def _valid_schema_refs(spec: dict[str, Any], schema: Any, active: set[int]) -> bool:
+    """Follow applied schemas and their refs, ignoring literals and unused definitions."""
+    version = spec.get("openapi")
+    json_schema = isinstance(version, str) and version.startswith(("3.1.", "3.2."))
+    ref_keys = ("$ref", "$dynamicRef") if json_schema else ("$ref",)
+    anchors: dict[int, dict[str, Any]] | None = {} if json_schema else None
+    scope: tuple[dict[str, Any], ...] = ()
+    pending = [(schema, spec, scope, False)]
+    checked: set[tuple[int, ...]] = set()
+    while pending:
+        node, root, scope, leaving = pending.pop()
+        identity = id(node)
+        if leaving:
+            active.remove(identity)
+            continue
+        if json_schema and isinstance(node, bool):
+            continue
+        if not isinstance(node, dict) or identity in active:
+            return False
+        if json_schema and "$id" in node:
+            if not isinstance(node["$id"], str):
+                return False
+            root = node
+        if not scope or scope[-1] is not root:
+            scope = (*scope, root)
+        # A shared schema can resolve a dynamic anchor differently on another path.
+        context = (identity, *map(id, scope))
+        if context in checked:
+            continue
+        checked.add(context)
+        # Only a return to the current path is a cycle. Siblings may share a target.
+        active.add(identity)
+        pending.append((node, root, scope, True))
+        for key in ref_keys:
+            if key not in node:
+                continue
+            ref = node[key]
+            if root is not spec and ref in ("", "#"):
+                # An empty reference or fragment selects the identified schema resource.
+                target, base = root, root
+            else:
+                target, base = _local_ref(
+                    root, ref, anchors=anchors, dynamic_scope=scope if key == "$dynamicRef" else (),
+                )
+            pending.append((target, base, scope, False))
+        # In 3.0 this is a Reference Object, whose siblings are ignored.
+        if "$ref" in node and isinstance(version, str) and version.startswith("3.0."):
+            continue
+        pending.extend((child, root, scope, False) for child in _schema_children(node))
+    return True
+
+
+def _has_retry_after(spec: dict[str, Any], response: Any) -> bool:
+    active: set[int] = set()
+
+    def resolve(value: Any, seen: set[int]) -> dict[str, Any] | None:
+        while isinstance(value, dict) and id(value) not in seen:
+            seen.add(id(value))
+            if "$ref" not in value:
+                return value
+            value, _ = _local_ref(spec, value["$ref"])
+        return None
+
+    response = resolve(response, active)
+    headers = response.get("headers") if response is not None else None
+    if not isinstance(headers, dict) or id(headers) in active:
+        return False
+    active.add(id(headers))
+    header = resolve(headers.get("Retry-After"), active)
+    if header is None:
+        return False
+    if "schema" in header and not _valid_schema_refs(spec, header["schema"], active):
+        return False
+    content = header.get("content", {})
+    if not isinstance(content, dict) or id(content) in active:
+        return False
+    active.add(id(content))
+    version = spec.get("openapi")
+    media_refs = isinstance(version, str) and version.startswith("3.2.")
+    schema_keys = ("schema", "itemSchema") if media_refs else ("schema",)
+    for item in content.values():
+        branch = active.copy()
+        if media_refs:
+            item = resolve(item, branch)
+        if not isinstance(item, dict):
+            return False
+        for key in schema_keys:
+            if key in item and not _valid_schema_refs(spec, item[key], branch):
+                return False
+    return True
+
+
 def _openapi_results(root: Path) -> list[StaticCheckResult]:
     files = _find_named_files(root, _OPENAPI_NAMES)
     if not files:
@@ -233,15 +458,18 @@ def _openapi_results(root: Path) -> list[StaticCheckResult]:
             if not isinstance(responses, dict):
                 missing_errors += 1
                 continue
-            status_codes = {str(code) for code in responses}
-            if not any(code.startswith(("4", "5")) or code == "default" for code in status_codes):
-                missing_errors += 1
-            if "429" in status_codes:
+            has_error_response = False
+            for code, response in responses.items():
+                status = str(code)
+                if status.startswith(("4", "5")) or status == "default":
+                    has_error_response = True
+                if status != "429":
+                    continue
                 has_429 = True
-                response = responses["429"]
-                headers = response.get("headers", {}) if isinstance(response, dict) else {}
-                if not isinstance(headers, dict) or "Retry-After" not in headers:
+                if not _has_retry_after(spec, response):
                     missing_retry_after = True
+            if not has_error_response:
+                missing_errors += 1
         if missing_errors:
             results.append(
                 StaticCheckResult(
