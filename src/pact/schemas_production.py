@@ -94,69 +94,150 @@ class ArchitectureLaws(BaseModel):
 
 # Allow affixes on quoted literals. An apostrophe within a word can start a
 # compact literal (E'a>'), but a contraction must not absorb later comparisons.
-_QUOTED_OPERAND_RE = re.compile(
-    r"""
+_QUOTED_OPERAND = r"""
     (?<!\\)
     (?:
         "(?:[^"\\]|\\.|"")*"
       | (?:(?<!\w)|(?='[^'\s]*')) '(?:[^'\\]|\\.|'')*'
+      %s
       | `(?:[^`\\]|\\.)*`
       | “[^“”]*” | ‘[^‘’]*’ | «[^«»]*»
     )
-    # A quote inside <'owner or team'> must not end the surrounding string.
-    (?! (?<=<['"`]) \S [^<>'"`]* ['"`]> )
-    """,
-    re.VERBOSE,
-)
+    # A quote inside <'owner or team'> or <'owner's email'> must not end the
+    # surrounding string. Punctuation after a quoted sign ('<', '>') does.
+    (?!
+        (?<=<['"`])
+        (?! [)\]}] | [,;/|] (?:[\s'"`]|$) | [.:!?] (?:\s|$) )
+        \S (?:[^<>'"`]|(?<=\w)'(?=[\w\s]))* ['"`]>
+    )
+"""
+_QUOTED_OPERAND_RE = re.compile(_QUOTED_OPERAND % "", re.VERBOSE)
+# A literal with a prefix and spaces (E'a b>') looks like prose between two
+# apostrophes, so it is only read when the text is unfinished without it:
+# around a sign that is no operator, or as the operand just before one.
+_SPACED_LITERAL = r"""
+      | ' (?=[^'<>]*[<>]) %(body)s ' (?!\w)
+      | ' %(body)s ' (?=\s+[<>]=?\s)
+""" % {"body": r"(?:[^'\\\s]|\\.|''|\s(?![<>]=?\s))*"}
+_SPACED_LITERAL_RE = re.compile(_QUOTED_OPERAND % _SPACED_LITERAL, re.VERBOSE)
+_COMPACT_LITERAL_RE = re.compile(r"'[^'\s]*'")
+_WORD_RE = re.compile(r"\w")
+# In a<b and a>=b a value is attached to the sign, unlike the ends of <owner>.
+_ATTACHED_RE = re.compile(r">=?\w")
 # A complete group can end an operand even without a word inside (COUNT(*),
 # queue.size(), rows[*]). Leave any angle signs visible for independent checks.
 _GROUPED_OPERAND_RE = re.compile(r"\([^()<>]*\)|\[[^\[\]<>]*\]|\{[^{}<>]*\}")
-# Require a value on both sides, allowing prefixes and suffixes ($.limit, 95%).
+# Require a value on both sides, allowing prefixes and suffixes ($.limit, 95%)
+# in any order around parentheses, as in -(max(0, lag)) and (max(0, lag))%.
 # Leave the right operand available for chained comparisons such as x < y > z.
 _COMPARISON_RE = re.compile(
-    r"(?:\d\.|∞|\w[^\w\s<>()\[.,;:!?]*)(?:\s*\))*"
+    r"(?:\d\.|∞|\w)(?:\s*\)|[^\w\s<>()\[.,;:!?])*"
     r"\s+([<>])=?\s+"
-    r"(?=(?:\(\s*)*[^\w\s<>()\].,;:!?]*(?:\w|∞|\.\w))"
+    r"(?=(?:\(\s*|[^\w\s<>()\].,;:!?])*(?:\w|∞|\.\w))"
 )
-
-
-def _comparison_signs(value: str) -> set[int]:
-    """Locate operators without borrowing an operand from another line."""
-    signs: set[int] = set()
-    offset = 0
-    for line in value.splitlines(keepends=True):
-        signs.update(offset + match.start(1) for match in _COMPARISON_RE.finditer(line))
-        offset += len(line)
-    return signs
+_OPERATOR, _QUOTED, _SPACED = "operator", "quoted", "spaced"
 
 
 def _check_angle_pairs(value: str, *, comparisons: bool) -> None:
     if "<" not in value or ">" not in value:
         return
 
-    if comparisons:
-        value = "".join(
-            _GROUPED_OPERAND_RE.sub("operand", _QUOTED_OPERAND_RE.sub(_quoted_operand, line))
-            for line in value.splitlines(keepends=True)
-        )
-    signs = _comparison_signs(value) if comparisons else set()
+    if not comparisons:
+        _pair_angles(value, {}, value)
+        return
+    try:
+        _loose_angles(value, _QUOTED_OPERAND_RE)
+    except ValueError:
+        _loose_angles(value, _SPACED_LITERAL_RE)
+
+
+def _loose_angles(value: str, quoted: re.Pattern[str]) -> str:
+    """Return the unpaired signs that are not operators, or raise for a prompt."""
+    if "<" not in value and ">" not in value:
+        return ""
+
+    # Masks keep every length, so a sign keeps its place across all lines.
+    roles: dict[int, str] = {}
+    kept: dict[int, str] = {}
+    lines: list[str] = []
+    offset = 0
+    for line in value.splitlines(keepends=True):
+        line = quoted.sub(lambda match: _mask_quoted(match, quoted, roles, kept, offset), line)
+        line = _GROUPED_OPERAND_RE.sub(lambda match: "x" * len(match[0]), line)
+        # Locate operators without borrowing an operand from another line.
+        roles.update((offset + match.start(1), _OPERATOR) for match in _COMPARISON_RE.finditer(line))
+        lines.append(line)
+        offset += len(line)
+    chars = list("".join(lines)) if kept else lines
+    for index, sign in kept.items():
+        chars[index] = sign
+    return _pair_angles("".join(chars), roles, value)
+
+
+def _mask_quoted(
+    match: re.Match[str], quoted: re.Pattern[str], roles: dict[int, str], kept: dict[int, str], offset: int
+) -> str:
+    # Check prompts inside quotes without pairing literal brackets with outside signs.
+    text = match[0]
+    loose = _loose_angles(text[1:-1].replace("\\" + text[0], text[0]), quoted)
+    line, start, end = match.string, match.start(), match.end()
+    prefixed = _WORD_RE.match(line[start - 1 : start])
+    if text[0] in "'‘" and (prefixed or _WORD_RE.match(text[-2]) or _WORD_RE.match(line[end : end + 1])):
+        # An apostrophe beside a word may be a possessive or a contraction, so
+        # '<owner's email>' ends at the first one: keep its sign in view.
+        spaced = prefixed and text[0] == "'" and not _COMPACT_LITERAL_RE.match(line, start)
+        for index, sign in enumerate(loose, offset + start + 1):
+            kept[index] = sign
+            roles[index] = _SPACED if spaced else _QUOTED
+    return "x" * len(text)
+
+
+def _pair_angles(text: str, roles: dict[int, str], value: str) -> str:
     # Check each pair independently, including prompts around comparisons.
+    message = "Text contains an angle-bracketed placeholder."
+    kept = (_QUOTED, _SPACED)
     openings: list[int] = []
-    for index, char in enumerate(value):
+    loose: list[int] = []
+    bare = 0
+    for index, char in enumerate(text):
         if char == "<":
             openings.append(index)
-        elif char == ">" and openings:
+            bare += index not in roles
+        if char != ">":
+            continue
+        role = roles.get(index)
+        opener = roles.get(openings[-1]) if openings else _OPERATOR
+        if role in kept:
+            # A sign kept from a quoted operand closes nothing, but it still
+            # ends a bracket (<owner's>'), and a spaced literal needs an operator.
+            attached = openings and _WORD_RE.match(value[openings[-1] - 1 : openings[-1]])
+            if opener is None and (role == _SPACED or not attached):
+                raise ValueError(message)
+            if opener in kept and _SPACED in (opener, role):
+                raise ValueError(message)
+            if not openings:
+                loose.append(index)
+            continue
+        shaft = index
+        while value[shaft - 1 : shaft] in ("-", "="):
+            shaft -= 1
+        if role is None and not bare and shaft < index and not _WORD_RE.match(value[shaft - 1 : shaft]):
+            # An arrow after a comparison (x < 5 -> retry) closes no bracket.
+            continue
+        while opener in kept:
+            # '<owner's email>': the sign kept from '<owner' meets a bare one.
+            if role is None and (opener == _SPACED or not _ATTACHED_RE.match(value, index)):
+                raise ValueError(message)
+            openings.pop()
+            opener = roles.get(openings[-1]) if openings else _OPERATOR
+        if openings:
             start = openings.pop()
-            if index > start + 1 and (start not in signs or index not in signs):
-                raise ValueError("Text contains an angle-bracketed placeholder.")
-
-
-def _quoted_operand(match: re.Match[str]) -> str:
-    # Check prompts inside quotes without pairing literal brackets with outside signs.
-    quote = match[0][0]
-    inner = match[0][1:-1].replace("\\" + quote, quote)
-    _check_angle_pairs(inner, comparisons=True)
-    return "operand"
+            bare -= opener is None
+            if index > start + 1 and None in (role, opener):
+                raise ValueError(message)
+        elif role is None:
+            loose.append(index)
+    return "".join(text[index] for index in loose + openings if roles.get(index) != _OPERATOR)
 
 
 def _validate_gate_text(value: str, info: ValidationInfo) -> str:
