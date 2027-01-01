@@ -6,6 +6,7 @@ No LLM calls required.
 
 from __future__ import annotations
 
+from decimal import Decimal
 
 from pact.schemas import (
     ComponentContract,
@@ -38,18 +39,119 @@ def _next_id(counter: list[int]) -> str:
     return f"F{counter[0]:03d}"
 
 
+def _check_artifact_consistency(
+    node_id: str,
+    contract: ComponentContract | None,
+    suite: ContractTestSuite | None,
+    counter: list[int],
+) -> list[AnalysisFinding]:
+    """Check each declaration against the plan, even if the other file is missing."""
+    findings: list[AnalysisFinding] = []
+
+    def check_id(path: str, actual: str) -> None:
+        if actual != node_id:
+            findings.append(AnalysisFinding(
+                id=_next_id(counter),
+                severity=FindingSeverity.error,
+                category=FindingCategory.consistency,
+                component_id=node_id,
+                description=f"{path} component_id mismatch (expected {node_id!r}, actual {actual!r})",
+                suggestion="Check the component ID and the artifact's directory",
+                artifacts=[path],
+            ))
+
+    contract_path = f"contracts/{node_id}/interface.json"
+    suite_path = f"tests/{node_id}/contract_test_suite.json"
+    if contract is None or suite is None:
+        if contract is not None:
+            check_id(contract_path, contract.component_id)
+        if suite is not None:
+            check_id(suite_path, suite.component_id)
+        return findings
+
+    def read_pair() -> tuple[tuple[str, str], int, int]:
+        owners = contract.component_id, suite.component_id
+        return owners, contract.version, suite.contract_version
+
+    # An ID can change away and back between reads in the same order.
+    # Confirm a complete reading in both directions, with one bounded retry.
+    ids, expected_version, actual_version = read_pair()
+    correction = None
+    for attempt in range(2):
+        repeated = read_pair()
+        actual, expected = suite.contract_version, contract.version
+        suite_id, contract_id = suite.component_id, contract.component_id
+        reverse = (contract_id, suite_id), expected, actual
+        if repeated == reverse == (ids, expected_version, actual_version):
+            break
+
+        latest = read_pair()
+        confirmed = repeated == reverse == latest
+        if confirmed and latest == correction:
+            break
+        # A contract can advance before we read its suite. Prefer the
+        # confirmed new revision in that case. Preserve an initial mismatch
+        # if a suite correction or contract rollback holds through the retry.
+        if (
+            attempt == 0 and confirmed and ids == (contract_id, suite_id)
+            and expected_version != actual_version and expected == actual
+            and expected in (expected_version, actual_version)
+            and expected <= expected_version
+        ):
+            correction = latest
+            continue
+        ids, expected_version, actual_version = latest
+        if confirmed:
+            break
+    else:
+        # Under sustained writes, keep the whole reverse reading if it was
+        # corroborated or the contract moved before we could confirm the
+        # suite. Never splice versions from different readings.
+        if repeated == reverse or expected_version != expected or (
+            actual_version != actual
+            and contract.version != expected_version
+            and suite.contract_version == actual_version
+        ):
+            ids, expected_version, actual_version = reverse
+
+    contract_id, suite_id = ids
+    check_id(contract_path, contract_id)
+    check_id(suite_path, suite_id)
+    if actual_version != expected_version:
+        # Decimal formats even versions beyond Python's integer string limit.
+        findings.append(AnalysisFinding(
+            id=_next_id(counter),
+            severity=FindingSeverity.error,
+            category=FindingCategory.consistency,
+            component_id=node_id,
+            description=(
+                f"{suite_path} contract_version mismatch "
+                f"(expected {Decimal(expected_version)}, actual {Decimal(actual_version)})"
+            ),
+            suggestion="Regenerate the test suite from the current contract",
+            artifacts=[suite_path],
+        ))
+
+    return findings
+
+
 def _check_coverage(
     tree: DecompositionTree,
     contracts: dict[str, ComponentContract],
     test_suites: dict[str, ContractTestSuite],
     counter: list[int],
 ) -> list[AnalysisFinding]:
-    """Check for coverage gaps: components without contracts, contracts without tests."""
+    """Check for missing artifacts and measure function coverage for matching pairs."""
     findings: list[AnalysisFinding] = []
 
     for node_id, node in tree.nodes.items():
+        contract = contracts.get(node_id)
+        suite = test_suites.get(node_id)
+        mismatches = _check_artifact_consistency(node_id, contract, suite, counter)
+        findings.extend(mismatches)
+
         # Component without contract
-        if node_id not in contracts:
+        if contract is None:
             findings.append(AnalysisFinding(
                 id=_next_id(counter),
                 severity=FindingSeverity.error,
@@ -61,7 +163,7 @@ def _check_coverage(
             continue
 
         # Contract without test suite
-        if node_id not in test_suites:
+        if suite is None:
             findings.append(AnalysisFinding(
                 id=_next_id(counter),
                 severity=FindingSeverity.error,
@@ -72,9 +174,10 @@ def _check_coverage(
             ))
             continue
 
+        if mismatches:
+            continue
+
         # Functions without test cases
-        contract = contracts[node_id]
-        suite = test_suites[node_id]
         tested_functions = {tc.function for tc in suite.test_cases}
         for fn in contract.functions:
             if fn.name not in tested_functions:
@@ -392,7 +495,7 @@ def analyze_project(
     - Coverage: components without contracts, functions without tests
     - Ambiguity: short/vague descriptions
     - Duplication: identical type names, similar function signatures
-    - Consistency: contract deps vs tree children, cross-boundary refs
+    - Consistency: artifact IDs and versions, contract deps vs tree children, cross-boundary refs
     """
     counter = [0]
     findings: list[AnalysisFinding] = []
