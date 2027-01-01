@@ -11,6 +11,7 @@ import json
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import yaml
 
@@ -51,6 +52,8 @@ _OPENAPI_NAMES = {
     "swagger.yaml",
     "swagger.yml",
 }
+# RFC 3986 fragments allow pchar, "/" and "?" before percent-decoding.
+_LOCAL_REF_RE = re.compile(r"#(?:[A-Za-z0-9._~!$&'()*+,;=:@/?-]|%[0-9A-Fa-f]{2})+")
 _MANIFEST_NAMES = {
     "pyproject.toml",
     "package.json",
@@ -152,6 +155,76 @@ def _operations(spec: dict[str, Any]) -> list[dict[str, Any]]:
     return operations
 
 
+def _resolve_local_ref(spec: dict[str, Any], ref: str) -> object:
+    """Look up a JSON pointer only within the loaded OpenAPI document."""
+    if not _LOCAL_REF_RE.fullmatch(ref):
+        return None
+    try:
+        pointer = unquote(ref[1:], errors="strict")
+        if not pointer.startswith("/") or re.search(r"~(?![01])", pointer):
+            return None
+        target: object = spec
+        for part in pointer[1:].split("/"):
+            key = part.replace("~1", "/").replace("~0", "~")
+            if isinstance(target, dict) and key in target:
+                target = target[key]
+            elif isinstance(target, dict) and key.isdecimal():
+                # Match YAML integer status keys by text so 429.0 cannot stand in for 429.
+                target = next((value for code, value in target.items() if str(code) == key), None)
+            elif isinstance(target, list) and re.fullmatch(r"0|[1-9][0-9]*", key):
+                target = target[int(key)]
+            else:
+                return None
+    except (ValueError, IndexError):
+        return None
+    return target
+
+
+def _resolve_ref_chain(spec: dict[str, Any], value: object) -> object:
+    """Follow local references, preserving boolean schemas for the version check."""
+    seen: set[str] = set()
+    while isinstance(value, dict) and "$ref" in value:
+        ref = value["$ref"]
+        if not isinstance(ref, str) or ref in seen:
+            return None
+        seen.add(ref)
+        value = _resolve_local_ref(spec, ref)
+    return value
+
+
+def _has_retry_after(spec: dict[str, Any], response: object) -> bool:
+    resolved = _resolve_ref_chain(spec, response)
+    if not isinstance(resolved, dict) or not isinstance(resolved.get("description"), str):
+        return False
+    headers = resolved.get("headers")
+    if not isinstance(headers, dict):
+        return False
+    header = _resolve_ref_chain(spec, headers.get("Retry-After"))
+    # Unlike a parameter, a header gets its name and location from the headers map.
+    if not isinstance(header, dict) or "name" in header or "in" in header:
+        return False
+
+    # Swagger 2 declares the type directly. OpenAPI 3 uses either schema or content.
+    if "swagger" in spec:
+        return header.get("type") in ("string", "number", "integer", "boolean", "array")
+    if "content" in header:
+        content = header["content"]
+        if "schema" in header or not isinstance(content, dict) or len(content) != 1:
+            return False
+        media_type, media = next(iter(content.items()))
+        if not isinstance(media_type, str) or not isinstance(media, dict):
+            return False
+        if "schema" not in media:
+            return True
+        schema = media["schema"]
+    else:
+        schema = header.get("schema")
+    schema = _resolve_ref_chain(spec, schema)
+    if isinstance(schema, bool):
+        return str(spec.get("openapi")).startswith(("3.1.", "3.2."))
+    return isinstance(schema, dict)
+
+
 def _openapi_results(root: Path) -> list[StaticCheckResult]:
     files = _find_named_files(root, _OPENAPI_NAMES)
     if not files:
@@ -233,15 +306,17 @@ def _openapi_results(root: Path) -> list[StaticCheckResult]:
             if not isinstance(responses, dict):
                 missing_errors += 1
                 continue
-            status_codes = {str(code) for code in responses}
-            if not any(code.startswith(("4", "5")) or code == "default" for code in status_codes):
+            has_error = False
+            for code, response in responses.items():
+                status = str(code)
+                if status.startswith(("4", "5")) or status == "default":
+                    has_error = True
+                if status == "429":
+                    has_429 = True
+                    if not _has_retry_after(spec, response):
+                        missing_retry_after = True
+            if not has_error:
                 missing_errors += 1
-            if "429" in status_codes:
-                has_429 = True
-                response = responses["429"]
-                headers = response.get("headers", {}) if isinstance(response, dict) else {}
-                if not isinstance(headers, dict) or "Retry-After" not in headers:
-                    missing_retry_after = True
         if missing_errors:
             results.append(
                 StaticCheckResult(
