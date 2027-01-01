@@ -30,6 +30,42 @@ Diagnosis categories: implementation_bug, contract_bug, glue_bug, design_bug.
 Be precise — identify the specific component and function where divergence occurs."""
 
 
+def _format_nested_name(name: str) -> str:
+    """Keep simple names bare and quote anything that could look like trace syntax."""
+    return name if name.isidentifier() else repr(name)
+
+
+def _format_nested_value(value: str, indent: str) -> str:
+    """Quote each line so field labels and call markers in a value stay literal."""
+    return f"\n{indent}  | ".join(repr(line) for line in value.split("\n"))
+
+
+def _format_nested_traces(io_traces: list[IOTrace]) -> str:
+    """Show each call followed by its descendants in recorded order."""
+    lines = []
+    ancestors: list[IOTrace] = []
+    pending = [(t, 0) for t in reversed(io_traces)]
+    while pending:
+        t, depth = pending.pop()
+        indent = "  " * (depth + 1)
+        component = _format_nested_name(t.component_id)
+        function = _format_nested_name(t.function)
+        output = _format_nested_value(t.output, indent)
+        error = f" error={_format_nested_value(t.error, indent)}" if t.error else ""
+        lines.append(
+            f"{indent}- {component}.{function}: "
+            f"inputs={t.inputs} -> output={output}{error}"
+        )
+        if t.sub_traces:
+            # Track only this path so sibling calls can reuse a record.
+            del ancestors[depth:]
+            if any(t is parent for parent in ancestors):
+                raise ValueError("Cycle in observed I/O traces")
+            ancestors.append(t)
+            pending.extend((child, depth + 1) for child in reversed(t.sub_traces))
+    return "\n".join(lines)
+
+
 async def analyze_trace(
     agent: AgentBase,
     parent_contract: ComponentContract,
@@ -44,12 +80,19 @@ async def analyze_trace(
     Returns:
         Tuple of (diagnosis, research, plan).
     """
-    trace_summary = "\n".join(
-        f"  - {t.component_id}.{t.function}: "
-        f"inputs={t.inputs} -> output={t.output}"
-        + (f" ERROR: {t.error}" if t.error else "")
-        for t in io_traces
-    )
+    if any(t.sub_traces for t in io_traces):
+        # A flat output can contain the exact text of an indented call.
+        trace_prefix = "Nested "
+        trace_summary = _format_nested_traces(io_traces)
+    else:
+        # Preserve the original flat prompt byte for byte.
+        trace_prefix = ""
+        trace_summary = "\n".join(
+            f"  - {t.component_id}.{t.function}: "
+            f"inputs={t.inputs} -> output={t.output}"
+            + (f" ERROR: {t.error}" if t.error else "")
+            for t in io_traces
+        ) or "  No observed trace is available."
 
     child_summary = "\n".join(
         f"  - {cid}: {c.name} ({len(c.functions)} functions)"
@@ -61,7 +104,7 @@ async def analyze_trace(
         f"Failing test: {failing_test.test_description or failing_test.test_id}\n"
         f"Error: {failing_test.error_message}\n"
         f"Children:\n{child_summary}\n"
-        f"I/O traces:\n{trace_summary}"
+        f"{trace_prefix}I/O traces:\n{trace_summary}"
     )
 
     # Phase 1: Research
@@ -107,7 +150,7 @@ Failing test:
   Description: {failing_test.test_description}
   Error: {failing_test.error_message}
 
-I/O Traces:
+{trace_prefix}I/O Traces:
 {trace_summary}
 
 Research findings: {research.recommended_approach}

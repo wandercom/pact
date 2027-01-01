@@ -12,6 +12,7 @@ All failures recorded in the design document.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from datetime import datetime
 
 from pact.agents.base import AgentBase
@@ -36,11 +37,18 @@ async def diagnose_failure(
     test_results: TestResults,
     parent_id: str = "",
     sops: str = "",
+    traces_by_test_id: Mapping[str, list[IOTrace]] | None = None,
 ) -> TraceDiagnosis | None:
     """Diagnose a component failure and record it.
 
     For leaf components: implementation_bug or contract_bug.
     For parent components: glue_bug, contract_bug, or design_bug.
+    traces_by_test_id supplies observed calls keyed by exact failing test ID.
+
+    The default claude_code backend passes the full prompt as one argument.
+    On Linux with 4 KiB pages, the 128 KiB limit includes the terminating NUL.
+    Larger prompts can fail with E2BIG before research starts. Use a backend
+    without this argument limit before forwarding large traces.
 
     Returns:
         TraceDiagnosis if diagnosis was performed, None if no failures.
@@ -98,17 +106,14 @@ async def diagnose_failure(
             if cid in contracts
         }
 
-        # Build I/O traces (placeholder — real traces from instrumentation)
-        io_traces = [
-            IOTrace(
-                component_id=cid,
-                function="(all)",
-                inputs={},
-                output="",
-                error="" if tree.nodes.get(cid, node).implementation_status == "tested" else "failed",
-            )
-            for cid in node.children
-        ]
+        io_traces: list[IOTrace] = []
+        if traces_by_test_id is not None:
+            # Both mappings and str subclasses can match aliases. Compare the
+            # stored spelling before reading any calls.
+            for test_id in traces_by_test_id:
+                if str.__eq__(failing_test.test_id, test_id) is True:
+                    io_traces = traces_by_test_id[test_id]
+                    break
 
         diagnosis, _, _ = await analyze_trace(
             agent, contract, child_contracts,
