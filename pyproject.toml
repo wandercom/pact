@@ -38,6 +38,9 @@ pact-mcp = "pact.mcp_server:main"
 pact-sim = "pact.vendor.simulacrum.runtime:main"
 
 [project.optional-dependencies]
+cli = [
+    "anthropic>=0.40",
+]
 llm = [
     "anthropic>=0.40",
 ]
@@ -83,5 +86,4 @@ exclude = ["/.kin"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-testpaths = ["tests"]
-addopts = "-x -q"
+testpaths = ["tests/", "checks/"]
