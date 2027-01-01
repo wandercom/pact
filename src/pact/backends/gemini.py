@@ -1,4 +1,4 @@
-"""Google Gemini backend — structured output via response_schema.
+"""Google Gemini backend — structured JSON output.
 
 Charge replies before running Pydantic validators on the supplied data.
 """
@@ -14,6 +14,7 @@ from pydantic import BaseModel, RootModel, ValidationError
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import to_jsonable_python
 
+from pact.backends.openai import _schemas
 from pact.budget import BudgetExceeded, BudgetTracker, estimate_tokens
 from pact.schemas import AnswerSource, AuditedAnswer, InterviewResult
 
@@ -114,6 +115,58 @@ def _validate_json(schema: type[T], raw: str) -> T:
         return schema.model_validate(json.loads(raw))
 
 
+def _is_open_mapping(node: dict) -> bool:
+    """Recognize typed maps and bare object schemas without named fields."""
+    if node.get("patternProperties"):
+        return True
+    for key in ("additionalProperties", "additional_properties", "unevaluatedProperties"):
+        if key in node:
+            return node[key] is True or isinstance(node[key], dict)
+
+    if node.get("properties"):
+        return False
+    kind = node.get("type")
+    return "object" in kind if isinstance(kind, list) else kind == "object"
+
+
+def _mapping_schema(schema: dict) -> dict | None:
+    """Prepare a request copy only for schemas containing open maps."""
+    try:
+        # Copy cached schemas and visit custom tuples as the arrays sent on the wire.
+        wire: dict = json.loads(json.dumps(schema))
+        nodes = list(_schemas(wire))
+        if not any(_is_open_mapping(node) for node in nodes):
+            return None
+
+        # Raw JSON Schema needs the canonical keyword, even for closed siblings.
+        for node in nodes:
+            value_schema = node.get("additional_properties")
+            if not isinstance(value_schema, (bool, dict)):
+                continue
+            del node["additional_properties"]
+            if "additionalProperties" in node:
+                continue
+            node["additionalProperties"] = value_schema
+            # _schemas only visits canonical keywords. Queue newly exposed
+            # value schemas for the same treatment, including nested refs.
+            if isinstance(value_schema, dict):
+                nodes.extend(_schemas(value_schema))
+    except (AttributeError, TypeError, ValueError, RecursionError):
+        # Leave SDK-specific forms such as properties=None to response_schema.
+        return None
+
+    for node in nodes:
+        if "$ref" not in node:
+            continue
+        # Gemini allows only $-prefixed siblings of $ref. Keep descriptions
+        # and constraints on the field and isolate the reference in one branch.
+        node.pop("default", None)
+        if any(not key.startswith("$") for key in node):
+            keyword = "anyOf" if "anyOf" not in node else "allOf"
+            node.setdefault(keyword, []).append({"$ref": node.pop("$ref")})
+    return wire
+
+
 class GeminiBackend:
     """Backend using the Google Gemini API with Pydantic structured output."""
 
@@ -151,14 +204,22 @@ class GeminiBackend:
         """Request structured JSON and validate the reply after recording usage."""
         from google.genai import types
 
+        # Pass a dictionary so the SDK cannot run Pact validators before charging.
+        json_schema = schema.model_json_schema()
+
+        # The Developer API rejects open mappings in response_schema, even in $defs.
+        fields = getattr(types.GenerateContentConfig, "model_fields", None) or {}
+        schema_args: dict = {"response_schema": json_schema}
+        if "response_json_schema" in fields:
+            mapping = _mapping_schema(json_schema)
+            if mapping is not None:
+                schema_args = {"response_json_schema": mapping}
+
         config = types.GenerateContentConfig(
             system_instruction=system,
             response_mime_type="application/json",
-            # A model class lets the SDK run validators before returning usage.
-            # Keep the supplied fields intact until after charging, including
-            # empty questions and any audits that Pact will bind locally.
-            response_schema=schema.model_json_schema(),
             max_output_tokens=max_tokens,
+            **schema_args,
         )
 
         estimated_in = estimate_tokens(system) + estimate_tokens(prompt)
