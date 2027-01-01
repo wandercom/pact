@@ -6,6 +6,14 @@ No LLM calls required.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from copy import deepcopy
+from dataclasses import fields, is_dataclass
+from decimal import Decimal
+from enum import Enum
+from pathlib import PurePath
+
+from pydantic import BaseModel, TypeAdapter
 
 from pact.schemas import (
     ComponentContract,
@@ -32,10 +40,95 @@ VAGUE_WORDS = frozenset({
 # Minimum description length (word count) before flagging
 MIN_DESCRIPTION_WORDS = 10
 
+_VERSION_TYPE = TypeAdapter(int)
+_VERSION_SERIALIZER = TypeAdapter(object)
+
 
 def _next_id(counter: list[int]) -> str:
     counter[0] += 1
     return f"F{counter[0]:03d}"
+
+
+def _version_payload(value: object) -> object:
+    """Serialize a model version without modifying the caller's payload."""
+    memo: dict[int, object] = {}
+    seen: set[int] = set()
+
+    def prepare(item: object) -> None:
+        if id(item) in seen:
+            return
+        seen.add(id(item))
+        if isinstance(item, Iterator):
+            raise TypeError("Cannot serialize a one-shot version iterator")
+        if isinstance(item, Enum):
+            # deepcopy shares enum members. Isolate mutable values without
+            # changing the type a model serializer receives.
+            prepare(item.value)
+            if deepcopy(item.value, memo) is not item.value:
+                member = object.__new__(type(item))
+                memo[id(item)] = member
+                vars(member).update(deepcopy(vars(item), memo))
+        elif isinstance(item, BaseModel):
+            for _, field in BaseModel.__iter__(item):
+                prepare(field)
+            # Keep Pydantic's field-set metadata and copy mutable serializer
+            # state. Private runtime handles such as locks cannot be copied.
+            for state in (item.__pydantic_private__ or {}).values():
+                try:
+                    deepcopy(state, memo)
+                except TypeError:
+                    memo[id(state)] = state
+        elif is_dataclass(item) and not isinstance(item, type):
+            for f in fields(item):
+                prepare(getattr(item, f.name, None))
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                prepare(key)
+                prepare(child)
+        elif isinstance(item, (list, tuple, set, frozenset)):
+            for part in item:
+                prepare(part)
+
+    prepare(value)
+    return _VERSION_SERIALIZER.dump_python(deepcopy(value, memo), mode="json")
+
+
+def _normalize_version(value: object) -> object:
+    """Apply the integer field's rules to raw values left by Python enums."""
+    if type(value) is int:
+        return value
+    while isinstance(value, Enum):
+        value = value.value
+    candidate = value
+    try:
+        if isinstance(value, BaseModel) or is_dataclass(value):
+            candidate = _version_payload(value)
+        elif isinstance(value, bytearray):
+            candidate = bytes(value)
+        elif isinstance(value, PurePath):
+            candidate = str(value)
+        return _VERSION_TYPE.validate_python(candidate)
+    except (AttributeError, RecursionError, TypeError, ValueError):
+        return value
+
+
+def _versions_match(expected: object, actual: object) -> bool:
+    # Compare values, never their potentially lossy diagnostic text.
+    try:
+        return bool(expected == actual)
+    except (ArithmeticError, AttributeError, RecursionError, TypeError, ValueError):
+        # Some enum payloads, such as a signaling NaN, cannot be compared.
+        return False
+
+
+def _version_text(version: object) -> str:
+    if isinstance(version, int):
+        # Decimal preserves all digits beyond Python's integer string limit.
+        return str(Decimal(version))
+    try:
+        return repr(version)
+    except (AttributeError, RecursionError, ValueError):
+        return f"<unprintable {type(version).__name__}>"
 
 
 def _check_coverage(
@@ -44,12 +137,39 @@ def _check_coverage(
     test_suites: dict[str, ContractTestSuite],
     counter: list[int],
 ) -> list[AnalysisFinding]:
-    """Check for coverage gaps: components without contracts, contracts without tests."""
+    """Check artifact identity and version before comparing function coverage."""
     findings: list[AnalysisFinding] = []
 
     for node_id, node in tree.nodes.items():
+        contract = contracts.get(node_id)
+        suite = test_suites.get(node_id)
+        contract_path = f"contracts/{node_id}/interface.json"
+        suite_path = f"tests/{node_id}/contract_test_suite.json"
+
+        # Check each declaration even if the other artifact is missing.
+        component_ids_match = True
+        for label, artifact, path in (
+            ("Contract", contract, contract_path),
+            ("Test suite", suite, suite_path),
+        ):
+            if artifact is None or artifact.component_id == node_id:
+                continue
+            component_ids_match = False
+            findings.append(AnalysisFinding(
+                id=_next_id(counter),
+                severity=FindingSeverity.error,
+                category=FindingCategory.consistency,
+                component_id=node_id,
+                description=(
+                    f"{label} component_id mismatch in {path}: "
+                    f"expected {node_id!r}, got {artifact.component_id!r}"
+                ),
+                suggestion=f"Restore the correct {label.lower()} for {node_id!r}",
+                artifacts=[path],
+            ))
+
         # Component without contract
-        if node_id not in contracts:
+        if contract is None:
             findings.append(AnalysisFinding(
                 id=_next_id(counter),
                 severity=FindingSeverity.error,
@@ -61,7 +181,7 @@ def _check_coverage(
             continue
 
         # Contract without test suite
-        if node_id not in test_suites:
+        if suite is None:
             findings.append(AnalysisFinding(
                 id=_next_id(counter),
                 severity=FindingSeverity.error,
@@ -72,9 +192,28 @@ def _check_coverage(
             ))
             continue
 
+        # Versions are only comparable within the same component.
+        if not component_ids_match:
+            continue
+
+        expected = _normalize_version(contract.version)
+        actual = _normalize_version(suite.contract_version)
+        if not _versions_match(expected, actual):
+            findings.append(AnalysisFinding(
+                id=_next_id(counter),
+                severity=FindingSeverity.error,
+                category=FindingCategory.consistency,
+                component_id=node_id,
+                description=(
+                    f"Test suite contract_version mismatch in {suite_path}: "
+                    f"expected {_version_text(expected)}, got {_version_text(actual)}"
+                ),
+                suggestion="Regenerate the test suite from the current contract",
+                artifacts=[contract_path, suite_path],
+            ))
+            continue
+
         # Functions without test cases
-        contract = contracts[node_id]
-        suite = test_suites[node_id]
         tested_functions = {tc.function for tc in suite.test_cases}
         for fn in contract.functions:
             if fn.name not in tested_functions:
@@ -392,7 +531,7 @@ def analyze_project(
     - Coverage: components without contracts, functions without tests
     - Ambiguity: short/vague descriptions
     - Duplication: identical type names, similar function signatures
-    - Consistency: contract deps vs tree children, cross-boundary refs
+    - Consistency: artifact IDs and versions, contract deps vs tree children, cross-boundary refs
     """
     counter = [0]
     findings: list[AnalysisFinding] = []
