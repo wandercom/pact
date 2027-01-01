@@ -110,6 +110,19 @@ def _check_functions(
                     satisfied=False,
                 ))
 
+        if (
+            test_suite is not None
+            and "edge_case" not in fn_categories
+            and (fn.preconditions or any(inp.validators for inp in fn.inputs))
+        ):
+            items.append(ChecklistItem(
+                id=_next_id(counter),
+                category=ChecklistCategory.edge_cases,
+                question=f"Does '{fn.name}' have edge case test coverage?",
+                component_id=contract.component_id,
+                satisfied=False,
+            ))
+
     return items
 
 
@@ -146,6 +159,7 @@ def _check_test_suite(
     component_id: str,
     test_suite: ContractTestSuite,
     counter: list[int],
+    contract: ComponentContract | None = None,
 ) -> list[ChecklistItem]:
     """Generate test suite quality checklist items."""
     items: list[ChecklistItem] = []
@@ -179,6 +193,15 @@ def _check_test_suite(
             satisfied=False,
         ))
 
+    if contract and contract.invariants and "invariant" not in categories:
+        items.append(ChecklistItem(
+            id=_next_id(counter),
+            category=ChecklistCategory.testability,
+            question=f"Does test suite for '{component_id}' include invariant tests?",
+            component_id=component_id,
+            satisfied=False,
+        ))
+
     return items
 
 
@@ -193,6 +216,8 @@ def generate_checklist(
     Per function: error cases defined? boundary conditions? preconditions testable?
     Per contract: invariants measurable? dependencies bidirectional?
     Per test suite: happy path? error case? edge case?
+    For existing suites, check edge case coverage per constrained function
+    and invariant coverage for contracts that declare invariants.
     """
     counter = [0]
     items: list[ChecklistItem] = []
@@ -206,7 +231,7 @@ def generate_checklist(
             items.extend(_check_contract_level(contract, counter))
 
         if suite:
-            items.extend(_check_test_suite(node_id, suite, counter))
+            items.extend(_check_test_suite(node_id, suite, counter, contract))
 
     return RequirementsChecklist(
         project_id=project_id,
