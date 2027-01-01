@@ -82,8 +82,7 @@ class WavefrontScheduler:
 
         # Initialize component states from tree
         for node_id, node in tree.nodes.items():
-            # Dependencies = components this one depends on (from contract.dependencies)
-            # For tree-based deps: leaves depend on nothing, parents depend on children
+            # Children gate integration independently of contract dependencies.
             self.states[node_id] = ComponentState(
                 component_id=node_id,
                 current_phase=ComponentPhase.PENDING,
@@ -92,16 +91,58 @@ class WavefrontScheduler:
                 children=list(node.children),
             )
 
+    @property
+    def max_concurrent(self) -> int:
+        return self._slot_limit[0]
+
+    @max_concurrent.setter
+    def max_concurrent(self, value: int) -> None:
+        # Publish the limit and its revision together. A fresh tuple distinguishes
+        # a restored limit from one that never changed.
+        self._slot_limit = (value,)
+
     def set_dependencies(self, component_id: str, deps: list[str]) -> None:
         """Set contract-level dependencies for a component."""
-        if component_id in self.states:
-            self.states[component_id].dependencies = deps
+        with self._advance_lock:
+            if component_id in self.states:
+                self.states[component_id].dependencies = deps
+
+    def _ready_snapshot(self) -> tuple[dict[str, ComponentState], int]:
+        """Read phases, dependencies and the slot limit for one ready set."""
+        while True:
+            sources: dict[int, list[str]] = {}
+            copies: dict[int, list[str]] = {}
+
+            def copy_ids(ids: list[str]) -> list[str]:
+                # One list can serve as dependencies or children on several nodes.
+                key = id(ids)
+                if key not in copies:
+                    copies[key] = list(ids)
+                    sources[key] = ids if isinstance(ids, list) else copies[key]
+                return copies[key]
+
+            with self._advance_lock:
+                states = {
+                    cid: replace(
+                        state,
+                        dependencies=copy_ids(state.dependencies),
+                        children=copy_ids(state.children),
+                    )
+                    for cid, state in self.states.items()
+                }
+
+                # Callers can edit lists and change the limit outside the lock.
+                # The limit must stay stable through the live list comparison.
+                limit = self._slot_limit
+                if copies == sources and limit is self._slot_limit:
+                    return states, limit[0]
 
     def compute_ready_set(self) -> list[tuple[str, str]]:
         """Return list of (component_id, phase) pairs ready to execute.
 
         A component is ready for its next phase when:
-          - CONTRACT: component is PENDING (leaves can start immediately)
+          - CONTRACT: component is PENDING and all registered dependencies
+                      in the tree have completed CONTRACT
           - TEST: component's CONTRACT phase is complete
           - IMPLEMENT: component's TEST phase is complete AND
                        all dependencies have completed IMPLEMENT
@@ -113,9 +154,10 @@ class WavefrontScheduler:
           - Max concurrency respects max_concurrent_agents
           - Result is sorted by dependency depth (leaves first)
         """
-        ready: list[tuple[str, str]] = []
+        states, max_concurrent = self._ready_snapshot()
 
-        for cid, state in self.states.items():
+        ready: list[tuple[str, str]] = []
+        for cid, state in states.items():
             if state.current_phase == ComponentPhase.COMPLETE:
                 continue
 
@@ -123,20 +165,20 @@ class WavefrontScheduler:
             if next_phase is None:
                 continue
 
-            if self._can_advance(cid, next_phase):
+            if self._can_advance(state, next_phase, states):
                 ready.append((cid, next_phase.value))
 
         # Sort by depth (leaves first = higher depth first in tree, or just by phase priority)
         # Sort leaves before parents, then alphabetically for stability
         ready.sort(key=lambda x: (
-            0 if self.states[x[0]].is_leaf else 1,
+            0 if states[x[0]].is_leaf else 1,
             PHASE_ORDER.index(ComponentPhase(x[1])),
             x[0],
         ))
 
         # Respect max_concurrent
-        if len(ready) > self.max_concurrent:
-            ready = ready[:self.max_concurrent]
+        if len(ready) > max_concurrent:
+            ready = ready[:max_concurrent]
 
         return ready
 
@@ -205,13 +247,22 @@ class WavefrontScheduler:
 
         return next_phase
 
-    def _can_advance(self, component_id: str, target_phase: ComponentPhase) -> bool:
+    @staticmethod
+    def _can_advance(
+        state: ComponentState,
+        target_phase: ComponentPhase,
+        states: dict[str, ComponentState],
+    ) -> bool:
         """Check if a component can advance to target_phase."""
-        state = self.states[component_id]
 
         if target_phase == ComponentPhase.CONTRACT:
-            # Any PENDING component can start contracting
-            return state.current_phase == ComponentPhase.PENDING
+            if state.current_phase != ComponentPhase.PENDING:
+                return False
+            for dep_id in state.dependencies:
+                dep = states.get(dep_id)
+                if dep and dep.current_phase == ComponentPhase.PENDING:
+                    return False
+            return True
 
         if target_phase == ComponentPhase.TEST:
             # Must have completed CONTRACT
@@ -222,7 +273,7 @@ class WavefrontScheduler:
             if state.current_phase != ComponentPhase.TEST:
                 return False
             for dep_id in state.dependencies:
-                dep = self.states.get(dep_id)
+                dep = states.get(dep_id)
                 if dep and PHASE_ORDER.index(dep.current_phase) < PHASE_ORDER.index(ComponentPhase.IMPLEMENT):
                     return False
             return True
@@ -232,7 +283,7 @@ class WavefrontScheduler:
             if state.current_phase != ComponentPhase.IMPLEMENT:
                 return False
             for child_id in state.children:
-                child = self.states.get(child_id)
+                child = states.get(child_id)
                 if child and child.current_phase != ComponentPhase.COMPLETE:
                     return False
             return True
