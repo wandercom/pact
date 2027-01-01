@@ -51,6 +51,19 @@ _OPENAPI_NAMES = {
     "swagger.yaml",
     "swagger.yml",
 }
+_OPENAPI_METHODS = {
+    "get",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "head",
+    "options",
+    "trace",
+    "query",
+}
+# Names in OpenAPI 3.2 additionalOperations are HTTP method tokens.
+_HTTP_METHOD_RE = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
 _MANIFEST_NAMES = {
     "pyproject.toml",
     "package.json",
@@ -141,11 +154,21 @@ def _operations(spec: dict[str, Any]) -> list[dict[str, Any]]:
     paths = spec.get("paths", {})
     if not isinstance(paths, dict):
         return operations
-    for path_item in paths.values():
+    for path, path_item in paths.items():
+        if isinstance(path, str) and path.startswith("x-"):
+            continue
         if not isinstance(path_item, dict):
             continue
         for method, operation in path_item.items():
-            if method.lower() not in {"get", "post", "put", "patch", "delete", "head", "options"}:
+            if not isinstance(method, str) or method.lower() not in _OPENAPI_METHODS:
+                continue
+            if isinstance(operation, dict):
+                operations.append(operation)
+        additional = path_item.get("additionalOperations")
+        if not isinstance(additional, dict):
+            continue
+        for method, operation in additional.items():
+            if not isinstance(method, str) or not _HTTP_METHOD_RE.fullmatch(method):
                 continue
             if isinstance(operation, dict):
                 operations.append(operation)
@@ -233,15 +256,22 @@ def _openapi_results(root: Path) -> list[StaticCheckResult]:
             if not isinstance(responses, dict):
                 missing_errors += 1
                 continue
-            status_codes = {str(code) for code in responses}
-            if not any(code.startswith(("4", "5")) or code == "default" for code in status_codes):
-                missing_errors += 1
-            if "429" in status_codes:
+            has_error_response = False
+            for code, response in responses.items():
+                status_code = str(code)
+                if status_code.startswith(("4", "5")) or status_code == "default":
+                    has_error_response = True
+                if status_code != "429":
+                    continue
                 has_429 = True
-                response = responses["429"]
                 headers = response.get("headers", {}) if isinstance(response, dict) else {}
-                if not isinstance(headers, dict) or "Retry-After" not in headers:
+                if not isinstance(headers, dict) or not any(
+                    isinstance(name, str) and name.lower() == "retry-after"
+                    for name in headers
+                ):
                     missing_retry_after = True
+            if not has_error_response:
+                missing_errors += 1
         if missing_errors:
             results.append(
                 StaticCheckResult(
