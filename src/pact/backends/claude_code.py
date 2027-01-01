@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 from pathlib import Path
 from typing import TypeVar
@@ -19,11 +20,24 @@ from pact.backends.agent_runtime import (
     build_claude_implement_command,
     wrap_worker_prompt,
 )
-from pact.budget import BudgetExceeded, BudgetTracker
+from pact.budget import BudgetExceeded, BudgetTracker, _exact, _spend_lock
 
 T = TypeVar("T", bound=BaseModel)
 
 logger = logging.getLogger(__name__)
+
+
+def _is_token_count(value: object) -> bool:
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
+
+
+def _retry_budget_exceeded(budget: BudgetTracker) -> bool:
+    with _spend_lock:
+        if budget.is_exceeded():
+            return True
+        # Match record_tokens because daily_spend can round an overage down to the cap.
+        budget._maybe_reset_day()
+        return _exact(budget._daily_spend) > _exact(budget.daily_cap)
 
 
 class ClaudeCodeBackend:
@@ -65,6 +79,9 @@ class ClaudeCodeBackend:
             except RuntimeError as exc:
                 last_err = exc
                 if "timed out" in str(exc) and attempt < self._max_retries - 1:
+                    # Another worker may have exhausted the budget while this call ran.
+                    if _retry_budget_exceeded(self._budget):
+                        raise BudgetExceeded("Budget exceeded before retry") from exc
                     logger.warning(
                         "Attempt %d/%d timed out, retrying...",
                         attempt + 1, self._max_retries,
@@ -136,6 +153,15 @@ class ClaudeCodeBackend:
             )
 
         if proc.returncode != 0:
+            # A failed CLI can return a billable response before a timeout retry.
+            try:
+                raw = stdout.decode()
+                response = json.loads(raw)
+            except (ValueError, RecursionError):
+                pass  # Preserve stderr if there is no usable JSON response.
+            else:
+                if isinstance(response, dict):
+                    self._charge_assessment(full_prompt, raw, response)
             raise RuntimeError(
                 f"claude CLI failed (exit {proc.returncode}): {stderr.decode()[:500]}"
             )
@@ -147,6 +173,9 @@ class ClaudeCodeBackend:
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"Failed to parse claude CLI output: {exc}") from exc
 
+        # Charge this attempt before extracting the result, which can trigger a retry.
+        in_tok, out_tok = self._charge_assessment(full_prompt, raw, cli_response)
+
         result_text = cli_response.get("result", raw)
         if isinstance(result_text, str):
             data = self._extract_json(result_text)
@@ -155,17 +184,24 @@ class ClaudeCodeBackend:
         else:
             raise RuntimeError(f"Unexpected result type: {type(result_text)}")
 
-        in_tok = cli_response.get("input_tokens", 0)
-        out_tok = cli_response.get("output_tokens", 0)
+        return schema.model_validate(data), in_tok, out_tok
+
+    def _charge_assessment(self, prompt: str, raw: str, response: dict) -> tuple[int, int]:
+        in_tok = response.get("input_tokens", 0)
+        out_tok = response.get("output_tokens", 0)
+        # Treat unusable fields as missing so they cannot mask the CLI error.
+        if not _is_token_count(in_tok):
+            in_tok = 0
+        if not _is_token_count(out_tok):
+            out_tok = 0
 
         if not self._budget.record_tokens_validated(
             in_tok, out_tok,
-            prompt_text=full_prompt if in_tok == 0 else "",
-            response_text=raw if out_tok == 0 else "",
+            prompt_text=prompt,
+            response_text=raw,
         ):
             raise BudgetExceeded(f"Budget exceeded after {in_tok}+{out_tok} tokens")
-
-        return schema.model_validate(data), in_tok, out_tok
+        return in_tok, out_tok
 
     @staticmethod
     def _extract_json(text: str) -> dict:
@@ -273,8 +309,8 @@ class ClaudeCodeBackend:
 
         if not self._budget.record_tokens_validated(
             in_tok, out_tok,
-            prompt_text=prompt if in_tok == 0 else "",
-            response_text=raw if out_tok == 0 else "",
+            prompt_text=prompt,
+            response_text=raw,
         ):
             raise BudgetExceeded(
                 f"Budget exceeded after {in_tok}+{out_tok} tokens"
