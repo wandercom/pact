@@ -181,17 +181,22 @@ class Daemon:
                 signal_msg = await self._wait_for_signal()
 
                 if signal_msg is None:
-                    # Timed out — alert and exit
-                    logger.error(
-                        "Timed out after %ds waiting for input. Exiting.",
-                        self.max_idle,
-                    )
-                    state.pause_reason += " [DAEMON TIMED OUT — manual resume required]"
-                    self.project.save_state(state)
+                    def mark_timeout(current: RunState) -> None:
+                        if current.status == "paused":
+                            current.pause_reason += " [DAEMON TIMED OUT — manual resume required]"
+
+                    state = self.project.update_state(mark_timeout)
+                    if state.status != "paused":
+                        continue
+                    logger.error("Timed out after %ds waiting for input. Exiting.", self.max_idle)
                     return state
 
                 logger.info("Received signal: %s", signal_msg.strip())
                 self.activity.record_activity("fifo_signal")
+
+                if signal_msg.strip() == "resumed":
+                    # The caller already committed the phase and activation.
+                    continue
 
                 directive = parse_directive(signal_msg)
 

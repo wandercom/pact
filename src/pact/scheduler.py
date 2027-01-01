@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -1817,84 +1818,98 @@ class Scheduler:
         archive_id = self.project.archive_current_impl(
             component_id, reason="Rebuilt via cf build",
         )
-        if archive_id:
-            self.project.append_audit(
-                "archive",
-                f"Archived {component_id} as {archive_id} for rebuild",
-            )
-            logger.info("Archived existing impl as %s", archive_id)
+        was_tested = node.implementation_status == "tested"
+        try:
+            if archive_id:
+                self.project.append_audit(
+                    "archive",
+                    f"Archived {component_id} as {archive_id} for rebuild",
+                )
+                logger.info("Archived existing impl as %s", archive_id)
 
-        max_attempts = (
-            self.project_config.max_implementation_attempts
-            or self.global_config.max_implementation_attempts
-        )
-
-        contract = contracts[component_id]
-        dep_contracts = {
-            dep_id: contracts[dep_id]
-            for dep_id in contract.dependencies
-            if dep_id in contracts
-        }
-
-        # Detect backend for routing
-        code_author_backend = resolve_backend(
-            "code_author", self.project_config, self.global_config,
-        )
-        code_author_model = resolve_model(
-            "code_author", self.project_config, self.global_config,
-        )
-
-        if is_iterative_backend(code_author_backend) and not competitive:
-            # Iterative path: Claude Code writes, tests, fixes in a loop
-            logger.info(
-                "Building %s iteratively via coding shell (%s)",
-                component_id, code_author_model,
+            max_attempts = (
+                self.project_config.max_implementation_attempts
+                or self.global_config.max_implementation_attempts
             )
-            test_results = await implement_component_iterative(
-                project=self.project,
-                component_id=component_id,
-                contract=contract,
-                test_suite=test_suites[component_id],
-                budget=self.budget,
-                model=code_author_model,
-                dependency_contracts=dep_contracts or None,
-                sops=sops,
-                backend_name=code_author_backend,
+
+            contract = contracts[component_id]
+            dep_contracts = {
+                dep_id: contracts[dep_id]
+                for dep_id in contract.dependencies
+                if dep_id in contracts
+            }
+
+            # Detect backend for routing
+            code_author_backend = resolve_backend(
+                "code_author", self.project_config, self.global_config,
             )
-        elif competitive:
-            from pact.implementer import implement_component_competitive
-            agent_factory = self._make_agent_factory("code_author")
-            test_results = await implement_component_competitive(
-                agent_factory,
-                self.project, component_id, contract,
-                test_suites[component_id],
-                dependency_contracts=dep_contracts or None,
-                max_attempts=max_attempts,
-                num_agents=num_agents,
-                sops=sops,
-                max_plan_revisions=self.global_config.max_plan_revisions,
+            code_author_model = resolve_model(
+                "code_author", self.project_config, self.global_config,
             )
-        else:
-            from pact.implementer import implement_component
-            agent = self._make_agent("code_author")
-            try:
-                test_results = await implement_component(
-                    agent, self.project, component_id, contract,
+
+            if is_iterative_backend(code_author_backend) and not competitive:
+                # Iterative path: Claude Code writes, tests, fixes in a loop
+                logger.info(
+                    "Building %s iteratively via coding shell (%s)",
+                    component_id, code_author_model,
+                )
+                test_results = await implement_component_iterative(
+                    project=self.project,
+                    component_id=component_id,
+                    contract=contract,
+                    test_suite=test_suites[component_id],
+                    budget=self.budget,
+                    model=code_author_model,
+                    dependency_contracts=dep_contracts or None,
+                    sops=sops,
+                    backend_name=code_author_backend,
+                )
+            elif competitive:
+                from pact.implementer import implement_component_competitive
+                agent_factory = self._make_agent_factory("code_author")
+                test_results = await implement_component_competitive(
+                    agent_factory,
+                    self.project, component_id, contract,
                     test_suites[component_id],
                     dependency_contracts=dep_contracts or None,
                     max_attempts=max_attempts,
+                    num_agents=num_agents,
                     sops=sops,
                     max_plan_revisions=self.global_config.max_plan_revisions,
                 )
-            finally:
-                await agent.close()
+            else:
+                from pact.implementer import implement_component
+                agent = self._make_agent("code_author")
+                try:
+                    test_results = await implement_component(
+                        agent, self.project, component_id, contract,
+                        test_suites[component_id],
+                        dependency_contracts=dep_contracts or None,
+                        max_attempts=max_attempts,
+                        sops=sops,
+                        max_plan_revisions=self.global_config.max_plan_revisions,
+                    )
+                finally:
+                    await agent.close()
 
-        # Update tree status
-        node.implementation_status = (
-            "tested" if test_results.all_passed else "failed"
-        )
-        node.test_results = test_results
-        self.project.save_tree(tree)
+            # Update tree status
+            node.implementation_status = (
+                "tested" if test_results.all_passed else "failed"
+            )
+            node.test_results = test_results
+            self.project.save_tree(tree)
+        except BaseException:
+            # Resume skips tested nodes, so keep their last passing source on interruption.
+            if archive_id and was_tested:
+                archived = self.project.attempt_dir(component_id, archive_id)
+                source = self.project.impl_src_dir(component_id)
+                shutil.rmtree(source)
+                shutil.copytree(archived / "src", source)
+                for name in ("metadata.json", "test_results.json"):
+                    original = archived / f"original_{name}"
+                    if original.exists():
+                        shutil.copy2(original, self.project.impl_dir(component_id) / name)
+            raise
 
         # Update task list statuses
         try:

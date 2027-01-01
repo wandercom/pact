@@ -20,9 +20,13 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from typing import TYPE_CHECKING, get_args
 from uuid import uuid4
 
 from pact.schemas import RunState
+
+if TYPE_CHECKING:
+    from pact.project import ProjectManager
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +117,10 @@ class ResumeStrategy:
     cleared_fields: list[str] = field(default_factory=list)  # State fields that will be reset
 
 
+class RunAlreadyActive(ValueError):
+    """The run is already active and cannot be resumed again."""
+
+
 def compute_resume_strategy(state: RunState, project_dir: str = "") -> ResumeStrategy:
     """Analyze failed state and determine safe resume point.
 
@@ -124,7 +132,7 @@ def compute_resume_strategy(state: RunState, project_dir: str = "") -> ResumeStr
     - cleared_fields always includes "pause_reason"
     """
     if state.status == "active":
-        raise ValueError("Run is already active")
+        raise RunAlreadyActive("Run is already active")
     if state.status == "completed":
         raise ValueError("Run is already completed")
 
@@ -138,6 +146,35 @@ def compute_resume_strategy(state: RunState, project_dir: str = "") -> ResumeStr
         t.component_id for t in state.component_tasks
         if t.status == "completed"
     ]
+
+    if project_dir:
+        from pact.project import ProjectManager
+
+        project = ProjectManager(project_dir)
+        config = project.load_config()
+        if config.audit_dir:
+            project = ProjectManager(project_dir, audit_dir=config.audit_dir)
+        elif config.audit_repo:
+            project = ProjectManager(project_dir, audit_dir=project._pact_dir / "audit_cache")
+
+        # Tree saves can precede the scheduler's component task sync.
+        tree = project.load_tree()
+        if tree:
+            for node in tree.nodes.values():
+                if node.implementation_status == "tested" and node.component_id not in completed_components:
+                    completed_components.append(node.component_id)
+
+        for cid in completed_components:
+            contract = project.load_contract(cid)
+            if contract is None or contract.component_id != cid:
+                raise ValueError(f"Missing or invalid contract for completed component {cid}")
+            suite = project.load_test_suite(cid)
+            if suite is None or suite.component_id != cid:
+                raise ValueError(f"Missing or invalid test suite for completed component {cid}")
+
+            test_file = project.test_code_path(cid)
+            if not test_file.is_file() or not test_file.read_text().strip():
+                raise ValueError(f"Missing executable tests for completed component {cid}")
 
     # Find last checkpoint (last completed component, or empty)
     last_checkpoint = completed_components[-1] if completed_components else ""
@@ -162,6 +199,33 @@ def execute_resume(state: RunState, strategy: ResumeStrategy) -> RunState:
     state.pause_reason = ""
     state.phase = strategy.resume_phase
     return state
+
+
+def resume_project(
+    project: ProjectManager, from_phase: str | None = None,
+) -> tuple[ResumeStrategy, str, bool]:
+    """Validate and activate under the state lock, then notify the daemon."""
+    from pact.daemon import send_signal
+
+    strategy: ResumeStrategy
+    original_reason: str
+    original_status: str
+
+    def activate(state: RunState) -> None:
+        nonlocal strategy, original_reason, original_status
+        strategy = compute_resume_strategy(state, str(project.project_dir))
+        if from_phase:
+            if from_phase not in get_args(RunState.model_fields["phase"].annotation):
+                raise ValueError(f"Unknown resume phase: {from_phase}")
+            strategy.resume_phase = from_phase
+        original_reason = state.pause_reason
+        original_status = state.status
+        execute_resume(state, strategy)
+
+    project.update_state(activate)
+    project.append_audit("daemon_resume", f"Resuming from {original_status}: {original_reason}")
+    sent = send_signal(project.project_dir, "resumed")
+    return strategy, original_reason, sent
 
 
 class ErrorClassification(StrEnum):

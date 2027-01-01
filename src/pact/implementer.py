@@ -1317,7 +1317,7 @@ async def implement_all_iterative(
     results: dict[str, TestResults] = {}
 
     # Determine which leaves to implement
-    leaf_ids = [n.component_id for n in tree.leaves()]
+    leaf_ids = [n.component_id for n in tree.leaves() if n.implementation_status != "tested"]
     if target_components:
         leaf_ids = [cid for cid in leaf_ids if cid in target_components]
 
@@ -1425,7 +1425,7 @@ async def implement_all(
     results: dict[str, TestResults] = {}
 
     # Determine which leaves to implement
-    leaf_ids = [n.component_id for n in tree.leaves()]
+    leaf_ids = [n.component_id for n in tree.leaves() if n.implementation_status != "tested"]
     if target_components:
         leaf_ids = [cid for cid in leaf_ids if cid in target_components]
 
