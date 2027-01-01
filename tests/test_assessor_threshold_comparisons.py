@@ -791,3 +791,408 @@ def test_first_child_load_installs_package_attribute(
         ]
         count = max(initializer_count, child_count)
         assert hubs == ([] if threshold == 8 else [(target, count, FindingSeverity.warning)])
+
+
+@pytest.mark.parametrize("fallback, call, target, fan_in", [
+    ("core", "upper", "__init__.py", {"__init__.py": 6, "core.py": 0}),
+    ("parser", "item", "core.py", {"__init__.py": 0, "core.py": 6}),
+])
+def test_failed_attribute_lookup_reaches_its_handler(sample, fallback, call, target, fan_in):
+    # Python 3.12 has no inspect.getargspec, so the handler supplies the name it assigns.
+    _make_py(sample, "core.py", "def item(): return 1\n")
+    _make_py(sample, "__init__.py", (
+        "import inspect\n"
+        "try:\n"
+        "    spec = inspect.getargspec\n"
+        "except AttributeError:\n"
+        f"    {fallback} = 'runtime'\n"
+    ))
+    _compare_readers(sample, f"from sample import core\ncore.{call}()\n", [target], fan_in)
+
+
+# A comment long enough for every initializer below to have a metrics row.
+_MEASURED = "# This package initializer is measured as a module.\n"
+
+# Python leaves `core` bound to a package value after importing each of these.
+_PACKAGE_VALUES = [
+    pytest.param(
+        "data = {}\n"
+        "try:\n"
+        "    value = data['missing']\n"
+        "except KeyError:\n"
+        "    core = 'runtime'\n",
+        id="missing-key",
+    ),
+    pytest.param(
+        "try:\n"
+        "    text = unicode\n"
+        "except NameError:\n"
+        "    core = str\n",
+        id="missing-name",
+    ),
+    pytest.param(
+        "try:\n"
+        "    first, second = (1,)\n"
+        "except ValueError:\n"
+        "    core = 'runtime'\n",
+        id="failed-unpacking",
+    ),
+    pytest.param(
+        "import inspect\n"
+        "try:\n"
+        "    spec: inspect.getargspec\n"
+        "except AttributeError:\n"
+        "    core = 'runtime'\n",
+        id="failed-annotation",
+    ),
+    pytest.param(
+        "import inspect\n"
+        "try:\n"
+        "    try:\n"
+        "        inspect.getargspec\n"
+        "    except ValueError:\n"
+        "        pass\n"
+        "except AttributeError:\n"
+        "    core = 'runtime'\n",
+        id="inner-handler-does-not-match",
+    ),
+    pytest.param(
+        "def probe():\n"
+        "    raise KeyError\n"
+        "try:\n"
+        "    try:\n"
+        "        probe()\n"
+        "    except ValueError:\n"
+        "        pass\n"
+        "except Exception:\n"
+        "    core = 'runtime'\n",
+        id="helper-failure-passes-inner-handler",
+    ),
+    pytest.param(
+        "import inspect\n"
+        "core = 'runtime'\n"
+        "try:\n"
+        "    inspect.getargspec\n"
+        "    del core\n"
+        "except AttributeError:\n"
+        "    pass\n",
+        id="failure-before-deletion",
+    ),
+    pytest.param(
+        "import inspect\n"
+        "core = 'runtime'\n"
+        "def probe():\n"
+        "    global core\n"
+        "    inspect.getargspec\n"
+        "    del core\n"
+        "try:\n"
+        "    probe()\n"
+        "except AttributeError:\n"
+        "    pass\n",
+        id="helper-fails-before-deletion",
+    ),
+    pytest.param(
+        "import contextlib\n"
+        "core = 'runtime'\n"
+        "with contextlib.suppress(ValueError):\n"
+        "    int('x')\n"
+        "    del core\n",
+        id="suppressed-failure-before-deletion",
+    ),
+    pytest.param(
+        "ready = False\n"
+        "for step in range(3):\n"
+        "    if ready:\n"
+        "        core = 'runtime'\n"
+        "    ready = True\n",
+        id="second-pass-of-for",
+    ),
+    pytest.param(
+        "again = True\n"
+        "ready = False\n"
+        "while again:\n"
+        "    if ready:\n"
+        "        core = 'runtime'\n"
+        "        again = False\n"
+        "    ready = True\n",
+        id="second-pass-of-while",
+    ),
+    pytest.param(
+        "enabled = True\n"
+        "unused = [enabled := False for _ in ()]\n"
+        "if enabled:\n"
+        "    core = 'runtime'\n",
+        id="empty-comprehension-assigns-nothing",
+    ),
+    pytest.param(
+        "flag = False\n"
+        "unused = [(core := 'runtime') for flag in (True,) if flag]\n",
+        id="comprehension-variable-hides-flag",
+    ),
+    pytest.param(
+        "import collections\n"
+        "pending = ((core := 'runtime') for _ in (1,))\n"
+        "collections.deque(pending, maxlen=0)\n",
+        id="generator-handed-to-a-consumer",
+    ),
+    pytest.param(
+        "def configure():\n"
+        "    global core\n"
+        "    core = 'runtime'\n"
+        "callbacks = [configure]\n"
+        "for callback in callbacks:\n"
+        "    callback()\n",
+        id="helper-called-from-a-list",
+    ),
+    pytest.param(
+        "def now(function):\n"
+        "    function()\n"
+        "    return function\n"
+        "@now\n"
+        "def configure():\n"
+        "    global core\n"
+        "    core = 'runtime'\n",
+        id="helper-called-by-its-decorator",
+    ),
+    pytest.param(
+        "def keep(function):\n"
+        "    return lambda: None\n"
+        "core = 'runtime'\n"
+        "@keep\n"
+        "def clear():\n"
+        "    global core\n"
+        "    del core\n"
+        "clear()\n",
+        id="decorator-replaces-the-deleting-helper",
+    ),
+    pytest.param(
+        "class Config:\n"
+        "    def setup(self):\n"
+        "        global core\n"
+        "        core = 'runtime'\n"
+        "Config().setup()\n",
+        id="method",
+    ),
+    pytest.param(
+        "class Config:\n"
+        "    global core\n"
+        "    core = 'runtime'\n",
+        id="class-suite-global",
+    ),
+    pytest.param(
+        "marks = False\n"
+        "def check(*marks):\n"
+        "    global core\n"
+        "    if marks:\n"
+        "        core = 'runtime'\n"
+        "check(1)\n",
+        id="variadic-parameter-hides-flag",
+    ),
+    pytest.param(
+        "flags = {'run': False}\n"
+        "def enable():\n"
+        "    flags['run'] = True\n"
+        "for step in (enable,):\n"
+        "    step()\n"
+        "if flags['run']:\n"
+        "    core = 'runtime'\n",
+        id="mapping-changed-by-an-indirect-call",
+    ),
+    pytest.param(
+        "inner = {'run': False}\n"
+        "flags = {'inner': inner}\n"
+        "inner['run'] = True\n"
+        "if flags['inner']['run']:\n"
+        "    core = 'runtime'\n",
+        id="mapping-read-through-its-holder",
+    ),
+    pytest.param("globals().update(core='runtime')\n", id="namespace-update"),
+    pytest.param("vars()['core'] = 'runtime'\n", id="vars"),
+    pytest.param("exec(\"core = 'runtime'\")\n", id="exec"),
+    pytest.param(
+        "import sys\n"
+        "sys.modules[__name__].core = 'runtime'\n",
+        id="module-object-attribute",
+    ),
+    pytest.param(
+        "import sample\n"
+        "sample.core = 'runtime'\n",
+        id="attribute-set-on-the-package",
+    ),
+    pytest.param(
+        "import sample\n"
+        "setattr(sample, 'core', 'runtime')\n",
+        id="setattr-on-the-package",
+    ),
+    pytest.param(
+        "def clear():\n"
+        "    global core\n"
+        "    del core\n"
+        "pending = (clear() for _ in (1,))\n"
+        "core = 'first'\n"
+        "list(pending)\n"
+        "core = 'second'\n"
+        "list(pending)\n",
+        id="spent-generator-deletes-nothing",
+    ),
+    pytest.param(
+        "ready = False\n"
+        "match 1:\n"
+        "    case value if (ready := True) and False:\n"
+        "        pass\n"
+        "    case _:\n"
+        "        if ready:\n"
+        "            core = 'runtime'\n",
+        id="false-guard-falls-through",
+    ),
+    pytest.param("count: (core := int) = 1\n", id="assignment-in-annotation"),
+    pytest.param(
+        "try:\n"
+        "    from ._speedups import setup\n"
+        "except ImportError:\n"
+        "    def setup():\n"
+        "        global core\n"
+        "        core = 'runtime'\n"
+        "setup()\n",
+        id="helper-defined-only-in-the-fallback",
+    ),
+    pytest.param(
+        "import sys\n"
+        "def configure():\n"
+        "    pass\n"
+        "if len(sys.argv) < 99:\n"
+        "    def configure():\n"
+        "        global core\n"
+        "        core = 'runtime'\n"
+        "configure()\n",
+        id="helper-redefined-on-one-path",
+    ),
+    pytest.param(
+        "def configure():\n"
+        "    global core\n"
+        "    core = 'runtime'\n"
+        "class Hooks:\n"
+        "    run = configure\n"
+        "Hooks.run()\n",
+        id="helper-called-through-a-class-attribute",
+    ),
+    pytest.param(
+        "def configure():\n"
+        "    global core\n"
+        "    core = 'runtime'\n"
+        "steps = [configure for _ in (1,)]\n"
+        "steps[0]()\n",
+        id="helper-collected-by-a-comprehension",
+    ),
+    pytest.param(
+        "def configure():\n"
+        "    global core\n"
+        "    core = 'runtime'\n"
+        "table = {'first': configure}\n"
+        "table[str(2)] = print\n"
+        "table['first']()\n",
+        id="helper-kept-in-a-changed-mapping",
+    ),
+]
+
+# Python leaves `core` unbound after importing each of these.
+_UNBOUND = [
+    pytest.param(
+        "try:\n"
+        "    ready = True\n"
+        "except Exception:\n"
+        "    core = 'unreachable'\n",
+        id="suite-cannot-fail",
+    ),
+    pytest.param(
+        "import contextlib\n"
+        "with contextlib.suppress(ValueError):\n"
+        "    int('x')\n"
+        "    other = 'skipped'\n",
+        id="suppressed-failure-binds-nothing",
+    ),
+    pytest.param(
+        "ready = False\n"
+        "for step in range(3):\n"
+        "    if ready:\n"
+        "        core = 'unreachable'\n",
+        id="flag-never-set-in-loop",
+    ),
+    pytest.param("unused = [(core := 'unreachable') for _ in ()]\n", id="empty-comprehension"),
+    pytest.param(
+        "def configure():\n"
+        "    global core\n"
+        "    core = 'runtime'\n"
+        "callbacks = [configure]\n",
+        id="helper-listed-but-never-called",
+    ),
+    pytest.param(
+        "class Config:\n"
+        "    core = 'class attribute'\n",
+        id="class-suite-local",
+    ),
+    pytest.param(
+        "flags = {'run': False}\n"
+        "def enable():\n"
+        "    flags['run'] = True\n"
+        "if flags['run']:\n"
+        "    core = 'unreachable'\n",
+        id="mapping-helper-never-called",
+    ),
+    pytest.param("found = globals().get('core')\n", id="namespace-read"),
+    pytest.param(
+        "try:\n"
+        "    from ._speedups import setup\n"
+        "except ImportError:\n"
+        "    def setup():\n"
+        "        global other\n"
+        "        other = 'runtime'\n"
+        "setup()\n",
+        id="fallback-helper-binds-another-name",
+    ),
+]
+
+
+@pytest.mark.parametrize("initializer", _PACKAGE_VALUES)
+def test_indirectly_reached_package_value_keeps_readers(sample, initializer):
+    _make_py(sample, "__init__.py", _MEASURED + initializer)
+    _compare_readers(
+        sample, "from sample import core\n",
+        ["__init__.py"], {"__init__.py": 6, "core.py": 0},
+    )
+
+
+@pytest.mark.parametrize("initializer", _UNBOUND)
+def test_unreached_binding_leaves_child_as_target(sample, initializer):
+    _make_py(sample, "__init__.py", _MEASURED + initializer)
+    _compare_readers(
+        sample, "from sample import core\ncore.item()\n",
+        ["core.py"], {"__init__.py": 0, "core.py": 6},
+    )
+
+
+@pytest.mark.parametrize("first, target, initializer_count", [
+    ("from . import leaf\n", "__init__.py", 6),
+    ("", "core.py", 0),
+])
+def test_sibling_may_already_have_loaded_the_child(sample, first, target, initializer_count):
+    # Only the first load of a child installs it on the package. Once leaf.py
+    # has loaded it, the later import leaves the replacement value in place.
+    _make_py(sample, "leaf.py", "import sample.core\n")
+    _make_py(sample, "__init__.py", (
+        f"{_MEASURED}{first}"
+        "core = 'replacement'\n"
+        "import sample.core\n"
+    ))
+    _write_readers(sample, "from sample import core\n")
+    for threshold in (9, 5):
+        report = assess_codebase(sample, thresholds={"hub_fan_in_warning": threshold})
+        modules = {m.path: m for m in report.module_metrics}
+        assert modules["__init__.py"].fan_in == initializer_count
+        for i in range(6):
+            assert modules[f"read{i}.py"].imports == [target]
+        hubs = [
+            f.module_path for f in report.findings
+            if f.category == AssessmentCategory.hub_dependency
+        ]
+        assert hubs == ([] if threshold == 9 else [target])
