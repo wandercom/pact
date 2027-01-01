@@ -18,11 +18,9 @@ import json
 import logging
 import os
 import re
-from collections.abc import Mapping, Sequence
-from types import UnionType
-from typing import Annotated, Any, Literal, TypeAliasType, TypeVar, Union, get_args, get_origin
+from typing import TypeVar
 
-from pydantic import AliasChoices, AliasPath, BaseModel, Json, ValidationError
+from pydantic import BaseModel, ValidationError
 from pydantic_core import PydanticUndefined
 
 from pact.budget import BudgetExceeded, BudgetTracker
@@ -41,6 +39,13 @@ _DEFAULT_MAX_TOKENS_CAP = 32768
 
 
 _TOOL_CHOICE_UNSUPPORTED_MARKER = "tool_choice"
+
+# A closing quote and the next opening quote can be separated by more
+# than a comma, e.g. "required": false, "validators" or ["a"], ["b"].
+# json.loads remains responsible for validating the intervening syntax.
+_JSON_BETWEEN_QUOTES = (
+    r"(?=\s*[:,}\]])(?:[\s,:{}\[\]0-9.eE+-]|true|false|null|NaN|Infinity)*[\[,:{]\s*"
+)
 
 
 class AnthropicBackend:
@@ -200,85 +205,191 @@ class AnthropicBackend:
         return "\n".join(lines)
 
     @classmethod
-    def _input_types(cls, *annotations):
-        """Expand alternatives without running any of the model's validators."""
-        for annotation in annotations:
-            if isinstance(annotation, TypeAliasType):
-                yield from cls._input_types(annotation.__value__)
-            elif getattr(annotation, "__pydantic_root_model__", False):
-                yield from cls._input_types(annotation.model_fields["root"].rebuild_annotation())
-            elif get_origin(annotation) is Annotated:
-                inner, *metadata = get_args(annotation)
-                if any(isinstance(m, Json) for m in metadata):
-                    yield str
-                else:
-                    yield from cls._input_types(inner)
-            elif get_origin(annotation) in (Union, UnionType):
-                yield from cls._input_types(*get_args(annotation))
+    def _input_types(cls, schemas, definitions):
+        """Follow Pydantic's resolved aliases without invoking any validators."""
+        for schema in schemas:
+            if isinstance(schema, tuple):  # A union branch can have a label.
+                schema = schema[0]
+            kind = schema["type"]
+            if kind == "definitions":
+                definitions.update((d["ref"], d) for d in schema["definitions"])
+                children = [schema["schema"]]
+            elif kind == "definition-ref":
+                children = [definitions[schema["schema_ref"]]]
+            elif kind == "union":
+                children = schema["choices"]
+            elif kind == "tagged-union":
+                children = schema["choices"].values()
+            elif kind == "json-or-python":
+                children = [schema["json_schema"]]
+            elif kind == "lax-or-strict":
+                children = [schema["lax_schema"]]
+            elif kind == "nullable":
+                children = [schema["schema"], {"type": "none"}]
+            elif kind == "model" and schema.get("root_model"):
+                children = [schema["schema"]]
+            elif "schema" in schema and kind not in ("model", "dataclass", "json"):
+                # Defaults and before/after/wrap validators.
+                children = [schema["schema"]]
             else:
-                yield annotation
-
-    @staticmethod
-    def _model_fields(model, data):
-        """Follow validation aliases while keeping the original input keys."""
-        config = model.model_config
-        by_name = config.get("validate_by_name", config.get("populate_by_name", False))
-        for name, field in model.model_fields.items():
-            alias = field.validation_alias if config.get("validate_by_alias", True) else None
-            if alias is None:
-                keys = (name,)
-            else:
-                keys = alias.choices if isinstance(alias, AliasChoices) else (alias,)
-                if by_name:
-                    keys = (*keys, name)
-            for key in keys:
-                if isinstance(key, str) and key in data:
-                    yield [key], field.rebuild_annotation()
-                    break
-                if isinstance(key, AliasPath) and (
-                    key.search_dict_for_path(data) is not PydanticUndefined
-                ):
-                    yield key.path, field.rebuild_annotation()
-                    break
+                yield schema
+                continue
+            yield from cls._input_types(children, definitions)
 
     @classmethod
-    def _coerce_fields(cls, data, *annotations, paths=()):
+    def _decode_container(cls, data: str, escaped: str | None):
+        """Only a required container can consume escaped delimiter hints."""
+        text = data
+        if escaped is not None and escaped != data:
+            # Misquoted delimiters can form a valid JSON string, e.g.
+            # "required': false, 'validators". Only split escaped pairs.
+            def delimiters(match: re.Match) -> str:
+                start, end = match.span()
+                if escaped[start] == escaped[end - 1] == '"':
+                    return escaped[start:end]
+                return match[0]
+
+            text = re.sub(rf"'{_JSON_BETWEEN_QUOTES}'", delimiters, data)
+
+        parsed = cls._repair_json(text)
+        if parsed is None and text != data:
+            text = data
+            parsed = cls._repair_json(text)
+        hints = None
+        if parsed is not None and text.count(r"\'") >= 2:
+            # A second spelling records which apostrophes were escaped,
+            # without changing the value passed to any text consumer.
+            hints = cls._repair_json(text, nested=True)
+        return parsed, hints
+
+    @staticmethod
+    def _path_value(data, path):
+        """A null leaf is present, but a string is never an indexable parent."""
+        for key in path:
+            if not isinstance(data, (list, dict)):
+                return PydanticUndefined
+            try:
+                data = data[key]
+            except (KeyError, IndexError, TypeError):
+                return PydanticUndefined
+        return data
+
+    @classmethod
+    def _model_fields(cls, model, data, escaped, definitions):
+        """Find each field's input path, schema and value in alias priority order."""
+        config = model.get("config", {})
+        if model["type"] in ("model", "dataclass"):
+            model = next(cls._input_types([model["schema"]], definitions))
+        fields = model.get("fields", {})
+        if isinstance(fields, list):  # Dataclass fields carry their own names.
+            fields = {field["name"]: field for field in fields}
+        by_name = config.get("validate_by_name", config.get("populate_by_name", False))
+        by_alias = config.get("validate_by_alias", True)
+        direct = {}
+        pending = []
+        for name, field in fields.items():
+            alias = field.get("validation_alias") if by_alias else None
+            if alias is None:
+                paths = [[name]]
+            else:
+                # Core schemas represent AliasPath as a list and AliasChoices
+                # as a list of paths, including one-element name alternatives.
+                if isinstance(alias, str):
+                    paths = [[alias]]
+                else:
+                    paths = alias if isinstance(alias[0], list) else [alias]
+                if by_name:
+                    paths = [*paths, [name]]
+            choices = [path for path in paths if path[0] in data]
+            if not choices:
+                continue
+            node = field["schema"]
+            if len(choices[0]) == 1:
+                key = choices[0][0]
+                direct.setdefault(key, []).append(node)
+                yield choices[0], node, data[key]
+            else:
+                pending.append((choices, node))
+
+        # Probe encoded parents using the same rules as the final walk. A
+        # parent declared as text must stay text, so a later alias can win.
+        for choices, node in pending:
+            for path in choices:
+                value = cls._path_value(data, path)
+                if value is PydanticUndefined:
+                    key, *rest = path
+                    parent = cls._coerce_value(
+                        data[key], direct.get(key, ()), definitions,
+                        paths=[(rest, {"type": "any"})],
+                        escaped=escaped.get(key) if escaped is not None else None,
+                    )
+                    value = cls._path_value(parent, rest)
+                    if value is PydanticUndefined:
+                        continue
+                yield path, node, value
+                break
+
+    @classmethod
+    def _coerce_fields(cls, data, model: type[BaseModel]):
+        """Use the caller's compiled types, including bound generic aliases."""
+        return cls._coerce_value(data, [model.__pydantic_core_schema__], {})
+
+    @classmethod
+    def _coerce_value(cls, data, schemas, definitions, paths=(), escaped=None):
         """Decode only containers required by the tool's declared input types.
 
         A union or a shared alias can give one input several possible types.
         Carry all of them down the tree, along with any unfinished alias paths.
         """
-        if not isinstance(data, (str, list, dict)):
+        if not (schemas or paths) or not isinstance(data, (str, list, dict)):
             return data
 
         arrays = []
         models = []
         mappings = []
-        for annotation in cls._input_types(*annotations):
-            origin = get_origin(annotation) or annotation
-            args = get_args(annotation)
-            if origin in (Any, object):
-                return data
-            if isinstance(origin, type) and issubclass(origin, BaseModel):
-                models.append(origin)
-            elif isinstance(origin, type) and issubclass(origin, Mapping):
-                mappings.append(args[1] if len(args) == 2 else Any)
-            elif origin in (list, tuple, set, frozenset, Sequence):
-                arrays.append(args)
-            elif isinstance(data, str) and origin not in (int, float, bool, type(None)):
-                # Text wins over a container alternative, including in unions.
-                if origin is not Literal or data in args:
+        for schema in cls._input_types(schemas, definitions):
+            kind = schema["type"]
+            if kind == "any":
+                # Other fields can still require items of a native parent.
+                if isinstance(data, str) or not paths:
+                    return data
+            elif kind in ("model", "typed-dict", "dataclass"):
+                models.append(schema)
+            elif kind == "dict" or "values_schema" in schema:
+                mappings.append(schema.get("values_schema", {"type": "any"}))
+            elif "items_schema" in schema or kind in ("list", "tuple", "set", "frozenset"):
+                arrays.append(schema)
+            elif isinstance(data, str):
+                # A literal or enum can claim specific JSON-looking strings.
+                if kind == "literal":
+                    if data in schema["expected"]:
+                        return data
+                elif kind == "enum":
+                    if any(member.value == data for member in schema["members"]):
+                        return data
+                elif kind not in (
+                    "int", "float", "bool", "none", "decimal", "uuid",
+                    "date", "datetime", "time", "timedelta",
+                ):
                     return data
 
         if not (arrays or models or mappings or paths):
             return data
         if isinstance(data, str):
             text = data.strip()
-            want_list = bool(arrays) and text.startswith("[")
-            want_object = bool(models or mappings) and text.startswith("{")
+            want_list = text.startswith("[") and (
+                arrays or any(isinstance(path[0], int) for path, _ in paths)
+            )
+            want_object = text.startswith("{") and (
+                models or mappings or any(isinstance(path[0], str) for path, _ in paths)
+            )
             if not (want_list or want_object):
                 return data
-            parsed = cls._repair_json(text)
+            # Only now can an escaped apostrophe from the enclosing JSON
+            # string act as a delimiter. Text fields keep the literal spelling.
+            parsed, escaped = cls._decode_container(
+                text, escaped.strip() if escaped is not None else None,
+            )
             if parsed is None:
                 return data
             data = parsed
@@ -286,54 +397,64 @@ class AnthropicBackend:
         if isinstance(data, dict) and models:
             paths = list(paths)
             for model in models:
-                selected = list(cls._model_fields(model, data))
-                # A literal tag can rule out a branch with different field types.
-                if len(models) > 1 and any(
-                    len(path) == 1 and get_origin(field_type) is Literal
-                    and data[path[0]] not in get_args(field_type)
-                    for path, field_type in selected
-                ):
-                    continue
-                paths.extend(selected)
+                selected = []
+                for path, field, value in cls._model_fields(model, data, escaped, definitions):
+                    # A literal tag can rule out a branch with different field types.
+                    if len(models) > 1 and all(
+                        node["type"] == "literal" and value not in node["expected"]
+                        for node in cls._input_types([field], definitions)
+                    ):
+                        break
+                    selected.append((path, field))
+                else:
+                    paths.extend(selected)
 
         # An alias may pass through a mapping or a list before reaching its field.
         fields = {}
         nested = {}
-        for path, annotation in paths:
+        for path, schema in paths:
             key, *rest = path
             if isinstance(data, list) and isinstance(key, int) and key < 0:
                 key += len(data)
             if rest:
-                nested.setdefault(key, []).append((rest, annotation))
+                nested.setdefault(key, []).append((rest, schema))
             else:
-                fields.setdefault(key, []).append(annotation)
+                fields.setdefault(key, []).append(schema)
 
         if isinstance(data, list) and (arrays or paths):
-            def item_type(args, index):
-                if not args:
-                    return Any
-                if len(args) == 1 or args[-1] is Ellipsis:
-                    return args[0]
-                return args[index] if index < len(args) else Any
+            def item_type(array, index):
+                items = array.get("items_schema", {"type": "any"})
+                if not isinstance(items, list):
+                    return items
+                # Fixed tuples can have a different type at each index.
+                variadic = array.get("variadic_item_index")
+                if variadic is not None and index >= variadic:
+                    index = max(variadic, index - len(data) + len(items))
+                if index < len(items):
+                    return items[index]
+                return array.get("extra_schema", {"type": "any"})
 
             return [
-                cls._coerce_fields(
-                    item, *(item_type(args, i) for args in arrays),
-                    *fields.get(i, ()), paths=nested.get(i, ()),
+                cls._coerce_value(
+                    item, [*(item_type(array, i) for array in arrays), *fields.get(i, ())],
+                    definitions, paths=nested.get(i, ()),
+                    escaped=escaped[i] if escaped is not None else None,
                 )
                 for i, item in enumerate(data)
             ]
         if isinstance(data, dict) and (models or mappings or paths):
             return {
-                key: cls._coerce_fields(
-                    item, *mappings, *fields.get(key, ()), paths=nested.get(key, ()),
+                key: cls._coerce_value(
+                    item, [*mappings, *fields.get(key, ())], definitions,
+                    paths=nested.get(key, ()),
+                    escaped=escaped.get(key) if escaped is not None else None,
                 )
                 for key, item in data.items()
             }
         return data
 
     @staticmethod
-    def _repair_json(s: str):
+    def _repair_json(s: str, *, nested: bool = False):
         """Repair only delimiters, keeping punctuation inside strings intact."""
         try:
             return json.loads(s)
@@ -343,12 +464,16 @@ class AnthropicBackend:
             # Syntax repair cannot fix a decoder depth or number limit.
             return None
 
-        # Match whole tokens, consuming escapes in pairs. A mismatched
-        # quote can end a token at a separator, even across nested arrays.
+        # Match whole tokens. A quoted string in an encoded child belongs
+        # to that child, even if it contains what looks like an item break.
         double = r'"(?:\\.|[^"\\])*"'
-        mixed = r"""["'](?:\\.|[^"'\\])*["']"""
-        apostrophes = r"""["'](?:\\.|[^"'\\]|'(?!\s*[:,}\]]))*["']"""
-        separator = r"(?=\s*[:,}\]])"
+        inner = r"""[{\[,:]\s*\\["'](?:\\[^"']|[^"\\])*\\["'](?=\s*[:,}\]])"""
+        char = rf"""(?>{inner}|\\.|[^"'\\])"""
+        separator = r"[:,}\]]"
+        mixed = rf"""["'](?:{char}|'(?!\s*{separator}))*["']"""
+        # Allow punctuation after an apostrophe in prose, but never join
+        # adjacent items or skip across the next container delimiter.
+        prose = rf'''"(?:{char}|'(?!{_JSON_BETWEEN_QUOTES}'))*"'''
         trailing = r",\s*(?=[}\]])"
 
         def repair(match: re.Match) -> str:
@@ -362,16 +487,12 @@ class AnthropicBackend:
                 return token
             body = token[1:-1]
             if r"\'" in body:
-                # Escaped delimiters in a stringified container belong to
-                # the next JSON layer. Leave existing escape pairs alone.
-                replacement = r'\"' if body.lstrip().startswith(("[", "{")) else "'"
+                replacement = r'\"' if nested and match["sep"] != ":" else "'"
                 body = re.sub(r"\\.", lambda m: replacement if m[0] == r"\'" else m[0], body)
             return '"' + body + '"'
 
-        # Try trailing commas alone first. If quotes are mixed, avoid
-        # pairing a delimiter with the matching quote of a later item.
-        for pattern in (double, mixed, f"{double}|{apostrophes}"):
-            tokens = rf"""(?:{pattern}){separator}|{trailing}|["']"""
+        for pattern in (double, mixed, f"{prose}|{mixed}"):
+            tokens = rf"""(?:{pattern})(?=\s*(?P<sep>{separator}))|{trailing}|["']"""
             try:
                 return json.loads(re.sub(tokens, repair, s))
             except (RecursionError, ValueError):
