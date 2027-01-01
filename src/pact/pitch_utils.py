@@ -5,6 +5,7 @@ format_pitch_summary() is the single source of truth for pitch display.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from pact.schemas_shaping import ShapingPitch
@@ -55,29 +56,41 @@ def format_pitch_summary(pitch: ShapingPitch) -> str:
     return "\n".join(lines)
 
 
-def build_pitch_context_for_handoff(pitch: ShapingPitch) -> str:
-    """Build pitch context string for render_handoff_brief()."""
-    sections = [f"Appetite: {pitch.appetite}"]
+def _breadboard_item(label: str, description: str | None) -> str:
+    """Format a place, action, or flow with its optional description."""
+    desc = f" — {description}" if description else ""
+    return f"  - {label}{desc}"
 
-    if pitch.solution_breadboard and pitch.solution_breadboard.places:
+
+def build_pitch_context_for_handoff(pitch: ShapingPitch) -> str:
+    """Build shaping context for decomposition and handoff briefs."""
+    sections = [f"Appetite: {pitch.appetite}", f"Problem: {pitch.problem}"]
+
+    breadboard = pitch.solution_breadboard
+    if breadboard and (
+        breadboard.places or breadboard.affordances or breadboard.connections
+    ):
         sections.append("")
         sections.append("Breadboard:")
-        for place in pitch.solution_breadboard.places:
-            desc = f" — {place.description}" if place.description else ""
-            sections.append(f"  - {place.name}{desc}")
-        if pitch.solution_breadboard.connections:
+        for place in breadboard.places:
+            sections.append(_breadboard_item(place.name, place.description))
+        if breadboard.affordances:
+            sections.append("Affordances:")
+            for action in breadboard.affordances:
+                sections.append(_breadboard_item(action.name, action.description))
+        if breadboard.connections:
             sections.append("Flows:")
-            for conn in pitch.solution_breadboard.connections:
-                sections.append(
-                    f"  - {conn.from_place} -> {conn.to_place} ({conn.affordance})"
-                )
+            for conn in breadboard.connections:
+                flow = f"{conn.from_place} -> {conn.to_place} ({conn.affordance})"
+                sections.append(_breadboard_item(flow, conn.description))
 
     if pitch.rabbit_holes:
         sections.append("")
         sections.append("Rabbit Holes:")
         for rh in pitch.rabbit_holes:
             status = f" [{rh.status}]" if rh.status else ""
-            sections.append(f"  - {rh.description}{status}")
+            mitigation = f" — Mitigation: {rh.mitigation}" if rh.mitigation else ""
+            sections.append(f"  - {rh.description}{status}{mitigation}")
 
     if pitch.no_gos:
         sections.append("")
@@ -85,4 +98,34 @@ def build_pitch_context_for_handoff(pitch: ShapingPitch) -> str:
         for ng in pitch.no_gos:
             sections.append(f"  - {ng}")
 
-    return "\n".join(sections)
+    region_map = pitch.solution_region_map
+    if region_map and (region_map.regions or region_map.annotations):
+        sections.append("")
+        sections.append("Region Map:")
+        for name, responsibilities in region_map.regions.items():
+            details = f": {', '.join(responsibilities)}" if responsibilities else ""
+            sections.append(f"  - {name}{details}")
+        if region_map.annotations:
+            sections.append(f"  Annotations: {region_map.annotations}")
+
+    fit = pitch.fit_check
+    if fit:
+        verdict = "fits" if fit.fits else "does not fit"
+        sections.append("")
+        sections.append(f"Fit Check: Solution {verdict} the {fit.appetite} appetite")
+        if fit.notes:
+            sections.append(f"  Notes: {fit.notes}")
+
+    # Claude Code passes the prompt as a process argument, which cannot contain NUL.
+    context = "\n".join(sections)
+    if "\x00" not in context:
+        return context
+
+    # Mark escaped pitches so a lone NUL differs from a literal escape.
+    # Double only backslash runs that can become part of a NUL escape.
+    notation = (
+        r"In this pitch, read each \\ before u0000 as one backslash "
+        r"and a remaining \u0000 as NUL."
+    )
+    escaped = re.sub(r"(?<!\\)(\\+)(?=\x00|u0000)", r"\1\1", context)
+    return notation + "\n" + escaped.replace("\x00", r"\u0000")
