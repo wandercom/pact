@@ -79,6 +79,7 @@ from pact.config import (
     load_project_config,
     resolve_environment,
 )
+from pact.contracts import ContractMap
 from pact.schemas import (
     CertificationArtifact,
     ComponentContract,
@@ -632,9 +633,19 @@ class ProjectManager:
         either the old or the new file — never a partial write.
         """
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(text)
-        os.replace(tmp, path)
+        # Apply the existing access bits at creation, before writing any data.
+        try:
+            mode = path.stat().st_mode & 0o777
+        except FileNotFoundError:
+            mode = 0o666
+        tmp = path.with_name(f".{uuid4().hex}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     # ── Run State ──────────────────────────────────────────────────
 
@@ -779,6 +790,99 @@ class ProjectManager:
 
     # ── Decomposition ──────────────────────────────────────────────
 
+    @contextlib.contextmanager
+    def _tree_lock(self):
+        """Serialize membership changes in the shared decomposition directory."""
+        fd = os.open(self._decomp_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    @property
+    def _component_ids_path(self) -> Path:
+        return self._decomp_dir / "component_ids.json"
+
+    def _read_component_ids(self) -> list[str] | None:
+        path = self._component_ids_path
+        try:
+            if path.is_file():
+                ids = json.loads(path.read_text())
+                if isinstance(ids, list):
+                    return [cid for cid in ids if isinstance(cid, str)]
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def _remember_contract_ids(self, ids: set[str]) -> set[str]:
+        """Keep published contract names independent of the replaceable tree."""
+        path = self._decomp_dir / "contract_ids.json"
+
+        def read() -> set[str] | None:
+            if not path.exists():
+                return set()
+            if path.is_file():
+                data = json.loads(path.read_text())
+                if isinstance(data, dict) and data.keys() == {"pact_contract_ids"}:
+                    names = data["pact_contract_ids"]
+                    if isinstance(names, list) and all(isinstance(n, str) for n in names):
+                        return set(names)
+            return None  # An unrelated artifact must not be overwritten.
+
+        cached: set[str] = set()
+        try:
+            existing = read()
+            if existing is None:
+                return cached
+            cached = existing
+            if ids <= cached or path.is_symlink():
+                return cached
+            self._decomp_dir.mkdir(parents=True, exist_ok=True)
+            with self._tree_lock():
+                # Merge with any publisher that finished while we waited.
+                current = read()
+                if current is None:
+                    return cached
+                # Case-insensitive saves can reuse an existing spelling.
+                # Persist only names the directory scan would actually load.
+                cached = current
+                additions = (ids - cached).intersection(os.listdir(self._visible_contracts_dir))
+                if additions:
+                    cached.update(additions)
+                    text = json.dumps({"pact_contract_ids": sorted(cached)})
+                    self._atomic_write_text(path, text)
+                return cached
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not cache contract IDs for %s: %s", path, exc)
+            return cached
+
+    def _tree_component_ids(self) -> list[str] | None:
+        try:
+            tree = self.load_tree() if self.tree_path.is_file() else None
+        except (OSError, ValueError):
+            return None
+        return list(tree.nodes) if tree is not None else None
+
+    def _load_component_ids(self) -> list[str]:
+        """Remember the latest readable tree, including pre-membership projects."""
+        if not self._decomp_dir.is_dir():
+            return []
+        try:
+            with self._tree_lock():
+                ids = self._tree_component_ids()
+                cached = self._read_component_ids()
+                if ids is None:
+                    return cached or []
+                if ids != cached:
+                    self._atomic_write_text(self._component_ids_path, json.dumps(ids))
+                return ids
+        except OSError as exc:
+            # Read-only projects can still resolve against the live tree.
+            logger.warning("Could not cache component IDs for %s: %s", self.tree_path, exc)
+            ids = self._tree_component_ids()
+            return ids if ids is not None else (self._read_component_ids() or [])
+
     def save_tree(self, tree: DecompositionTree) -> None:
         self._decomp_dir.mkdir(parents=True, exist_ok=True)
         document = tree.model_dump(mode="json")
@@ -794,7 +898,26 @@ class ProjectManager:
                 recorded = results.model_dump(mode="json", exclude=absent)
                 recorded["_pact_observation_fields_preserved"] = True
                 document["nodes"][component_id]["test_results"] = recorded
-        self.tree_path.write_text(json.dumps(document, indent=2, ensure_ascii=False))
+        text = json.dumps(document, indent=2, ensure_ascii=False)
+        ids = list(tree.nodes)
+        with self._tree_lock():
+            # Publish membership first so a new tree never lacks its fallback.
+            previous = self._read_component_ids()
+            try:
+                if previous != ids:
+                    self._atomic_write_text(self._component_ids_path, json.dumps(ids))
+                self._atomic_write_text(self.tree_path.resolve(), text)
+            except BaseException:
+                # Either rename may already have happened. Match whichever tree
+                # is visible, retaining the old fallback if it is unavailable.
+                current = self._tree_component_ids()
+                restore = previous if current is None else current
+                if restore != self._read_component_ids():
+                    if restore is None:
+                        self._component_ids_path.unlink(missing_ok=True)
+                    else:
+                        self._atomic_write_text(self._component_ids_path, json.dumps(restore))
+                raise
 
     def load_tree(self) -> DecompositionTree | None:
         if not self.tree_path.exists():
@@ -938,7 +1061,9 @@ class ProjectManager:
     def save_contract(self, contract: ComponentContract) -> Path:
         d = self.contract_dir(contract.component_id)
         path = d / "interface.json"
-        path.write_text(contract.model_dump_json(indent=2))
+        self._atomic_write_text(path.resolve(), contract.model_dump_json(indent=2))
+        if d.parent == self._visible_contracts_dir:
+            self._remember_contract_ids({d.name})
         from pact.interface_stub import render_stub, render_stub_ts, render_stub_js, render_stub_rust
         _stub_ext_map = {"typescript": ".ts", "javascript": ".js", "rust": ".rs"}
         _stub_fn_map = {"typescript": render_stub_ts, "javascript": render_stub_js, "rust": render_stub_rust}
@@ -955,23 +1080,33 @@ class ProjectManager:
 
     def load_contract(self, component_id: str) -> ComponentContract | None:
         path = self._visible_contracts_dir / component_id / "interface.json"
-        if not path.exists():
-            return None
         try:
+            if not path.is_file():
+                return None
             return ComponentContract.model_validate_json(path.read_text())
         except Exception:
             # Corrupted (half-written) — treat as missing
             return None
 
     def load_all_contracts(self) -> dict[str, ComponentContract]:
-        contracts = {}
-        if not self._visible_contracts_dir.exists():
-            return contracts
-        for d in self._visible_contracts_dir.iterdir():
+        contracts = ContractMap()
+        contracts.known_ids.update(self._load_component_ids())
+        for d in self._visible_contracts_dir.glob("*"):
             if d.is_dir():
+                # Certification can create empty directories for unrelated names.
+                interface = d / "interface.json"
+                if interface.exists(follow_symlinks=False) or any((d / "history").glob("*.json")):
+                    contracts.known_ids.add(d.name)
                 c = self.load_contract(d.name)
                 if c:
                     contracts[d.name] = c
+            elif d.is_symlink():
+                # An offline legacy link may predate the cache. A corresponding
+                # suite distinguishes it from a link unrelated to a component.
+                suite = self._visible_tests_dir / d.name / "contract_test_suite.json"
+                if suite.is_file():
+                    contracts.known_ids.add(d.name)
+        contracts.known_ids.update(self._remember_contract_ids(set(contracts)))
         return contracts
 
     # ── Test Suites ────────────────────────────────────────────────

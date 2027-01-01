@@ -13,6 +13,7 @@ import logging
 from datetime import datetime
 from pathlib import Path
 
+from pact.contracts import known_component_ids, resolved_dependencies
 from pact.project import ProjectManager
 
 logger = logging.getLogger(__name__)
@@ -65,9 +66,10 @@ def generate_access_graph(
 
     # Build edges from dependency declarations
     edges = []
+    known_ids = known_component_ids(contracts)
     for cid, contract in contracts.items():
-        for dep_id in contract.dependencies:
-            if dep_id in contracts:
+        for dep_id in resolved_dependencies(cid, contract, known_ids):
+            if dep_id != cid and dep_id in contracts:
                 # Determine data tiers in flight from dependency's data_access
                 dep_contract = contracts[dep_id]
                 tiers = list(set(contract.data_access.reads) & set(dep_contract.data_access.writes))
