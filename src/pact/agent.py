@@ -681,29 +681,52 @@ def _read_context_file(path: Path) -> tuple[str, str, int] | None:
     return hashlib.sha256(data).hexdigest(), text, len(data)
 
 
-def _iter_context_file_paths(root: Path) -> Iterator[Path]:
+def _is_goodhart_test_dir(path: Path, pact_roots: Sequence[Path]) -> bool:
+    """Match tests/<component>/goodhart only at a Pact root, including case aliases."""
+    tests_dir = path.parent.parent
+    return (
+        path.name.casefold() == "goodhart"
+        and tests_dir.name.casefold() == "tests"
+        and any(tests_dir.parent.samefile(root) for root in pact_roots)
+    )
+
+
+def _iter_context_file_paths(root: Path, pact_roots: Sequence[Path]) -> Iterator[Path]:
+    # An explicit root can start inside a suite the walk would otherwise prune.
+    if any(_is_goodhart_test_dir(path, pact_roots) for path in (root, *root.parents)):
+        return
+
     for dirpath, dirnames, filenames in os.walk(root):
+        directory = Path(dirpath)
         dirnames[:] = [
             name
             for name in sorted(dirnames)
             if name not in SKIPPED_CONTEXT_DIRS
-            and not (Path(dirpath) / name).is_symlink()
+            and not _is_goodhart_test_dir(directory / name, pact_roots)
+            and not (directory / name).is_symlink()
         ]
         for filename in sorted(filenames):
-            yield Path(dirpath) / filename
+            yield directory / filename
 
 
 def _collect_context_files(
     cwd: Path,
-    roots: Sequence[ResolvedPath],
+    pact_project: ResolvedPath | None,
+    source_roots: Sequence[ResolvedPath],
     violations: list[dict[str, str]],
 ) -> list[ContextFile]:
     files: list[ContextFile] = []
     total_bytes = 0
     raw_candidates = 0
     workspace_root = cwd.resolve()
-    for root in roots:
-        for path in _iter_context_file_paths(root.resolved):
+    # Repair can also select tests/<component> directly from the workspace.
+    pact_roots = [workspace_root]
+    if pact_project:
+        pact_roots.append(pact_project.resolved)
+    for root in (pact_project, *source_roots):
+        if root is None:
+            continue
+        for path in _iter_context_file_paths(root.resolved, pact_roots):
             raw_candidates += 1
             if raw_candidates > MAX_CONTEXT_FILES:
                 violations.append(violation("context", f"context candidate files exceed MAX_CONTEXT_FILES={MAX_CONTEXT_FILES}"))
@@ -1400,8 +1423,7 @@ def _run_constrained_agent(
     allowed_roots = [pact_project.relative] if mode == "spec-author" and pact_project else [root.relative for root in source_roots]
     report["allowed_write_roots"] = allowed_roots
 
-    context_roots = [pact_project] if mode == "spec-author" and pact_project else [root for root in [pact_project, *source_roots] if root]
-    context_files = _collect_context_files(cwd, context_roots, violations)
+    context_files = _collect_context_files(cwd, pact_project, source_roots, violations)
     report["context"] = {
         "files": len(context_files),
         "bytes": sum(item.byte_count for item in context_files),
