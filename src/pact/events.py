@@ -83,10 +83,51 @@ class EventBus:
         self.linear = LinearClient(api_key=linear_api_key)
         self.git = GitManager(project_dir if _is_git_repo(project_dir) else None)
         self._project_dir = project_dir
+        self._audit_dir = project_config.audit_dir
         self._project_name = project_dir.name
 
         # Issue map for Linear: component_id -> linear_issue_id
         self._linear_issue_map: dict[str, str] = {}
+        self._linear_ledger: Path | None = None
+
+    def _linear_tree_path(self) -> Path:
+        from pact.project import ProjectManager
+
+        if self._audit_dir:
+            # Prefer the project-relative config. The audit CLI also accepts
+            # paths relative to its working directory.
+            audit_dir = Path(self._audit_dir)
+            for root in (self._project_dir / audit_dir, audit_dir):
+                path = ProjectManager(self._project_dir, audit_dir=root).tree_path
+                if path.exists():
+                    return path
+                if audit_dir.is_absolute():
+                    break
+        path = ProjectManager(self._project_dir).tree_path
+        if path.exists():
+            return path
+        return self._project_dir / ".pact" / "decomposition" / "tree.json"
+
+    def _linear_issue_id(self, component_id: str) -> str:
+        from pact.human.linear import load_linear_issue_map, load_linear_ledger
+
+        if not self.linear.configured:
+            return ""
+        if self._linear_team_id:
+            try:
+                if self._linear_ledger is not None:
+                    self._linear_issue_map = load_linear_ledger(self._linear_ledger)
+                else:
+                    path = self._linear_tree_path()
+                    self._linear_issue_map = (
+                        load_linear_issue_map(
+                            path, self._linear_team_id, project_dir=self._project_dir,
+                        ) if path.exists() else {}
+                    )
+            except Exception:
+                logger.warning("Could not load Linear mapping for component %r", component_id)
+                return ""
+        return self._linear_issue_map.get(component_id, "")
 
     async def emit(self, event: PactEvent) -> None:
         """Dispatch to all configured integrations. Never raises."""
@@ -131,12 +172,23 @@ class EventBus:
 
         # Linear: sync tree after decomposition
         if self.linear.configured and event.detail == "decompose" and self._linear_team_id:
-            from pact.human.linear import sync_tree_to_linear
-            tree_path = self._project_dir / ".pact" / "decomposition" / "tree.json"
-            if tree_path.exists():
-                self._linear_issue_map = await sync_tree_to_linear(
-                    self.linear, tree_path, self._linear_team_id,
-                )
+            from pact.human.linear import _issue_plan, sync_linear_plan
+
+            self._linear_issue_map = {}
+            self._linear_ledger = None
+            try:
+                tree_path = self._linear_tree_path()
+                if tree_path.exists():
+                    # Bind this run to the same snapshot used for creation.
+                    path, plan = _issue_plan(
+                        tree_path, self._linear_team_id, project_dir=self._project_dir,
+                    )
+                    self._linear_ledger = path
+                    self._linear_issue_map = await sync_linear_plan(
+                        self.linear, path, plan, self._linear_team_id,
+                    )
+            except Exception:
+                logger.warning("Could not sync Linear decomposition")
 
         # Git: commit decomposition artifacts
         if self._git_auto_commit and self.git._repo_path:
@@ -156,8 +208,8 @@ class EventBus:
             )
 
         # Linear: update issue to Done + post structured comment
-        if self.linear.configured and event.component_id in self._linear_issue_map:
-            issue_id = self._linear_issue_map[event.component_id]
+        issue_id = self._linear_issue_id(event.component_id)
+        if issue_id:
             await self.linear.update_issue_status(issue_id, "Done")
 
             # Post structured comment with test results
@@ -185,8 +237,8 @@ class EventBus:
             )
 
         # Linear: add failure comment + keep in progress
-        if self.linear.configured and event.component_id in self._linear_issue_map:
-            issue_id = self._linear_issue_map[event.component_id]
+        issue_id = self._linear_issue_id(event.component_id)
+        if issue_id:
             await self.linear.update_issue_status(issue_id, "In Progress")
 
             # Post failure details
