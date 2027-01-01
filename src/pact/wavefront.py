@@ -64,6 +64,14 @@ class ComponentState:
     contract_snapshot: object = field(default=None, repr=False)
 
 
+def _copy_dependencies(states: dict[str, ComponentState]) -> dict[str, list[str]]:
+    """Bind each registration once and copy shared lists only once per pass."""
+    registered = {cid: state.dependencies for cid, state in states.items()}
+    sources = {id(deps): deps for deps in registered.values()}
+    copies = dict(zip(sources, map(list, sources.values()), strict=True))
+    return {cid: copies[id(deps)] for cid, deps in registered.items()}
+
+
 class WavefrontScheduler:
     """Dependency-driven execution scheduler.
 
@@ -94,14 +102,39 @@ class WavefrontScheduler:
 
     def set_dependencies(self, component_id: str, deps: list[str]) -> None:
         """Set contract-level dependencies for a component."""
-        if component_id in self.states:
-            self.states[component_id].dependencies = deps
+        with self._advance_lock:
+            if component_id in self.states:
+                self.states[component_id].dependencies = deps
+
+    def _ready_snapshot(self) -> tuple[dict[str, ComponentState], int]:
+        """Capture phases and dependencies together before selecting work."""
+        while True:
+            with self._advance_lock:
+                # Capture the phase and registered list from the same state.
+                states = {cid: replace(state) for cid, state in self.states.items()}
+                dependencies = _copy_dependencies(states)
+                max_concurrent = self.max_concurrent
+
+                # In-place edits bypass the lock, and callbacks can reenter it.
+                # Compare values so an equivalent registration can still progress.
+                if dependencies != _copy_dependencies(self.states):
+                    continue
+                if any(
+                    states[cid].current_phase != state.current_phase
+                    for cid, state in self.states.items()
+                ):
+                    continue
+
+                for cid, state in states.items():
+                    state.dependencies = dependencies[cid]
+                return states, max_concurrent
 
     def compute_ready_set(self) -> list[tuple[str, str]]:
         """Return list of (component_id, phase) pairs ready to execute.
 
         A component is ready for its next phase when:
-          - CONTRACT: component is PENDING (leaves can start immediately)
+          - CONTRACT: component is PENDING and all registered in-tree
+                      dependencies have completed CONTRACT
           - TEST: component's CONTRACT phase is complete
           - IMPLEMENT: component's TEST phase is complete AND
                        all dependencies have completed IMPLEMENT
@@ -113,9 +146,10 @@ class WavefrontScheduler:
           - Max concurrency respects max_concurrent_agents
           - Result is sorted by dependency depth (leaves first)
         """
-        ready: list[tuple[str, str]] = []
+        states, max_concurrent = self._ready_snapshot()
 
-        for cid, state in self.states.items():
+        ready: list[tuple[str, str]] = []
+        for cid, state in states.items():
             if state.current_phase == ComponentPhase.COMPLETE:
                 continue
 
@@ -123,20 +157,20 @@ class WavefrontScheduler:
             if next_phase is None:
                 continue
 
-            if self._can_advance(cid, next_phase):
+            if self._can_advance(state, next_phase, states):
                 ready.append((cid, next_phase.value))
 
         # Sort by depth (leaves first = higher depth first in tree, or just by phase priority)
         # Sort leaves before parents, then alphabetically for stability
         ready.sort(key=lambda x: (
-            0 if self.states[x[0]].is_leaf else 1,
+            0 if states[x[0]].is_leaf else 1,
             PHASE_ORDER.index(ComponentPhase(x[1])),
             x[0],
         ))
 
         # Respect max_concurrent
-        if len(ready) > self.max_concurrent:
-            ready = ready[:self.max_concurrent]
+        if len(ready) > max_concurrent:
+            ready = ready[:max_concurrent]
 
         return ready
 
@@ -205,13 +239,21 @@ class WavefrontScheduler:
 
         return next_phase
 
-    def _can_advance(self, component_id: str, target_phase: ComponentPhase) -> bool:
+    @staticmethod
+    def _can_advance(
+        state: ComponentState,
+        target_phase: ComponentPhase,
+        states: dict[str, ComponentState],
+    ) -> bool:
         """Check if a component can advance to target_phase."""
-        state = self.states[component_id]
-
         if target_phase == ComponentPhase.CONTRACT:
-            # Any PENDING component can start contracting
-            return state.current_phase == ComponentPhase.PENDING
+            if state.current_phase != ComponentPhase.PENDING:
+                return False
+            for dep_id in state.dependencies:
+                dep = states.get(dep_id)
+                if dep and dep.current_phase == ComponentPhase.PENDING:
+                    return False
+            return True
 
         if target_phase == ComponentPhase.TEST:
             # Must have completed CONTRACT
@@ -222,7 +264,7 @@ class WavefrontScheduler:
             if state.current_phase != ComponentPhase.TEST:
                 return False
             for dep_id in state.dependencies:
-                dep = self.states.get(dep_id)
+                dep = states.get(dep_id)
                 if dep and PHASE_ORDER.index(dep.current_phase) < PHASE_ORDER.index(ComponentPhase.IMPLEMENT):
                     return False
             return True
@@ -232,7 +274,7 @@ class WavefrontScheduler:
             if state.current_phase != ComponentPhase.IMPLEMENT:
                 return False
             for child_id in state.children:
-                child = self.states.get(child_id)
+                child = states.get(child_id)
                 if child and child.current_phase != ComponentPhase.COMPLETE:
                     return False
             return True
