@@ -21,6 +21,7 @@ import re
 from typing import TypeVar
 
 from pydantic import BaseModel, ValidationError
+from pydantic_core import PydanticUndefined
 
 from pact.budget import BudgetExceeded, BudgetTracker
 
@@ -38,6 +39,13 @@ _DEFAULT_MAX_TOKENS_CAP = 32768
 
 
 _TOOL_CHOICE_UNSUPPORTED_MARKER = "tool_choice"
+
+# A closing quote and the next opening quote can be separated by more
+# than a comma, e.g. "required": false, "validators" or ["a"], ["b"].
+# json.loads remains responsible for validating the intervening syntax.
+_JSON_BETWEEN_QUOTES = (
+    r"(?=\s*[:,}\]])(?:[\s,:{}\[\]0-9.eE+-]|true|false|null|NaN|Infinity)*[\[,:{]\s*"
+)
 
 
 class AnthropicBackend:
@@ -135,7 +143,7 @@ class AnthropicBackend:
                 )
             missed_tool_call = False
 
-            raw_input = self._coerce_fields(raw_input)
+            raw_input = self._coerce_fields(raw_input, schema)
 
             try:
                 parsed = schema.model_validate(raw_input)
@@ -197,49 +205,298 @@ class AnthropicBackend:
         return "\n".join(lines)
 
     @classmethod
-    def _coerce_fields(cls, data):
-        """Recursively parse string fields that look like JSON.
+    def _input_types(cls, schemas, definitions):
+        """Follow Pydantic's resolved aliases without invoking any validators."""
+        for schema in schemas:
+            if isinstance(schema, tuple):  # A union branch can have a label.
+                schema = schema[0]
+            kind = schema["type"]
+            if kind == "definitions":
+                definitions.update((d["ref"], d) for d in schema["definitions"])
+                children = [schema["schema"]]
+            elif kind == "definition-ref":
+                children = [definitions[schema["schema_ref"]]]
+            elif kind == "union":
+                children = schema["choices"]
+            elif kind == "tagged-union":
+                children = schema["choices"].values()
+            elif kind == "json-or-python":
+                children = [schema["json_schema"]]
+            elif kind == "lax-or-strict":
+                children = [schema["lax_schema"]]
+            elif kind == "nullable":
+                children = [schema["schema"], {"type": "none"}]
+            elif kind == "model" and schema.get("root_model"):
+                children = [schema["schema"]]
+            elif "schema" in schema and kind not in ("model", "dataclass", "json"):
+                # Defaults and before/after/wrap validators.
+                children = [schema["schema"]]
+            else:
+                yield schema
+                continue
+            yield from cls._input_types(children, definitions)
 
-        LLMs sometimes return structured fields (lists, dicts) as JSON
-        strings instead of native objects.  This walks the entire tree
-        so nested structures are also fixed.
+    @classmethod
+    def _decode_container(cls, data: str, escaped: str | None):
+        """Only a required container can consume escaped delimiter hints."""
+        text = data
+        if escaped is not None and escaped != data:
+            # Misquoted delimiters can form a valid JSON string, e.g.
+            # "required': false, 'validators". Only split escaped pairs.
+            def delimiters(match: re.Match) -> str:
+                start, end = match.span()
+                if escaped[start] == escaped[end - 1] == '"':
+                    return escaped[start:end]
+                return match[0]
+
+            text = re.sub(rf"'{_JSON_BETWEEN_QUOTES}'", delimiters, data)
+
+        parsed = cls._repair_json(text)
+        if parsed is None and text != data:
+            text = data
+            parsed = cls._repair_json(text)
+        hints = None
+        if parsed is not None and text.count(r"\'") >= 2:
+            # A second spelling records which apostrophes were escaped,
+            # without changing the value passed to any text consumer.
+            hints = cls._repair_json(text, nested=True)
+        return parsed, hints
+
+    @staticmethod
+    def _path_value(data, path):
+        """A null leaf is present, but a string is never an indexable parent."""
+        for key in path:
+            if not isinstance(data, (list, dict)):
+                return PydanticUndefined
+            try:
+                data = data[key]
+            except (KeyError, IndexError, TypeError):
+                return PydanticUndefined
+        return data
+
+    @classmethod
+    def _model_fields(cls, model, data, escaped, definitions):
+        """Find each field's input path, schema and value in alias priority order."""
+        config = model.get("config", {})
+        if model["type"] in ("model", "dataclass"):
+            model = next(cls._input_types([model["schema"]], definitions))
+        fields = model.get("fields", {})
+        if isinstance(fields, list):  # Dataclass fields carry their own names.
+            fields = {field["name"]: field for field in fields}
+        by_name = config.get("validate_by_name", config.get("populate_by_name", False))
+        by_alias = config.get("validate_by_alias", True)
+        direct = {}
+        pending = []
+        for name, field in fields.items():
+            alias = field.get("validation_alias") if by_alias else None
+            if alias is None:
+                paths = [[name]]
+            else:
+                # Core schemas represent AliasPath as a list and AliasChoices
+                # as a list of paths, including one-element name alternatives.
+                if isinstance(alias, str):
+                    paths = [[alias]]
+                else:
+                    paths = alias if isinstance(alias[0], list) else [alias]
+                if by_name:
+                    paths = [*paths, [name]]
+            choices = [path for path in paths if path[0] in data]
+            if not choices:
+                continue
+            node = field["schema"]
+            if len(choices[0]) == 1:
+                key = choices[0][0]
+                direct.setdefault(key, []).append(node)
+                yield choices[0], node, data[key]
+            else:
+                pending.append((choices, node))
+
+        # Probe encoded parents using the same rules as the final walk. A
+        # parent declared as text must stay text, so a later alias can win.
+        for choices, node in pending:
+            for path in choices:
+                value = cls._path_value(data, path)
+                if value is PydanticUndefined:
+                    key, *rest = path
+                    parent = cls._coerce_value(
+                        data[key], direct.get(key, ()), definitions,
+                        paths=[(rest, {"type": "any"})],
+                        escaped=escaped.get(key) if escaped is not None else None,
+                    )
+                    value = cls._path_value(parent, rest)
+                    if value is PydanticUndefined:
+                        continue
+                yield path, node, value
+                break
+
+    @classmethod
+    def _coerce_fields(cls, data, model: type[BaseModel]):
+        """Use the caller's compiled types, including bound generic aliases."""
+        return cls._coerce_value(data, [model.__pydantic_core_schema__], {})
+
+    @classmethod
+    def _coerce_value(cls, data, schemas, definitions, paths=(), escaped=None):
+        """Decode only containers required by the tool's declared input types.
+
+        A union or a shared alias can give one input several possible types.
+        Carry all of them down the tree, along with any unfinished alias paths.
         """
-        if isinstance(data, dict):
-            return {k: cls._coerce_fields(v) for k, v in data.items()}
-        if isinstance(data, list):
-            return [cls._coerce_fields(item) for item in data]
+        if not (schemas or paths) or not isinstance(data, (str, list, dict)):
+            return data
+
+        arrays = []
+        models = []
+        mappings = []
+        for schema in cls._input_types(schemas, definitions):
+            kind = schema["type"]
+            if kind == "any":
+                # Other fields can still require items of a native parent.
+                if isinstance(data, str) or not paths:
+                    return data
+            elif kind in ("model", "typed-dict", "dataclass"):
+                models.append(schema)
+            elif kind == "dict" or "values_schema" in schema:
+                mappings.append(schema.get("values_schema", {"type": "any"}))
+            elif "items_schema" in schema or kind in ("list", "tuple", "set", "frozenset"):
+                arrays.append(schema)
+            elif isinstance(data, str):
+                # A literal or enum can claim specific JSON-looking strings.
+                if kind == "literal":
+                    if data in schema["expected"]:
+                        return data
+                elif kind == "enum":
+                    if any(member.value == data for member in schema["members"]):
+                        return data
+                elif kind not in (
+                    "int", "float", "bool", "none", "decimal", "uuid",
+                    "date", "datetime", "time", "timedelta",
+                ):
+                    return data
+
+        if not (arrays or models or mappings or paths):
+            return data
         if isinstance(data, str):
-            stripped = data.strip()
-            if stripped and stripped[0] in ("[", "{"):
-                try:
-                    parsed = json.loads(stripped)
-                    return cls._coerce_fields(parsed)
-                except (json.JSONDecodeError, ValueError):
-                    pass
-                # Common LLM JSON malformations: trailing commas, control chars
-                repaired = cls._repair_json(stripped)
-                if repaired is not None:
-                    return cls._coerce_fields(repaired)
+            text = data.strip()
+            want_list = text.startswith("[") and (
+                arrays or any(isinstance(path[0], int) for path, _ in paths)
+            )
+            want_object = text.startswith("{") and (
+                models or mappings or any(isinstance(path[0], str) for path, _ in paths)
+            )
+            if not (want_list or want_object):
+                return data
+            # Only now can an escaped apostrophe from the enclosing JSON
+            # string act as a delimiter. Text fields keep the literal spelling.
+            parsed, escaped = cls._decode_container(
+                text, escaped.strip() if escaped is not None else None,
+            )
+            if parsed is None:
+                return data
+            data = parsed
+
+        if isinstance(data, dict) and models:
+            paths = list(paths)
+            for model in models:
+                selected = []
+                for path, field, value in cls._model_fields(model, data, escaped, definitions):
+                    # A literal tag can rule out a branch with different field types.
+                    if len(models) > 1 and all(
+                        node["type"] == "literal" and value not in node["expected"]
+                        for node in cls._input_types([field], definitions)
+                    ):
+                        break
+                    selected.append((path, field))
+                else:
+                    paths.extend(selected)
+
+        # An alias may pass through a mapping or a list before reaching its field.
+        fields = {}
+        nested = {}
+        for path, schema in paths:
+            key, *rest = path
+            if isinstance(data, list) and isinstance(key, int) and key < 0:
+                key += len(data)
+            if rest:
+                nested.setdefault(key, []).append((rest, schema))
+            else:
+                fields.setdefault(key, []).append(schema)
+
+        if isinstance(data, list) and (arrays or paths):
+            def item_type(array, index):
+                items = array.get("items_schema", {"type": "any"})
+                if not isinstance(items, list):
+                    return items
+                # Fixed tuples can have a different type at each index.
+                variadic = array.get("variadic_item_index")
+                if variadic is not None and index >= variadic:
+                    index = max(variadic, index - len(data) + len(items))
+                if index < len(items):
+                    return items[index]
+                return array.get("extra_schema", {"type": "any"})
+
+            return [
+                cls._coerce_value(
+                    item, [*(item_type(array, i) for array in arrays), *fields.get(i, ())],
+                    definitions, paths=nested.get(i, ()),
+                    escaped=escaped[i] if escaped is not None else None,
+                )
+                for i, item in enumerate(data)
+            ]
+        if isinstance(data, dict) and (models or mappings or paths):
+            return {
+                key: cls._coerce_value(
+                    item, [*mappings, *fields.get(key, ())], definitions,
+                    paths=nested.get(key, ()),
+                    escaped=escaped.get(key) if escaped is not None else None,
+                )
+                for key, item in data.items()
+            }
         return data
 
     @staticmethod
-    def _repair_json(s: str):
-        """Attempt common repairs on malformed JSON from LLMs."""
-        # Remove trailing commas before ] or }
-        fixed = re.sub(r",\s*([}\]])", r"\1", s)
-        # Replace unescaped control characters (tabs, newlines inside strings)
-        # by walking through and escaping bare control chars
+    def _repair_json(s: str, *, nested: bool = False):
+        """Repair only delimiters, keeping punctuation inside strings intact."""
         try:
-            parsed = json.loads(fixed)
-            return parsed
-        except (json.JSONDecodeError, ValueError):
+            return json.loads(s)
+        except json.JSONDecodeError:
             pass
-        # Try replacing single quotes with double quotes (only outer-level)
-        try:
-            parsed = json.loads(fixed.replace("'", '"'))
-            return parsed
-        except (json.JSONDecodeError, ValueError):
-            pass
+        except (RecursionError, ValueError):
+            # Syntax repair cannot fix a decoder depth or number limit.
+            return None
+
+        # Match whole tokens. A quoted string in an encoded child belongs
+        # to that child, even if it contains what looks like an item break.
+        double = r'"(?:\\.|[^"\\])*"'
+        inner = r"""[{\[,:]\s*\\["'](?:\\[^"']|[^"\\])*\\["'](?=\s*[:,}\]])"""
+        char = rf"""(?>{inner}|\\.|[^"'\\])"""
+        separator = r"[:,}\]]"
+        mixed = rf"""["'](?:{char}|'(?!\s*{separator}))*["']"""
+        # Allow punctuation after an apostrophe in prose, but never join
+        # adjacent items or skip across the next container delimiter.
+        prose = rf'''"(?:{char}|'(?!{_JSON_BETWEEN_QUOTES}'))*"'''
+        trailing = r",\s*(?=[}\]])"
+
+        def repair(match: re.Match) -> str:
+            token = match[0]
+            if token.startswith(","):
+                return ""
+            if len(token) == 1:
+                # Never skip an unmatched quote and resume within its text.
+                raise ValueError("Unmatched quote")
+            if pattern == double:
+                return token
+            body = token[1:-1]
+            if r"\'" in body:
+                replacement = r'\"' if nested and match["sep"] != ":" else "'"
+                body = re.sub(r"\\.", lambda m: replacement if m[0] == r"\'" else m[0], body)
+            return '"' + body + '"'
+
+        for pattern in (double, mixed, f"{prose}|{mixed}"):
+            tokens = rf"""(?:{pattern})(?=\s*(?P<sep>{separator}))|{trailing}|["']"""
+            try:
+                return json.loads(re.sub(tokens, repair, s))
+            except (RecursionError, ValueError):
+                pass
         return None
 
     async def _call_llm(
@@ -555,7 +812,7 @@ class AnthropicBackend:
                 )
             missed_tool_call = False
 
-            raw_input = self._coerce_fields(raw_input)
+            raw_input = self._coerce_fields(raw_input, schema)
 
             try:
                 parsed = schema.model_validate(raw_input)
