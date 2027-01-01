@@ -36,11 +36,14 @@ async def diagnose_failure(
     test_results: TestResults,
     parent_id: str = "",
     sops: str = "",
+    traces_by_test: dict[str, list[IOTrace]] | None = None,
 ) -> TraceDiagnosis | None:
     """Diagnose a component failure and record it.
 
     For leaf components: implementation_bug or contract_bug.
     For parent components: glue_bug, contract_bug, or design_bug.
+    Supply observed calls in recording order, keyed by exact test ID in
+    traces_by_test. Only the first failing test's calls are analyzed.
 
     Returns:
         TraceDiagnosis if diagnosis was performed, None if no failures.
@@ -98,17 +101,10 @@ async def diagnose_failure(
             if cid in contracts
         }
 
-        # Build I/O traces (placeholder — real traces from instrumentation)
-        io_traces = [
-            IOTrace(
-                component_id=cid,
-                function="(all)",
-                inputs={},
-                output="",
-                error="" if tree.nodes.get(cid, node).implementation_status == "tested" else "failed",
-            )
-            for cid in node.children
-        ]
+        # The aggregate fallback has no observed test ID.
+        io_traces: list[IOTrace] = []
+        if test_results.failure_details and traces_by_test:
+            io_traces = traces_by_test.get(failing_test.test_id) or []
 
         diagnosis, _, _ = await analyze_trace(
             agent, contract, child_contracts,
