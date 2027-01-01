@@ -6,7 +6,7 @@ Contract-first multi-agent software engineering. Decomposition produces contract
 
 ```bash
 cd path/to/pact
-python3 -m pytest tests/ -v        # Run all tests
+python3 -m pytest -v               # Run all tests
 pact init <project-dir>            # Initialize project
 pact init <project-dir> --spec <file> # Initialize from AI-authored JSON/YAML build spec
 pact spec apply <project-dir> <file> # Apply AI-authored JSON/YAML build spec
@@ -474,7 +474,7 @@ make test-quick    # Stop on first failure
 
 When asked to release, follow these steps exactly. Do NOT install twine or attempt manual PyPI upload — it's fully automated.
 
-1. Run full test suite: `python3 -m pytest tests/ -v`
+1. Run full test suite: `python3 -m pytest -v`
 2. Bump version in `pyproject.toml` and `src/pact/__init__.py`
 3. Commit version bump and all changes
 4. Push to main: `git push origin main`
