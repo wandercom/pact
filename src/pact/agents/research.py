@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
+from itertools import chain
 
 from pact.agents.base import AgentBase
 from pact.interface_stub import context_fence
@@ -113,11 +114,12 @@ async def plan_and_evaluate(
         research: Output of the research phase.
         plan_description: Initial plan to evaluate.
         sops: Project SOPs.
-        max_revisions: Max times to revise before escalating.
+        max_revisions: Revisions allowed after the initial evaluation.
         research_model: If provided, temporarily switch to this model for evaluation.
 
     Returns:
-        PlanEvaluation with decision (proceed/revise/escalate).
+        The final evaluation, escalated if it still requests revision
+        after the revision limit is reached.
     """
     research_summary = "\n".join(
         f"- {f.topic}: {f.finding}" for f in research.findings
@@ -129,7 +131,8 @@ async def plan_and_evaluate(
         cache_parts.append(f"\nProject Operating Procedures:\n{sops}")
     cache_prefix = "\n".join(cache_parts)
 
-    for attempt in range(max_revisions + 1):
+    revisions = range(1, max_revisions + 1)
+    for attempt in chain((0,), revisions):
         # Dynamic part: changes each revision attempt
         prompt = f"""Task: {task_description}
 
@@ -158,21 +161,15 @@ If revising, explain what to change in revision_notes."""
             attempt + 1, result.decision, in_tok + out_tok,
         )
 
-        if result.decision == "proceed":
+        if result.decision != "revise":
             return result
-        if result.decision == "escalate":
-            return result
-        if result.decision == "revise" and attempt < max_revisions:
+        if attempt < max_revisions:
             plan_description = (
                 f"{plan_description}\n\n"
                 f"Revision notes from self-evaluation:\n{result.revision_notes}"
             )
-            continue
-        # Max revisions reached, force proceed
-        result.decision = "proceed"
-        return result
 
-    return result
+    return result.model_copy(update={"decision": "escalate"})
 
 
 async def research_for_group(
