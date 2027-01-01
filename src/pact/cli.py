@@ -2539,12 +2539,11 @@ def cmd_tasks(args: argparse.Namespace) -> None:
 
     # Handle --complete
     if args.complete:
-        task_list = project.load_task_list()
-        if not task_list:
+        completed = project.complete_task(args.complete)
+        if completed is None:
             print("No task list found. Run 'pact tasks' first to generate one.")
             return
-        if task_list.mark_complete(args.complete):
-            project.save_task_list(task_list)
+        if completed:
             print(f"Marked {args.complete} as completed.")
         else:
             print(f"Task not found: {args.complete}")
@@ -2799,13 +2798,20 @@ def cmd_export_tasks(args: argparse.Namespace) -> None:
 
     project = ProjectManager(args.project_dir)
     task_list = project.load_task_list()
-    if not task_list:
-        print("No task list found. Run 'pact tasks' first to generate one.")
-        return
+    while task_list is not None:
+        md = render_task_list_markdown(task_list)
+        project.tasks_md_path.write_text(md)
+        # A completion may have saved newer Markdown before our write.
+        latest = project.load_task_list()
+        if latest is None:
+            break
+        # Omitted fields such as generated_at get fresh defaults on each load.
+        if latest.model_dump(exclude_unset=True) == task_list.model_dump(exclude_unset=True):
+            print(f"Exported: {project.tasks_md_path}")
+            return
+        task_list = latest
 
-    md = render_task_list_markdown(task_list)
-    project.tasks_md_path.write_text(md)
-    print(f"Exported: {project.tasks_md_path}")
+    print("No task list found. Run 'pact tasks' first to generate one.")
 
 
 async def cmd_audit(args: argparse.Namespace) -> None:

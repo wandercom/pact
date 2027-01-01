@@ -71,6 +71,7 @@ import yaml
 
 if TYPE_CHECKING:
     from pact.schemas import ArtifactMetadata
+    from pact.schemas_tasks import TaskList
 
 from pact.config import (
     EnvironmentSpec,
@@ -713,6 +714,12 @@ class ProjectManager:
                 keep = [lock for lock in locks if lock.st_nlink == (2 if shared else 1)]
                 for name in os.listdir(fd):
                     entry = os.lstat(name, dir_fd=fd)
+                    # Run cleanup must not detach a task writer's lock.
+                    if (
+                        name == self._lock_file("tasks").name
+                        and stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1
+                    ):
+                        continue
                     if any(os.path.samestat(entry, lock) for lock in keep):
                         continue
                     if stat.S_ISDIR(entry.st_mode):
@@ -1289,17 +1296,48 @@ class ProjectManager:
 
     def save_task_list(self, task_list: object) -> None:
         """Save a TaskList to tasks.json and TASKS.md."""
+        with self._file_lock("tasks"):
+            self._save_task_list_unlocked(task_list)
+
+    def update_task_statuses(self, statuses: dict[str, str]) -> None:
+        """Apply component results to the latest task list under the writer lock."""
+        from pact.task_list import update_task_status
+
+        with self._file_lock("tasks"):
+            task_list = self.load_task_list()
+            if task_list is None:
+                return
+            for component_id, status in statuses.items():
+                update_task_status(task_list, component_id, status)
+            self._save_task_list_unlocked(task_list)
+
+    def complete_task(self, task_id: str) -> bool | None:
+        """Return None for a missing list, False for an unknown task."""
+        if not self.tasks_json_path.exists():
+            return None
+        with self._file_lock("tasks"):
+            task_list = self.load_task_list()
+            if task_list is None:
+                return None
+            if not task_list.mark_complete(task_id):
+                return False
+            self._save_task_list_unlocked(task_list)
+            return True
+
+    def _save_task_list_unlocked(self, task_list: object) -> None:
         if hasattr(task_list, "model_dump_json"):
-            self.tasks_json_path.write_text(task_list.model_dump_json(indent=2))
+            data = task_list.model_dump_json(indent=2)
         else:
-            self.tasks_json_path.write_text(json.dumps(task_list, indent=2, default=str))
+            data = json.dumps(task_list, indent=2, default=str)
+
+        self._atomic_write_text(self.tasks_json_path, data)
 
         # Also render markdown
         from pact.task_list import render_task_list_markdown
         md = render_task_list_markdown(task_list)
         self.tasks_md_path.write_text(md)
 
-    def load_task_list(self) -> object | None:
+    def load_task_list(self) -> TaskList | None:
         """Load a TaskList from tasks.json."""
         if not self.tasks_json_path.exists():
             return None
