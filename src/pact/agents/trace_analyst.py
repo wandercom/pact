@@ -7,6 +7,7 @@ point when parent-level tests fail.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable, Iterator
 
 from pact.agents.base import AgentBase
 from pact.agents.research import plan_and_evaluate, research_phase
@@ -30,12 +31,79 @@ Diagnosis categories: implementation_bug, contract_bug, glue_bug, design_bug.
 Be precise — identify the specific component and function where divergence occurs."""
 
 
+def _trace_field(value: str, separator: str = "") -> str:
+    """Keep line breaks and field separators inside the recorded value."""
+    # Quote literal lookalikes too, so escaped values remain reversible.
+    if (
+        not value.isprintable()
+        or value.startswith(("'", '"'))
+        or (separator and separator in value)
+    ):
+        return repr(value)
+    return value
+
+
+def _format_traces(io_traces: Iterable[IOTrace]) -> tuple[str, bool]:
+    """Show calls in recorded order and report whether any were nested."""
+    # Snapshot fields as the iterator yields them. Even the first root must
+    # use single-line fields if a later call has descendants.
+    rows: list[tuple[int, str, str, str, str, str] | str] = []
+    nested = False
+    # Track identity only along the current path. A shared call can occur
+    # again under a sibling or as a later top-level observation.
+    ancestors: dict[int, int] = {}
+    stack: list[tuple[IOTrace | None, Iterator[IOTrace]]] = [(None, iter(io_traces))]
+    while stack:
+        parent, siblings = stack[-1]
+        try:
+            trace = next(siblings)
+        except StopIteration:
+            stack.pop()
+            if parent is not None:
+                del ancestors[id(parent)]
+            continue
+
+        depth = len(stack)
+        if depth > 1:
+            nested = True
+        ancestor_depth = ancestors.get(id(trace))
+        if ancestor_depth is not None:
+            rows.append(f"{'  ' * depth}[cycle to call at depth {ancestor_depth}]")
+            continue
+
+        rows.append((
+            depth, trace.component_id, trace.function,
+            f"{trace.inputs}", trace.output, trace.error,
+        ))
+        ancestors[id(trace)] = depth
+        stack.append((trace, iter(trace.sub_traces)))
+
+    lines = []
+    for row in rows:
+        if isinstance(row, str):
+            lines.append(row)
+            continue
+        depth, component_id, function, inputs, output, error = row
+        if nested:
+            component_id = _trace_field(component_id, ".")
+            function = _trace_field(function, ": inputs=")
+            output = _trace_field(output, " ERROR:")
+            error = _trace_field(error)
+        lines.append(
+            f"{'  ' * depth}- {component_id}.{function}: "
+            f"inputs={inputs} -> output={output}"
+            + (f" ERROR: {error}" if error else "")
+        )
+    summary = "\n".join(lines) or "  No observed trace is available."
+    return summary, nested
+
+
 async def analyze_trace(
     agent: AgentBase,
     parent_contract: ComponentContract,
     child_contracts: dict[str, ComponentContract],
     failing_test: TestFailure,
-    io_traces: list[IOTrace],
+    io_traces: Iterable[IOTrace],
     sops: str = "",
     max_plan_revisions: int = 2,
 ) -> tuple[TraceDiagnosis, ResearchReport, PlanEvaluation]:
@@ -44,11 +112,11 @@ async def analyze_trace(
     Returns:
         Tuple of (diagnosis, research, plan).
     """
-    trace_summary = "\n".join(
-        f"  - {t.component_id}.{t.function}: "
-        f"inputs={t.inputs} -> output={t.output}"
-        + (f" ERROR: {t.error}" if t.error else "")
-        for t in io_traces
+    trace_summary, nested = _format_traces(io_traces)
+    # A verbatim flat output can itself contain what looks like a child row.
+    trace_note = (
+        "Nested calls are indented beneath their callers. Quoted fields use Python escapes.\n"
+        if nested else ""
     )
 
     child_summary = "\n".join(
@@ -61,7 +129,7 @@ async def analyze_trace(
         f"Failing test: {failing_test.test_description or failing_test.test_id}\n"
         f"Error: {failing_test.error_message}\n"
         f"Children:\n{child_summary}\n"
-        f"I/O traces:\n{trace_summary}"
+        f"{trace_note}I/O traces:\n{trace_summary}"
     )
 
     # Phase 1: Research
@@ -107,7 +175,7 @@ Failing test:
   Description: {failing_test.test_description}
   Error: {failing_test.error_message}
 
-I/O Traces:
+{trace_note}I/O Traces:
 {trace_summary}
 
 Research findings: {research.recommended_approach}
