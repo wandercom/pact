@@ -111,7 +111,7 @@ read_status() {
     if [[ "$RUN_ID" == "$TRACKED_RUN" ]]; then
         [[ "$DAEMON" != running ]] || RESTARTED=0
         [[ "$PENDING_RESUME" == "$STATE:$PHASE:$REASON" ]] || PENDING_RESUME=""
-        if [[ "$PHASE" != "$LAST_PHASE" && ( "$STATE" == active || "$STATE" == paused ) ]]; then
+        if [[ "$PHASE" != "$LAST_PHASE" ]] && ! is_terminal; then
             LAST_PHASE="$PHASE"
             TAIL_DUE=1
         fi

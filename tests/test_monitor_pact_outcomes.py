@@ -641,6 +641,27 @@ def test_already_approved_with_missing_daemon_permits_one_restart(tmp_path):
     )
 
 
+@pytest.mark.parametrize("status, reason", [
+    ("active", ""),
+    ("budget_exceeded", "Budget cap reached"),
+])
+def test_phase_change_shows_six_entries_even_at_the_budget_cap(tmp_path, status, reason):
+    details = [f"m{i:02d}" for i in range(1, 8)]
+    first = _poll(details=details)
+    dispatch = {"timestamp": "2025-01-01T12:00:07", "action": "daemon_dispatch",
+                "detail": "Phase: implement"}
+    entries = [*first["entries"], dispatch]
+    changed = _poll(status, "implement", reason=reason, entries=entries)
+    output = _monitor(
+        tmp_path, "Elm", first, changed, changed,
+        _poll("completed", "complete", entries=entries),
+    )
+    assert "Petal" in output[1]
+    assert re.findall(r"\bm\d+\b|daemon_dispatch", output[1]) == [*details[-5:], "daemon_dispatch"]
+    assert re.search(r"daemon_dispatch +Phase: implement", output[1])
+    assert "pact log" not in output[0] + output[2]
+
+
 def test_elm_retries_a_missed_phase_tail_and_displays_both_component_summaries(tmp_path):
     details = [f"m{i:02d}" for i in range(1, 8)]
     details[4] += "\ngreen edge"
