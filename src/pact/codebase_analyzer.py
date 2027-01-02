@@ -11,6 +11,7 @@ import ast
 import logging
 import os
 import re
+import sys
 import textwrap
 import posixpath
 from pathlib import Path
@@ -78,8 +79,6 @@ def _resolve_file_list(
     - An existing **directory** → return ``None`` (caller should use as subtree root)
     - Otherwise → return ``None``
     """
-    import sys
-
     if value == "-":
         return [line.strip() for line in sys.stdin if line.strip()]
 
@@ -2135,6 +2134,71 @@ def _assign_risk_levels(
 # ── Main Orchestrator ──────────────────────────────────────────────
 
 
+def _read_index_config(path: Path) -> bytes:
+    """Read one snapshot, even when pact.yaml is a named pipe."""
+    import stat
+    import time
+
+    def opener(name: str, flags: int) -> int:
+        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
+
+    with open(path, "rb", buffering=0, opener=opener) as stream:
+        mode = os.fstat(stream.fileno()).st_mode
+        if stat.S_ISREG(mode):
+            return stream.read()
+        if not stat.S_ISFIFO(mode):
+            return b""
+
+        # A nonblocking FIFO returns b"" before a writer connects and at EOF,
+        # and None while a connected writer has no bytes ready. Never parse a
+        # stalled writer's partial document: a later key can still opt out.
+        data = bytearray()
+        last_read = time.monotonic()
+        while True:
+            chunk = stream.read(65536)
+            if chunk:
+                data.extend(chunk)
+                last_read = time.monotonic()
+                continue
+            if chunk == b"" and data:
+                return bytes(data)
+            if time.monotonic() - last_read >= 1:
+                if chunk is None:
+                    raise TimeoutError("Timed out reading pact.yaml from a named pipe")
+                return b""
+            time.sleep(0.01)
+
+
+def _tool_index_enabled(root: Path) -> bool:
+    """Only a YAML boolean false in the analyzed project's pact.yaml opts out."""
+    config_path = root / "pact.yaml"
+    if not config_path.is_file() and not config_path.is_fifo():
+        return True
+
+    try:
+        data = _read_index_config(config_path)
+    except FileNotFoundError:
+        # The config was removed between the file check and the open.
+        return True
+
+    import codecs
+    import locale
+
+    import yaml
+
+    # Honor an explicit byte order mark. Otherwise match load_project_config
+    # first, since Shift-JIS bytes can also parse as UTF-8 with different keys.
+    has_bom = data.startswith((codecs.BOM_UTF8, codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    # Match open() without the EncodingWarning from getpreferredencoding().
+    encoding = "utf-8" if sys.flags.utf8_mode else locale.getencoding()
+    try:
+        config = yaml.safe_load(data if has_bom else data.decode(encoding))
+    except (UnicodeDecodeError, yaml.YAMLError):
+        # Retry the other encoding on the same snapshot, e.g. UTF-8 under ASCII.
+        config = yaml.safe_load(data.decode(encoding) if has_bom else data)
+    return (config or {}).get("tool_index_enabled") is not False
+
+
 def analyze_codebase(
     root: str | Path,
     language: str = "python",
@@ -2151,6 +2215,7 @@ def analyze_codebase(
     4. Map test coverage
     5. Detect security patterns
     6. Assign risk levels
+    7. Build the optional tool index unless the project disables it
 
     Args:
         root: Project root directory.
@@ -2238,9 +2303,11 @@ def analyze_codebase(
     # Step 7: Build tool index (optional enrichment from ctags/cscope/tree-sitter/kindex)
     tool_idx = None
     try:
-        from pact.tool_index import build_tool_index
-        all_function_names = [f.name for sf in source_files for f in sf.functions]
-        tool_idx = build_tool_index(root, language, function_names=all_function_names)
+        if _tool_index_enabled(root):
+            from pact.tool_index import build_tool_index
+
+            all_function_names = [f.name for sf in source_files for f in sf.functions]
+            tool_idx = build_tool_index(root, language, function_names=all_function_names)
     except Exception:
         logger.debug("Tool index build failed, continuing without it", exc_info=True)
 
